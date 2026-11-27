@@ -232,6 +232,97 @@ async fn receipts_are_opaque_capability_tokens() {
 }
 
 #[tokio::test]
+async fn duplicate_message_ids_are_rejected_and_stale_receipts_cannot_ack_replacements() {
+    let app = test_app();
+    create_queue(&app, json!({})).await;
+
+    let first = publish(
+        &app,
+        json!({"id": "same-id", "payload": {"version": "old"}}),
+    )
+    .await;
+    assert_eq!(first["id"], "same-id");
+    let consumed = consume(&app, json!({"maxMessages": 1})).await;
+    let old_receipt = consumed["messages"][0]["receipt"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Reusing the id while the original exists is a conflict, never an
+    // overwrite. The old delivery is still the one holding the lease.
+    let (status, conflict) = call(
+        &app,
+        "POST",
+        "/v1/queue/queues/jobs/messages",
+        Some(json!({"id": "same-id", "payload": {"version": "replacement"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["error"], "conflict");
+    let (_, peek) = call(
+        &app,
+        "GET",
+        "/v1/queue/queues/jobs/messages?ready=true",
+        None,
+    )
+    .await;
+    assert_eq!(peek["count"], 0);
+
+    // Finish the original delivery, then reuse the id for a new message.
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/v1/queue/queues/jobs/ack",
+        Some(json!({"receipt": old_receipt})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let replacement = publish(
+        &app,
+        json!({"id": "same-id", "payload": {"version": "replacement"}}),
+    )
+    .await;
+    assert_eq!(replacement["id"], "same-id");
+
+    // A delayed ACK/NACK from the previous generation must be a no-op.
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/v1/queue/queues/jobs/ack",
+        Some(json!({"receipt": old_receipt})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/v1/queue/queues/jobs/nack",
+        Some(json!({"receipt": old_receipt, "error": "late"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let replacement_consumed = consume(&app, json!({"maxMessages": 1})).await;
+    assert_eq!(
+        replacement_consumed["messages"][0]["payload"]["version"],
+        "replacement"
+    );
+    assert_ne!(
+        replacement_consumed["messages"][0]["receipt"],
+        old_receipt.as_str()
+    );
+    call(
+        &app,
+        "POST",
+        "/v1/queue/queues/jobs/ack",
+        Some(json!({
+            "receipt": replacement_consumed["messages"][0]["receipt"]
+        })),
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn publish_peek_consume_and_ack() {
     let app = test_app();
     create_queue(&app, json!({})).await;

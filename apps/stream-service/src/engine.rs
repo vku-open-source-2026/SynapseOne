@@ -294,6 +294,47 @@ fn compare_ids(a: &str, b: &str) -> i64 {
     }
 }
 
+/// Latest minimum stream id required by `minId` and age-based `retentionMs`.
+/// Both policies trim ids below a threshold, so the stricter (larger) one
+/// wins. Returns `None` when neither policy is configured.
+fn effective_min_id(topic: &TopicConfig, now: i64) -> Option<String> {
+    let configured = topic
+        .min_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let retained = topic
+        .retention_ms
+        .filter(|value| *value > 0)
+        .map(|retention| format!("{}-0", now.saturating_sub(retention).max(0)));
+    match (configured, retained) {
+        (Some(left), Some(right)) => {
+            if compare_ids(&left, &right) >= 0 {
+                Some(left)
+            } else {
+                Some(right)
+            }
+        }
+        (Some(value), None) | (None, Some(value)) => Some(value),
+        (None, None) => None,
+    }
+}
+
+/// Apply min-id/age retention and max-length trimming to a memory topic.
+/// Pruning runs before max-length so the "oldest first" contract is stable.
+fn trim_events(events: &mut Vec<StreamEvent>, topic: &TopicConfig, now: i64) {
+    if let Some(min_id) = effective_min_id(topic, now) {
+        events.retain(|event| compare_ids(&event.id, &min_id) >= 0);
+    }
+    if let Some(max_len) = topic.max_len.filter(|value| *value > 0) {
+        if events.len() as i64 > max_len {
+            let drop = events.len() - max_len as usize;
+            events.drain(0..drop);
+        }
+    }
+}
+
 // ---- in-memory engine ----
 
 #[derive(Default)]
@@ -377,7 +418,8 @@ impl MemoryEngine {
             updated_at: now,
         };
         state.topics.insert(key.clone(), topic.clone());
-        state.streams.entry(key).or_default();
+        let events = state.streams.entry(key).or_default();
+        trim_events(events, &topic, now);
         Ok(topic)
     }
 
@@ -466,12 +508,7 @@ impl MemoryEngine {
         };
         let events = state.streams.entry(key).or_default();
         events.push(event.clone());
-        if let Some(max_len) = topic.max_len {
-            if max_len > 0 && events.len() as i64 > max_len {
-                let drop = events.len() - max_len as usize;
-                events.drain(0..drop);
-            }
-        }
+        trim_events(events, &topic, now_ms());
         Ok(event)
     }
 
@@ -826,13 +863,35 @@ impl RedisEngine {
 
     fn add_options(topic: &TopicConfig) -> StreamAddOptions {
         let mut options = StreamAddOptions::default();
-        if let Some(max_len) = topic.max_len.filter(|value| *value > 0) {
+        if let Some(min_id) = effective_min_id(topic, now_ms()) {
+            // Exact MINID keeps age/min-id retention deterministic at publish
+            // time; approximate trimming could leave expired entries behind
+            // indefinitely on low-volume topics.
+            options = options.trim(StreamTrimStrategy::minid(StreamTrimmingMode::Exact, min_id));
+        } else if let Some(max_len) = topic.max_len.filter(|value| *value > 0) {
             options = options.trim(StreamTrimStrategy::maxlen(
                 StreamTrimmingMode::Approx,
                 max_len as usize,
             ));
         }
         options
+    }
+
+    /// XADD accepts one trimming strategy. When both min-id/age and max-length
+    /// are configured, enforce the second bound with a follow-up XTRIM.
+    fn secondary_trim(topic: &TopicConfig) -> Option<redis::streams::StreamTrimOptions> {
+        let has_min = effective_min_id(topic, now_ms()).is_some();
+        let max_len = topic.max_len.filter(|value| *value > 0);
+        if has_min {
+            max_len.map(|max_len| {
+                redis::streams::StreamTrimOptions::maxlen(
+                    StreamTrimmingMode::Approx,
+                    max_len as usize,
+                )
+            })
+        } else {
+            None
+        }
     }
 
     fn items(input: &PublishInput) -> Vec<(&'static str, String)> {
@@ -997,10 +1056,14 @@ impl RedisEngine {
             .as_ref()
             .map(Self::add_options)
             .unwrap_or_default();
+        let secondary = topic.as_ref().and_then(Self::secondary_trim);
         let id: String = conn
             .xadd_options(&key, &id_arg, &items, &options)
             .await
             .map_err(map_error)?;
+        if let Some(trim) = secondary {
+            let _: i64 = conn.xtrim_options(&key, &trim).await.map_err(map_error)?;
+        }
         let timestamp = id
             .split('-')
             .next()
@@ -1301,6 +1364,294 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(acked, 2);
+    }
+
+    #[tokio::test]
+    async fn memory_enforces_min_id_and_retention_on_publish() {
+        let engine = Engine::Memory(MemoryEngine::new());
+        engine
+            .create_topic("tenant-a", "min-id", None, Some("2000-0".into()), None)
+            .await
+            .unwrap();
+        for id in ["1000-0", "2000-0", "3000-0"] {
+            engine
+                .publish(
+                    "tenant-a",
+                    "min-id",
+                    PublishInput {
+                        id: Some(id.into()),
+                        payload: json!({ "id": id }),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let kept = engine
+            .read("tenant-a", "min-id", ReadOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            kept.iter()
+                .map(|event| event.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["2000-0", "3000-0"]
+        );
+
+        engine
+            .create_topic("tenant-a", "retained", None, None, Some(1_000))
+            .await
+            .unwrap();
+        let old = format!("{}-0", now_ms() - 10_000);
+        engine
+            .publish(
+                "tenant-a",
+                "retained",
+                PublishInput {
+                    id: Some(old.clone()),
+                    payload: json!({ "id": "old" }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let fresh = engine
+            .publish(
+                "tenant-a",
+                "retained",
+                PublishInput {
+                    payload: json!({ "id": "fresh" }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let retained = engine
+            .read("tenant-a", "retained", ReadOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].id, fresh.id);
+        assert!(!retained.iter().any(|event| event.id == old));
+    }
+
+    #[tokio::test]
+    async fn memory_reports_a_retention_gap_after_age_trimming() {
+        let engine = Engine::Memory(MemoryEngine::new());
+        engine
+            .create_topic("tenant-a", "age", None, None, Some(50))
+            .await
+            .unwrap();
+        let old = format!("{}-0", now_ms() - 20);
+        engine
+            .publish(
+                "tenant-a",
+                "age",
+                PublishInput {
+                    id: Some(old.clone()),
+                    payload: json!({ "n": "old" }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        engine
+            .create_group("tenant-a", "age", "workers", "0-0")
+            .await
+            .unwrap();
+        let delivered = engine
+            .read_group(
+                "tenant-a",
+                "age",
+                "workers",
+                GroupReadOptions {
+                    consumer: "worker-a".into(),
+                    count: Some(10),
+                    block_ms: None,
+                    auto_ack: false,
+                    claim_idle_ms: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(delivered.len(), 1);
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        engine
+            .publish(
+                "tenant-a",
+                "age",
+                PublishInput {
+                    payload: json!({ "n": "new" }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let error = engine
+            .read_group(
+                "tenant-a",
+                "age",
+                "workers",
+                GroupReadOptions {
+                    consumer: "worker-b".into(),
+                    count: Some(10),
+                    block_ms: None,
+                    auto_ack: false,
+                    claim_idle_ms: Some(1),
+                },
+            )
+            .await
+            .expect_err("age-trimmed pending entry must surface as a gap");
+        assert_eq!(error.code, "retention_gap");
+        assert!(error.message.contains(&old));
+    }
+
+    #[tokio::test]
+    async fn real_valkey_enforces_min_id_and_retention() {
+        let Ok(url) = std::env::var("STREAM_TEST_REDIS_URL") else {
+            return;
+        };
+        let engine = Engine::Redis(
+            RedisEngine::connect(&url)
+                .await
+                .expect("STREAM_TEST_REDIS_URL is not usable"),
+        );
+        let tenant = format!("tenant:retention-{}", now_ms());
+        engine
+            .create_topic(&tenant, "min-id", None, Some("2000-0".into()), None)
+            .await
+            .unwrap();
+        for id in ["1000-0", "2000-0", "3000-0"] {
+            engine
+                .publish(
+                    &tenant,
+                    "min-id",
+                    PublishInput {
+                        id: Some(id.into()),
+                        payload: json!({ "id": id }),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let kept = engine
+            .read(&tenant, "min-id", ReadOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            kept.iter()
+                .map(|event| event.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["2000-0", "3000-0"]
+        );
+
+        engine
+            .create_topic(&tenant, "age", None, None, Some(100))
+            .await
+            .unwrap();
+        let old = format!("{}-0", now_ms() - 10_000);
+        engine
+            .publish(
+                &tenant,
+                "age",
+                PublishInput {
+                    id: Some(old),
+                    payload: json!({ "id": "old" }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let fresh = engine
+            .publish(
+                &tenant,
+                "age",
+                PublishInput {
+                    payload: json!({ "id": "fresh" }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let retained = engine
+            .read(&tenant, "age", ReadOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].id, fresh.id);
+
+        // A pending entry trimmed by age retention must surface as a gap.
+        engine
+            .create_topic(&tenant, "gap", None, None, Some(50))
+            .await
+            .unwrap();
+        let old_gap = format!("{}-0", now_ms() - 20);
+        engine
+            .publish(
+                &tenant,
+                "gap",
+                PublishInput {
+                    id: Some(old_gap.clone()),
+                    payload: json!({ "id": "gap" }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        engine
+            .create_group(&tenant, "gap", "workers", "0-0")
+            .await
+            .unwrap();
+        let delivered = engine
+            .read_group(
+                &tenant,
+                "gap",
+                "workers",
+                GroupReadOptions {
+                    consumer: "worker-a".into(),
+                    count: Some(10),
+                    block_ms: None,
+                    auto_ack: false,
+                    claim_idle_ms: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(delivered.len(), 1);
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        engine
+            .publish(
+                &tenant,
+                "gap",
+                PublishInput {
+                    payload: json!({ "id": "new" }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let error = engine
+            .read_group(
+                &tenant,
+                "gap",
+                "workers",
+                GroupReadOptions {
+                    consumer: "worker-b".into(),
+                    count: Some(10),
+                    block_ms: None,
+                    auto_ack: false,
+                    claim_idle_ms: Some(1),
+                },
+            )
+            .await
+            .expect_err("age-trimmed pending entry must surface as a gap");
+        assert_eq!(error.code, "retention_gap");
+        assert!(error.message.contains(&old_gap));
+
+        let _ = engine.delete_topic(&tenant, "min-id").await;
+        let _ = engine.delete_topic(&tenant, "age").await;
+        let _ = engine.delete_topic(&tenant, "gap").await;
     }
 
     #[tokio::test]

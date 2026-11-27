@@ -68,6 +68,28 @@ export class MemoryStreamEngine implements StreamEngine {
     return (seqA || 0) - (seqB || 0);
   }
 
+  /** Latest min-id required by minId and age-based retentionMs. */
+  private effectiveMinId(topic: TopicConfig, now = Date.now()): string | null {
+    const configured = topic.minId && String(topic.minId).trim() ? String(topic.minId) : null;
+    const retained = topic.retentionMs && topic.retentionMs > 0
+      ? `${Math.max(0, now - topic.retentionMs)}-0`
+      : null;
+    if (configured && retained) return this.compareIds(configured, retained) >= 0 ? configured : retained;
+    return configured || retained;
+  }
+
+  private trimEvents(events: StreamEvent[], topic: TopicConfig, now = Date.now()): void {
+    const minId = this.effectiveMinId(topic, now);
+    if (minId) {
+      for (let i = events.length - 1; i >= 0; i--) {
+        if (this.compareIds(events[i].id, minId) < 0) events.splice(i, 1);
+      }
+    }
+    if (topic.maxLen && topic.maxLen > 0 && events.length > topic.maxLen) {
+      events.splice(0, events.length - topic.maxLen);
+    }
+  }
+
   async createTopic(tenant: string, name: string, config?: Partial<TopicConfig>): Promise<TopicConfig> {
     const k = this.tKey(tenant, name);
     const existing = this.topics.get(k);
@@ -81,9 +103,9 @@ export class MemoryStreamEngine implements StreamEngine {
       updatedAt: now,
     };
     this.topics.set(k, topic);
-    if (!this.streams.has(k)) {
-      this.streams.set(k, []);
-    }
+    const events = this.streams.get(k) || [];
+    this.trimEvents(events, topic, now);
+    this.streams.set(k, events);
     return topic;
   }
 
@@ -147,16 +169,13 @@ export class MemoryStreamEngine implements StreamEngine {
       payload: input.payload,
       key: input.key,
       headers: input.headers,
-      timestamp: Date.now(),
+      timestamp: Number(id.split('-')[0]) || Date.now(),
     };
 
     events.push(event);
 
-    // Apply trimming
-    if (topic.maxLen && topic.maxLen > 0 && events.length > topic.maxLen) {
-      const drop = events.length - topic.maxLen;
-      events.splice(0, drop);
-    }
+    // Apply min-id/age retention, then max-length.
+    this.trimEvents(events, topic);
 
     this.streams.set(k, events);
     return event;

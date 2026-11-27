@@ -157,6 +157,11 @@ struct Envelope {
     consumer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     receipt: Option<String>,
+    /// Delivery generation. Incremented on every consume so an old receipt
+    /// can never ack/nack a newer delivery (or a re-published message that
+    /// reused the same id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generation: Option<i64>,
 }
 
 fn default_max_attempts() -> i64 {
@@ -619,11 +624,34 @@ fn signal_channel(tenant: &str, name: &str) -> String {
     format!("{}signal", keys_for(tenant, name).prefix)
 }
 
-/// Opaque, unguessable lease receipt (144 bits, base64url).
-fn new_receipt() -> String {
+/// Opaque, unguessable lease receipt (144 bits, base64url) with the delivery
+/// generation appended as `.<generation>`. Legacy receipts without a suffix
+/// remain valid for generation 0 during a rolling deploy.
+fn new_receipt_token() -> String {
     let mut bytes = [0u8; 18];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
     format!("rcpt_{}", URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn new_receipt(generation: i64) -> String {
+    format!("{}.{}", new_receipt_token(), generation.max(0))
+}
+
+fn receipt_generation(receipt: &str) -> Option<i64> {
+    let (_, suffix) = receipt.rsplit_once('.')?;
+    if suffix.is_empty() || !suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    suffix.parse().ok()
+}
+
+fn receipt_matches_generation(receipt: &str, generation: Option<i64>) -> bool {
+    match receipt_generation(receipt) {
+        Some(expected) => expected == generation.unwrap_or(0),
+        // Legacy receipts have no generation; accept them only while the
+        // message has never been delivered by the new implementation.
+        None => generation.unwrap_or(0) <= 0,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -932,7 +960,9 @@ impl MemoryStore {
             };
             row.envelope.attempts += 1;
             row.envelope.available_at = None;
-            let receipt = new_receipt();
+            let generation = row.envelope.generation.unwrap_or(0) + 1;
+            row.envelope.generation = Some(generation);
+            let receipt = new_receipt(generation);
             let deadline = now + visibility_timeout_seconds * 1000;
             row.envelope.receipt = Some(receipt.clone());
             row.envelope.consumer = Some(consumer.to_string());
@@ -955,9 +985,19 @@ impl MemoryStore {
         let Some(queue) = state.queues.get_mut(&mem_key(tenant, name)) else {
             return Ok(None);
         };
-        let Some(id) = queue.receipts.remove(receipt) else {
+        let Some(id) = queue.receipts.get(receipt).cloned() else {
             return Ok(None);
         };
+        let generation = queue
+            .messages
+            .get(&id)
+            .and_then(|row| row.envelope.generation);
+        if !receipt_matches_generation(receipt, generation) {
+            queue.receipts.remove(receipt);
+            queue.inflight.remove(receipt);
+            return Ok(None);
+        }
+        queue.receipts.remove(receipt);
         queue.inflight.remove(receipt);
         queue.messages.remove(&id);
         queue.counters.acked += 1;
@@ -994,9 +1034,19 @@ impl MemoryStore {
             let Some(queue) = state.queues.get_mut(&mem_key(tenant, name)) else {
                 return Ok(None);
             };
-            let Some(id) = queue.receipts.remove(receipt) else {
+            let Some(id) = queue.receipts.get(receipt).cloned() else {
                 return Ok(None);
             };
+            let generation = queue
+                .messages
+                .get(&id)
+                .and_then(|row| row.envelope.generation);
+            if !receipt_matches_generation(receipt, generation) {
+                queue.receipts.remove(receipt);
+                queue.inflight.remove(receipt);
+                return Ok(None);
+            }
+            queue.receipts.remove(receipt);
             queue.inflight.remove(receipt);
             let Some(row) = queue.messages.get_mut(&id) else {
                 return Ok(None);
@@ -1493,7 +1543,14 @@ impl RedisStore {
         ];
         let out: Vec<String> = self.eval(PUBLISH_LUA, &eval_keys, &args).await?;
         let result_id = out.first().cloned().unwrap_or_else(|| id.clone());
-        let duplicate = out.get(1).map(|value| value == "1").unwrap_or(false);
+        let status = out.get(1).map(String::as_str).unwrap_or("0");
+        if status == "2" {
+            return Err(QueueError::new(
+                "conflict",
+                format!("message '{id}' already exists"),
+            ));
+        }
+        let duplicate = status == "1";
         let message = self
             .get_message(tenant, name, &result_id)
             .await?
@@ -1610,7 +1667,7 @@ impl RedisStore {
         self.reclaim_expired(tenant, name, now).await?;
         let keys = keys_for(tenant, name);
         let receipts = (0..max_messages.max(1))
-            .map(|_| new_receipt())
+            .map(|_| new_receipt_token())
             .collect::<Vec<_>>();
         let receipts_json = serde_json::to_string(&receipts)
             .map_err(|error| QueueError::new("internal", error.to_string()))?;
@@ -1996,6 +2053,12 @@ const PUBLISH_LUA: &str = r#"
       return {existing, '1'}
     end
   end
+  -- Reject a reused message id before touching any key, matching the memory
+  -- backend. A producer retry must never overwrite a queued/in-flight message
+  -- whose old receipt could still ack it.
+  if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 1 then
+    return {ARGV[1], '2'}
+  end
   redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
   redis.call('HSET', KEYS[2], ARGV[1], ARGV[6])
   if ARGV[7] ~= '' then redis.call('HSET', KEYS[3], ARGV[1], ARGV[7]) end
@@ -2045,9 +2108,10 @@ const CONSUME_LUA: &str = r#"
       redis.call('ZREM', KEYS[1], id)
       local env = cjson.decode(raw)
       env.attempts = (env.attempts or 0) + 1
+      env.generation = (env.generation or 0) + 1
       env.available_at = nil
       ri = ri + 1
-      local receipt = receipts[ri]
+      local receipt = receipts[ri] .. '.' .. tostring(env.generation)
       env.receipt = receipt
       env.consumer = ARGV[4]
       local deadline = tonumber(ARGV[1]) + tonumber(ARGV[3])
@@ -2063,8 +2127,26 @@ const CONSUME_LUA: &str = r#"
 "#;
 
 const ACK_LUA: &str = r#"
+  local expected = string.match(ARGV[1], '%.(%d+)$')
   local id = redis.call('HGET', KEYS[4], ARGV[1])
   if not id then return '' end
+  local raw = redis.call('HGET', KEYS[1], id)
+  if raw then
+    local env = cjson.decode(raw)
+    local generation = tonumber(env.generation or 0)
+    if expected and tonumber(expected) ~= generation then
+      -- A delayed receipt from an older delivery must not delete the
+      -- current message. Drop only the stale lease bookkeeping.
+      redis.call('HDEL', KEYS[4], ARGV[1])
+      redis.call('ZREM', KEYS[5], ARGV[1])
+      return ''
+    end
+    if not expected and generation > 0 then
+      redis.call('HDEL', KEYS[4], ARGV[1])
+      redis.call('ZREM', KEYS[5], ARGV[1])
+      return ''
+    end
+  end
   redis.call('HDEL', KEYS[4], ARGV[1])
   redis.call('ZREM', KEYS[5], ARGV[1])
   redis.call('HDEL', KEYS[1], id)
@@ -2075,6 +2157,7 @@ const ACK_LUA: &str = r#"
 "#;
 
 const NACK_LUA: &str = r#"
+  local expected = string.match(ARGV[1], '%.(%d+)$')
   local id = redis.call('HGET', KEYS[2], ARGV[1])
   if not id then return {} end
   local raw = redis.call('HGET', KEYS[1], id)
@@ -2082,6 +2165,9 @@ const NACK_LUA: &str = r#"
   redis.call('ZREM', KEYS[3], ARGV[1])
   if not raw then return {} end
   local env = cjson.decode(raw)
+  local generation = tonumber(env.generation or 0)
+  if expected and tonumber(expected) ~= generation then return {} end
+  if not expected and generation > 0 then return {} end
   env.receipt = nil
   env.consumer = nil
   if ARGV[4] ~= '' then env.last_error = ARGV[4] end
@@ -2143,3 +2229,159 @@ const DELETE_DEAD_LUA: &str = r#"
   redis.call('HDEL', KEYS[3], ARGV[1])
   return 1
 "#;
+
+#[cfg(test)]
+mod valkey_regression_tests {
+    use super::*;
+
+    /// Real-Valkey regression for audit F2. Gated on `QUEUE_TEST_REDIS_URL`
+    /// so the normal unit suite stays hermetic; CI/compose sets the URL.
+    #[tokio::test]
+    async fn valkey_rejects_duplicate_ids_and_old_receipts_cannot_touch_replacements() {
+        let Ok(url) = std::env::var("QUEUE_TEST_REDIS_URL") else {
+            return;
+        };
+        let store = match RedisStore::connect(&url).await {
+            Ok(store) => store,
+            Err(error) => panic!("QUEUE_TEST_REDIS_URL is not usable: {error}"),
+        };
+        let tenant = format!("tenant:f2-{}-{}", std::process::id(), now_ms());
+        let name = "jobs";
+        let _ = store.delete_queue(&tenant, name).await;
+        store
+            .ensure_queue(
+                &tenant,
+                name,
+                QueueOptions {
+                    max_attempts: Some(5),
+                    visibility_timeout_seconds: Some(30),
+                },
+            )
+            .await
+            .expect("create test queue");
+
+        let first = store
+            .publish_message(
+                &tenant,
+                name,
+                PublishInput {
+                    id: Some("same-id".into()),
+                    payload: serde_json::json!({"version": "old"}),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("first publish");
+        assert_eq!(first.id, "same-id");
+        assert!(!first.duplicate);
+
+        let consumed = store
+            .consume_messages(&tenant, name, 1, 30, "consumer-1")
+            .await
+            .expect("consume");
+        assert_eq!(consumed.len(), 1);
+        let old_receipt = consumed[0].receipt.clone();
+        assert!(
+            old_receipt.ends_with(".1"),
+            "receipt must carry the delivery generation: {old_receipt}"
+        );
+
+        // Republishing the same id while the first delivery exists must fail
+        // before any key is overwritten.
+        let conflict = store
+            .publish_message(
+                &tenant,
+                name,
+                PublishInput {
+                    id: Some("same-id".into()),
+                    payload: serde_json::json!({"version": "replacement"}),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("duplicate id must conflict");
+        assert_eq!(conflict.code, "conflict");
+        let original = store
+            .get_message(&tenant, name, "same-id")
+            .await
+            .expect("read original")
+            .expect("original still exists");
+        assert_eq!(original.payload["version"], "old");
+
+        // Even a forged stale receipt entry cannot delete the current
+        // message: the envelope generation is authoritative.
+        let keys = keys_for(&tenant, name);
+        let mut conn = store.conn.clone();
+        let _: i64 = redis::cmd("HSET")
+            .arg(&keys.receipts)
+            .arg("rcpt_forged_0")
+            .arg("same-id")
+            .query_async(&mut conn)
+            .await
+            .expect("inject stale receipt");
+        assert!(store
+            .ack_message(&tenant, name, "rcpt_forged_0")
+            .await
+            .expect("stale ack")
+            .is_none());
+        assert!(store
+            .get_message(&tenant, name, "same-id")
+            .await
+            .expect("read after stale ack")
+            .is_some());
+        let _: i64 = redis::cmd("HSET")
+            .arg(&keys.receipts)
+            .arg("rcpt_forged_0")
+            .arg("same-id")
+            .query_async(&mut conn)
+            .await
+            .expect("re-inject stale receipt");
+        assert!(store
+            .nack_message(&tenant, name, "rcpt_forged_0", true, 0, Some("late"))
+            .await
+            .expect("stale nack")
+            .is_none());
+        assert!(store
+            .get_message(&tenant, name, "same-id")
+            .await
+            .expect("read after stale nack")
+            .is_some());
+
+        // The current generation still acks normally, and a reused id after
+        // ack is not affected by the old receipt.
+        assert_eq!(
+            store
+                .ack_message(&tenant, name, &old_receipt)
+                .await
+                .expect("current ack")
+                .as_deref(),
+            Some("same-id")
+        );
+        store
+            .publish_message(
+                &tenant,
+                name,
+                PublishInput {
+                    id: Some("same-id".into()),
+                    payload: serde_json::json!({"version": "replacement"}),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("republish after ack");
+        assert!(store
+            .ack_message(&tenant, name, &old_receipt)
+            .await
+            .expect("late ack")
+            .is_none());
+        let replacement = store
+            .get_message(&tenant, name, "same-id")
+            .await
+            .expect("read replacement")
+            .expect("replacement survives");
+        assert_eq!(replacement.payload["version"], "replacement");
+
+        let _ = store.purge_queue(&tenant, name).await;
+        let _ = store.delete_queue(&tenant, name).await;
+    }
+}

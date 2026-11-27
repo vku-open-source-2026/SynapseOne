@@ -672,70 +672,85 @@ impl WarehouseStore {
     ) -> Result<DatasetMeta, WarehouseError> {
         let now = iso(Utc::now());
         self.with_conn(tenant, move |conn| {
-            let existing = read_all(
-                conn,
-                "SELECT id FROM _datasets WHERE id = ?",
-                &[Param::Text(input.id.clone())],
-            )
-            .map_err(|error| internal_error(format!("check dataset: {error}")))?;
-            if !existing.rows.is_empty() {
-                return Err(WarehouseError::new(
-                    axum::http::StatusCode::CONFLICT,
-                    "dataset_exists",
-                    format!("dataset '{}' already exists", input.id),
-                ));
-            }
-            let definitions = input
-                .columns
-                .iter()
-                .map(|column| {
-                    format!(
-                        "{} {}",
-                        quote_ident(&column.name),
-                        duck_type(&column.column_type)
-                    )
+            conn.execute_batch("BEGIN")
+                .map_err(|error| internal_error(format!("begin dataset create: {error}")))?;
+            let result = (|| -> Result<DatasetMeta, WarehouseError> {
+                let existing = read_all(
+                    conn,
+                    "SELECT id FROM _datasets WHERE id = ?",
+                    &[Param::Text(input.id.clone())],
+                )
+                .map_err(|error| internal_error(format!("check dataset: {error}")))?;
+                if !existing.rows.is_empty() {
+                    return Err(WarehouseError::new(
+                        axum::http::StatusCode::CONFLICT,
+                        "dataset_exists",
+                        format!("dataset '{}' already exists", input.id),
+                    ));
+                }
+                let definitions = input
+                    .columns
+                    .iter()
+                    .map(|column| {
+                        format!(
+                            "{} {}",
+                            quote_ident(&column.name),
+                            duck_type(&column.column_type)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                execute(
+                    conn,
+                    &format!(
+                        "CREATE TABLE {} ({definitions})",
+                        quote_ident(&table_name(&input.id))
+                    ),
+                    &[],
+                )
+                .map_err(|error| internal_error(format!("create dataset table: {error}")))?;
+                let columns_json = serde_json::to_string(&input.columns)
+                    .map_err(|error| internal_error(format!("encode columns: {error}")))?;
+                execute(
+                    conn,
+                    &format!(
+                        "INSERT INTO _datasets ({DATASET_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+                    ),
+                    &[
+                        Param::Text(input.id.clone()),
+                        Param::Text(input.name.clone()),
+                        Param::Text(input.description.clone()),
+                        Param::Text(columns_json),
+                        Param::Text(input.mode.clone()),
+                        input.stream_topic.clone().map_or(Param::Null, Param::Text),
+                        Param::Text(now.clone()),
+                        Param::Text(now.clone()),
+                    ],
+                )
+                .map_err(|error| internal_error(format!("insert dataset metadata: {error}")))?;
+                Ok(DatasetMeta {
+                    id: input.id.clone(),
+                    name: input.name.clone(),
+                    description: input.description.clone(),
+                    columns: input.columns.clone(),
+                    mode: input.mode.clone(),
+                    stream_topic: input.stream_topic.clone(),
+                    row_count: 0,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
                 })
-                .collect::<Vec<_>>()
-                .join(", ");
-            execute(
-                conn,
-                &format!(
-                    "CREATE TABLE {} ({definitions})",
-                    quote_ident(&table_name(&input.id))
-                ),
-                &[],
-            )
-            .map_err(|error| internal_error(format!("create dataset table: {error}")))?;
-            let columns_json = serde_json::to_string(&input.columns)
-                .map_err(|error| internal_error(format!("encode columns: {error}")))?;
-            execute(
-                conn,
-                &format!(
-                    "INSERT INTO _datasets ({DATASET_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
-                ),
-                &[
-                    Param::Text(input.id.clone()),
-                    Param::Text(input.name.clone()),
-                    Param::Text(input.description.clone()),
-                    Param::Text(columns_json),
-                    Param::Text(input.mode.clone()),
-                    input.stream_topic.clone().map_or(Param::Null, Param::Text),
-                    Param::Text(now.clone()),
-                    Param::Text(now.clone()),
-                ],
-            )
-            .map_err(|error| internal_error(format!("insert dataset metadata: {error}")))?;
-            Ok(DatasetMeta {
-                id: input.id,
-                name: input.name,
-                description: input.description,
-                columns: input.columns,
-                mode: input.mode,
-                stream_topic: input.stream_topic,
-                row_count: 0,
-                created_at: now.clone(),
-                updated_at: now,
-            })
+            })();
+            match result {
+                Ok(dataset) => {
+                    conn.execute_batch("COMMIT")
+                        .map_err(|error| internal_error(format!("commit dataset create: {error}")))?;
+                    Ok(dataset)
+                }
+                Err(error) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    Err(error)
+                }
+            }
         })
         .await
     }
@@ -800,46 +815,61 @@ impl WarehouseStore {
     pub async fn delete_dataset(&self, tenant: &str, id: &str) -> Result<bool, WarehouseError> {
         let id = id.to_string();
         self.with_conn(tenant, move |conn| {
-            let existing = read_all(
-                conn,
-                "SELECT id FROM _datasets WHERE id = ?",
-                &[Param::Text(id.clone())],
-            )
-            .map_err(|error| internal_error(format!("check dataset: {error}")))?;
-            if existing.rows.is_empty() {
-                return Ok(false);
+            conn.execute_batch("BEGIN")
+                .map_err(|error| internal_error(format!("begin dataset delete: {error}")))?;
+            let result = (|| -> Result<bool, WarehouseError> {
+                let existing = read_all(
+                    conn,
+                    "SELECT id FROM _datasets WHERE id = ?",
+                    &[Param::Text(id.clone())],
+                )
+                .map_err(|error| internal_error(format!("check dataset: {error}")))?;
+                if existing.rows.is_empty() {
+                    return Ok(false);
+                }
+                execute(
+                    conn,
+                    &format!("DROP TABLE IF EXISTS {}", quote_ident(&table_name(&id))),
+                    &[],
+                )
+                .map_err(|error| internal_error(format!("drop dataset table: {error}")))?;
+                execute(
+                    conn,
+                    "DELETE FROM _jobs WHERE target_dataset_id = ?",
+                    &[Param::Text(id.clone())],
+                )
+                .map_err(|error| internal_error(format!("delete dataset jobs: {error}")))?;
+                execute(
+                    conn,
+                    "DELETE FROM _ingest_events WHERE dataset_id = ?",
+                    &[Param::Text(id.clone())],
+                )
+                .map_err(|error| internal_error(format!("delete dataset markers: {error}")))?;
+                execute(
+                    conn,
+                    "DELETE FROM _stream_state WHERE dataset_id = ?",
+                    &[Param::Text(id.clone())],
+                )
+                .map_err(|error| internal_error(format!("delete dataset stream state: {error}")))?;
+                execute(
+                    conn,
+                    "DELETE FROM _datasets WHERE id = ?",
+                    &[Param::Text(id.clone())],
+                )
+                .map_err(|error| internal_error(format!("delete dataset: {error}")))?;
+                Ok(true)
+            })();
+            match result {
+                Ok(deleted) => {
+                    conn.execute_batch("COMMIT")
+                        .map_err(|error| internal_error(format!("commit dataset delete: {error}")))?;
+                    Ok(deleted)
+                }
+                Err(error) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    Err(error)
+                }
             }
-            execute(
-                conn,
-                &format!("DROP TABLE IF EXISTS {}", quote_ident(&table_name(&id))),
-                &[],
-            )
-            .map_err(|error| internal_error(format!("drop dataset table: {error}")))?;
-            execute(
-                conn,
-                "DELETE FROM _jobs WHERE target_dataset_id = ?",
-                &[Param::Text(id.clone())],
-            )
-            .map_err(|error| internal_error(format!("delete dataset jobs: {error}")))?;
-            execute(
-                conn,
-                "DELETE FROM _ingest_events WHERE dataset_id = ?",
-                &[Param::Text(id.clone())],
-            )
-            .map_err(|error| internal_error(format!("delete dataset markers: {error}")))?;
-            execute(
-                conn,
-                "DELETE FROM _stream_state WHERE dataset_id = ?",
-                &[Param::Text(id.clone())],
-            )
-            .map_err(|error| internal_error(format!("delete dataset stream state: {error}")))?;
-            execute(
-                conn,
-                "DELETE FROM _datasets WHERE id = ?",
-                &[Param::Text(id)],
-            )
-            .map_err(|error| internal_error(format!("delete dataset: {error}")))?;
-            Ok(true)
         })
         .await
     }

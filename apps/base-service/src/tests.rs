@@ -3316,10 +3316,25 @@ async fn search_drops_rows_missing_from_the_primary_store() {
 
 type FaststoreRequests = Arc<Mutex<Vec<(String, String, HashMap<String, String>, String)>>>;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct FaststoreCapture {
     stored: Arc<Mutex<HashMap<String, Value>>>,
     requests: FaststoreRequests,
+    hold_puts: Arc<std::sync::atomic::AtomicBool>,
+    put_arrived: Arc<tokio::sync::Semaphore>,
+    put_release: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for FaststoreCapture {
+    fn default() -> Self {
+        Self {
+            stored: Arc::new(Mutex::new(HashMap::new())),
+            requests: Arc::new(Mutex::new(Vec::new())),
+            hold_puts: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            put_arrived: Arc::new(tokio::sync::Semaphore::new(0)),
+            put_release: Arc::new(tokio::sync::Semaphore::new(0)),
+        }
+    }
 }
 
 async fn faststore_stub(
@@ -3371,6 +3386,10 @@ async fn faststore_stub(
                 }
             }
             "PUT" => {
+                if capture.hold_puts.load(std::sync::atomic::Ordering::SeqCst) {
+                    capture.put_arrived.add_permits(1);
+                    let _ = capture.put_release.acquire().await;
+                }
                 let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                 capture
                     .stored
@@ -3510,6 +3529,84 @@ async fn cache_miss_write_hit_tenant_headers_and_invalidation() {
         .await
         .contains_key(&Cache::document_cache_key("collection-1", "doc-2")));
     assert_eq!(cache.metrics().deletes, 2);
+}
+
+#[tokio::test]
+async fn cache_fill_after_update_cannot_resurrect_a_stale_document() {
+    let (url, capture) = spawn_faststore().await;
+    let mut config = Config::for_test();
+    config.faststore_service_url = url;
+    config.cache_ttl_seconds = 60;
+    config.cache_timeout_ms = 2_000;
+    let state = AppState::new(Store::connect(None).await.expect("memory store"), config);
+    let app = build_app(state);
+    let headers = user_headers("tenant-a", "user-1");
+    create_collection(&app, &headers, json!({"name": "users"})).await;
+    create_doc(
+        &app,
+        &headers,
+        "users",
+        json!({"id": "doc-1", "data": {"name": "old"}}),
+    )
+    .await;
+    capture.stored.lock().await.clear();
+
+    // Hold the cache fill of a GET after its Postgres read, then commit an
+    // update + invalidation while the fill is still in flight.
+    capture
+        .hold_puts
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let get_task = tokio::spawn({
+        let app = app.clone();
+        let headers = headers.clone();
+        async move {
+            call(
+                &app,
+                "GET",
+                "/v1/base/collections/users/documents/doc-1",
+                &headers,
+                None,
+            )
+            .await
+        }
+    });
+    let _ = capture.put_arrived.acquire().await.unwrap();
+
+    let (status, _, updated) = call(
+        &app,
+        "PUT",
+        "/v1/base/collections/users/documents/doc-1",
+        &headers,
+        Some(json!({"data": {"name": "new"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["version"], 2);
+
+    capture.put_release.add_permits(1);
+    let (_status, _, _stale_response) = get_task.await.expect("GET task");
+    // The in-flight GET may return the value it read, but it must not leave
+    // the old value in the cache after the writer's invalidation.
+    let still_cached = capture.stored.lock().await.clone();
+    assert!(
+        !still_cached.keys().any(|key| key.ends_with(":doc-1")),
+        "stale document resurrected after invalidation: {still_cached:?}"
+    );
+    capture
+        .hold_puts
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    let (status, _, fresh) = call(
+        &app,
+        "GET",
+        "/v1/base/collections/users/documents/doc-1",
+        &headers,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fresh["version"], 2);
+    assert_eq!(fresh["data"]["name"], "new");
 }
 
 #[tokio::test]

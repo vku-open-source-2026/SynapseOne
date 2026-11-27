@@ -8,6 +8,13 @@
       "when": 1792554131564,
       "tag": "0000_absent_nemesis",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1795762052088,
+      "tag": "0001_lds_scope_slug",
+      "breakpoints": true
     }
   ]
 }

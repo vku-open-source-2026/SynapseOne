@@ -271,6 +271,27 @@ test('production fails closed on missing secret, memory engine and wildcard CORS
   }));
 });
 
+test('minId and retentionMs prune in-memory streams', async () => {
+  const minTopic = await call('PUT', '/v1/stream/topics/min-topic', { minId: '2000-0' });
+  assert.equal(minTopic.status, 201);
+  for (const id of ['1000-0', '2000-0', '3000-0']) {
+    const pub = await call('POST', '/v1/stream/topics/min-topic/events', { id, payload: { id } });
+    assert.equal(pub.status, 201, JSON.stringify(pub.json));
+  }
+  const kept = await call('POST', '/v1/stream/topics/min-topic/read', { count: 10 });
+  assert.deepEqual(kept.json.events.map((e: any) => e.id), ['2000-0', '3000-0']);
+
+  const ageTopic = await call('PUT', '/v1/stream/topics/age-topic', { retentionMs: 1000 });
+  assert.equal(ageTopic.status, 201);
+  const old = `${Date.now() - 10_000}-0`;
+  await call('POST', '/v1/stream/topics/age-topic/events', { id: old, payload: { id: 'old' } });
+  const fresh = await call('POST', '/v1/stream/topics/age-topic/events', { payload: { id: 'fresh' } });
+  assert.equal(fresh.status, 201);
+  const retained = await call('POST', '/v1/stream/topics/age-topic/read', { count: 10 });
+  assert.equal(retained.json.count, 1);
+  assert.notEqual(retained.json.events[0].id, old);
+});
+
 test('mutation audit records actor, tenant, action and result (#32)', async () => {
   __clearAudit();
   const topic = await call('PUT', '/v1/stream/topics/audit-topic', { maxLen: 100 });

@@ -35,6 +35,7 @@ import { upsertNodes, upsertEdges, getNode, subgraph, deleteNode, graphStats } f
 import { upsertFeatures, listFeatures, near, within, deleteFeature, geoStats } from './gis';
 import {
   getCachedDocument, setCachedDocument, deleteCachedDocument, deleteCachedDocuments, cacheMetrics,
+  cacheEnabled,
 } from './cache';
 
 dotenv.config();
@@ -738,9 +739,28 @@ export function createApp(): express.Express {
     const as = req.query.as === undefined ? 'data' : String(req.query.as);
     if (as !== 'data' && as !== 'object') return res.status(400).json({ error: 'invalid_view', message: "as must be 'data' or 'object'" });
     const cached = await getCachedDocument(req, loaded.collection.id, id);
-    const doc = cached ?? await getDocumentRec(loaded.collection.id, id);
+    let doc = cached ?? await getDocumentRec(loaded.collection.id, id);
     if (!doc) return res.status(404).json({ error: 'not_found', message: `document '${id}' not found` });
-    if (!cached) await setCachedDocument(req, doc);
+    if (!cached && cacheEnabled()) {
+      // Pre-fill recheck: a concurrent update may have committed and
+      // invalidated the cache while this GET was reading Postgres.
+      const docVersion = doc.version;
+      const docUpdatedAt = doc.updated_at;
+      const current = await getDocumentRec(loaded.collection.id, id);
+      const unchanged = (candidate: { version: number; updated_at: string } | null) =>
+        !!candidate && candidate.version === docVersion && candidate.updated_at === docUpdatedAt;
+      if (!current) return res.status(404).json({ error: 'not_found', message: `document '${id}' not found` });
+      if (unchanged(current)) {
+        await setCachedDocument(req, doc);
+        // Post-fill recheck closes the smaller window between the precheck
+        // and the cache SET. If a write landed there, remove the stale fill;
+        // the writer's own invalidation may have run before the fill.
+        const after = await getDocumentRec(loaded.collection.id, id);
+        if (!unchanged(after)) await deleteCachedDocument(req, loaded.collection.id, id);
+      } else {
+        doc = current;
+      }
+    }
     res.json({ ...toApiDocument(doc, as, loaded.collection.mapping), collection: loaded.collection.name });
   });
 

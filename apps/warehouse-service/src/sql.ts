@@ -30,6 +30,155 @@ const FORBIDDEN_SQL = new RegExp(
   'i',
 );
 
+const SQL_KEYWORDS = new Set([
+  "all", "and", "any", "array", "as", "asc", "at", "between", "bigint", "bit", "blob", "bool", "boolean",
+  "by", "bytea", "case", "cast", "char", "character", "collate", "cross", "cube", "current", "date", "day",
+  "decimal", "desc", "distinct", "double", "else", "end", "escape", "except", "exclude", "exists", "filter",
+  "first", "float", "following", "for", "from", "full", "group", "grouping", "groups", "having", "hour",
+  "ilike", "in", "inner", "int", "integer", "intersect", "interval", "is", "join", "json", "last", "lateral",
+  "left", "like", "limit", "list", "map", "minute", "month", "natural", "not", "null", "nulls", "numeric",
+  "offset", "on", "only", "or", "order", "outer", "over", "partition", "preceding", "qualify", "range",
+  "real", "recursive", "right", "rollup", "row", "rows", "second", "select", "sets", "similar", "smallint",
+  "some", "struct", "table", "text", "then", "time", "timestamp", "timestamptz", "tinyint", "to", "trim",
+  "try_cast", "union", "unique", "unpivot", "using", "values", "varbit", "varchar", "when", "where",
+  "window", "with", "within", "year",
+]);
+
+const APPROVED_FUNCTIONS = new Set([
+  "abs", "acos", "age", "any_value", "approx_count_distinct", "approx_quantile", "approx_top_k", "arg_max",
+  "arg_min", "array_agg", "array_append", "array_cat", "array_contains", "array_cosine_distance",
+  "array_cosine_similarity", "array_distance", "array_distinct", "array_extract", "array_filter",
+  "array_has", "array_indexof", "array_inner_product", "array_length", "array_negative_inner_product",
+  "array_position", "array_prepend", "array_reduce", "array_resize", "array_reverse", "array_slice",
+  "array_sort", "array_to_string", "array_transform", "array_unique", "array_value", "array_where",
+  "array_zip", "ascii", "asin", "atan", "atan2", "avg", "bar", "bit_and", "bit_count", "bit_length",
+  "bit_or", "bit_xor", "bool_and", "bool_or", "cardinality", "ceil", "ceiling", "chr", "coalesce", "concat",
+  "concat_ws", "contains", "corr", "cos", "cot", "count", "covar_pop", "covar_samp", "cume_dist",
+  "current_database", "current_query", "current_schema", "damerau_levenshtein", "date_add", "date_diff",
+  "date_part", "date_sub", "date_trunc", "datediff", "datepart", "datetrunc", "day", "dayname", "dayofmonth",
+  "dayofweek", "dayofyear", "decode", "degrees", "dense_rank", "editdist3", "encode", "ends_with", "entropy",
+  "epoch", "epoch_ms", "era", "even", "exp", "factorial", "favg", "filter", "first_value", "flatten",
+  "floor", "format", "from_base64", "from_json", "fsum", "gamma", "gcd", "generate_series",
+  "generate_subscripts", "gen_random_uuid", "greatest", "group_concat", "grouping", "hamming", "hash", "hex",
+  "histogram", "hour", "if", "iff", "ifnull", "instr", "isinf", "isnan", "isfinite", "jaccard", "json",
+  "json_array", "json_array_length", "json_contains", "json_each", "json_exists", "json_extract",
+  "json_extract_path", "json_extract_path_text", "json_extract_string", "json_group_array",
+  "json_group_object", "json_group_structure", "json_keys", "json_merge_patch", "json_object", "json_pretty",
+  "json_quote", "json_structure", "json_transform", "json_transform_strict", "json_type", "json_valid",
+  "json_value", "kahan_sum", "lag", "last_day", "last_value", "lcm", "lead", "least", "left", "len",
+  "length", "levenshtein", "list", "list_agg", "list_aggregate", "list_any_value", "list_append",
+  "list_concat", "list_contains", "list_cosine_distance", "list_cosine_similarity", "list_distance",
+  "list_distinct", "list_dot_product", "list_extract", "list_filter", "list_grade_up", "list_has",
+  "list_has_all", "list_has_any", "list_indexof", "list_inner_product", "list_intersect", "list_length",
+  "list_negative_inner_product", "list_position", "list_prepend", "list_reduce", "list_reverse",
+  "list_reverse_sort", "list_select", "list_slice", "list_sort", "list_transform", "list_unique",
+  "list_value", "list_where", "list_zip", "ln", "log", "log10", "log2", "lower", "lpad", "ltrim",
+  "make_date", "make_time", "make_timestamp", "make_timestamptz", "map", "map_concat", "map_contains",
+  "map_contains_entry", "map_contains_value", "map_entries", "map_extract", "map_extract_value",
+  "map_from_entries", "map_keys", "map_values", "max", "md5", "mean", "median", "microsecond", "millennium",
+  "millisecond", "min", "minute", "mismatches", "mode", "month", "monthname", "nanosecond", "nextafter",
+  "now", "nth", "nth_value", "ntile", "nullif", "nvl", "octet_length", "ord", "overlay", "percent_rank",
+  "pi", "position", "pow", "power", "printf", "product", "quarter", "quantile", "quantile_cont",
+  "quantile_disc", "radians", "random", "range", "rank", "regr_avgx", "regr_avgy", "regr_count",
+  "regr_intercept", "regr_r2", "regr_slope", "regexp_extract", "regexp_extract_all", "regexp_full_match",
+  "regexp_matches", "regexp_replace", "repeat", "replace", "reverse", "right", "round", "row_number",
+  "row_to_json", "rpad", "rtrim", "second", "sequence", "setseed", "sha1", "sha256", "sign", "sin", "size",
+  "sort", "split", "split_part", "sqrt", "starts_with", "stddev", "stddev_pop", "stddev_samp", "strftime",
+  "string_agg", "string_split", "string_split_regex", "strip_accents", "strptime", "struct_extract",
+  "struct_insert", "struct_keys", "struct_pack", "struct_values", "substr", "substring", "suffix", "sum",
+  "sumkahan", "tan", "time_bucket", "timezone", "to_base64", "to_days", "to_hours", "to_json",
+  "to_microseconds", "to_milliseconds", "to_minutes", "to_months", "to_seconds", "to_timestamp", "to_weeks",
+  "to_years", "today", "transaction_timestamp", "trim", "trunc", "typeof", "ucfirst", "unicode", "unnest",
+  "upper", "url_decode", "url_encode", "uuid", "uuid_extract_timestamp", "var_pop", "var_samp", "variance",
+  "weekday", "weekofyear", "xor", "year", "yearweek",
+]);
+
+
+/** Names that must never appear as a table/function reference, even quoted,
+ *  schema-qualified or without the call parentheses. */
+function dangerousFunctionName(name: string): boolean {
+  return name.startsWith('duckdb_') || name.startsWith('read_') || [
+    'query', 'query_table', 'glob', 'getenv', 'sniff_csv', 'parquet_metadata',
+    'parquet_schema', 'sqlite_scan', 'postgres_scan', 'mysql_scan',
+    'iceberg_scan', 'delta_scan', 'parquet_scan', 'csv_scan', 'json_scan',
+    'ndjson_scan', 'avro_scan',
+  ].includes(name);
+}
+
+/** Reject every function call that is not explicitly approved. Quoted and
+ *  schema-qualified calls are rejected regardless of the bare name: DuckDB
+ *  resolves `"query_table"`, `main.query_table` and `"main"."duckdb_tables"`
+ *  to the same dangerous builtins that the literal mask used to hide. */
+function validateFunctionCalls(sql: string): void {
+  let i = 0;
+  while (i < sql.length) {
+    const ch = sql[i];
+    if (ch === "'") {
+      i++;
+      while (i < sql.length) {
+        if (sql[i] === "'") {
+          if (sql[i + 1] === "'") { i += 2; continue; }
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === '$') {
+      const closeTag = sql.indexOf('$', i + 1);
+      if (closeTag > i) {
+        const tag = sql.slice(i, closeTag + 1);
+        if (/^[A-Za-z0-9_]*$/.test(tag.slice(1, -1))) {
+          const close = sql.indexOf(tag, closeTag + 1);
+          if (close >= 0) { i = close + tag.length; continue; }
+        }
+      }
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      i++;
+      const contentStart = i;
+      while (i < sql.length) {
+        if (sql[i] === '"') {
+          if (sql[i + 1] === '"') { i += 2; continue; }
+          break;
+        }
+        i++;
+      }
+      const content = sql.slice(contentStart, i).replace(/""/g, '"').toLowerCase();
+      if (i < sql.length) i++;
+      if (dangerousFunctionName(content)) {
+        throw new Error(`quoted references to '${content}' are not allowed`);
+      }
+      while (i < sql.length && /\s/.test(sql[i])) i++;
+      if (sql[i] === '(') throw new Error('quoted function names are not allowed');
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      const start = i;
+      i++;
+      while (i < sql.length && /[A-Za-z0-9_$]/.test(sql[i])) i++;
+      const name = sql.slice(start, i).toLowerCase();
+      let lookahead = i;
+      while (lookahead < sql.length && /\s/.test(sql[lookahead])) lookahead++;
+      if (sql[lookahead] === '(') {
+        let back = start;
+        while (back > 0 && /\s/.test(sql[back - 1])) back--;
+        if (back > 0 && sql[back - 1] === '.') {
+          throw new Error(`schema-qualified function calls are not allowed: ${name}`);
+        }
+        if (!SQL_KEYWORDS.has(name) && !APPROVED_FUNCTIONS.has(name)) {
+          throw new Error(`SQL function '${name}' is not approved`);
+        }
+      }
+      continue;
+    }
+    i++;
+  }
+}
+
 export function quoteIdent(name: string): string {
   return `"${name.replace(/"/g, '""')}"`;
 }
@@ -131,6 +280,7 @@ export function assertReadOnlySql(raw: unknown): string {
   if (!/^(select|with)\b/i.test(masked)) {
     throw new Error('only read-only SELECT/WITH queries are allowed');
   }
+  validateFunctionCalls(withoutTrailing);
   const forbidden = masked.match(FORBIDDEN_SQL);
   if (forbidden) {
     throw new Error(`SQL contains a forbidden keyword: ${forbidden[1]}`);

@@ -55,11 +55,11 @@ test('registry validation normalizes defaults to the safest bucket', () => {
   assert.equal(validateAttributeRegistry('nope').ok, false);
 });
 
-test('ngsi-ld shaped values round-trip unchanged', () => {
-  const shaped = { type: 'Property', value: 42, unitCode: 'C62' };
-  assert.equal(toNgsiLdAttribute('x', shaped), shaped);
-  const rel = { type: 'Relationship', object: 'urn:ngsi-ld:Area:danang' };
-  assert.equal(toNgsiLdAttribute('x', rel), rel);
+test('ngsi-ld shaped values are rebuilt from the field allowlist', () => {
+  const shaped = { type: 'Property', value: 42, unitCode: 'C62', _core: { tenantId: 'evil' } };
+  assert.deepEqual(toNgsiLdAttribute('x', shaped), { type: 'Property', value: 42 });
+  const rel = { type: 'Relationship', object: 'urn:ngsi-ld:Area:danang', value: 'ignored' };
+  assert.deepEqual(toNgsiLdAttribute('x', rel), { type: 'Relationship', object: 'urn:ngsi-ld:Area:danang' });
 });
 
 test('plain values are converted using the registry type', () => {

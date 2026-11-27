@@ -65,7 +65,7 @@ test('receipts are opaque capability tokens, not derivable from the message id',
   assert.ok(receipt);
   assert.ok(!receipt.includes(id), 'receipt must not embed the public message id');
   assert.doesNotMatch(receipt, /:\d+$/, 'receipt must not end with a sequence number');
-  assert.match(receipt, /^rcpt_[A-Za-z0-9_-]{20,}$/);
+  assert.match(receipt, /^rcpt_[A-Za-z0-9_-]{20,}(?:\.\d+)?$/);
   // A guessed id:seq receipt must never ack somebody else's lease.
   const forged = await call('POST', '/v1/queue/queues/jobs/ack', { receipt: `${id}:1` });
   assert.equal(forged.status, 404);
@@ -75,6 +75,40 @@ test('receipts are opaque capability tokens, not derivable from the message id',
   assert.notEqual(again.json.messages[0].receipt, receipt);
   const ok = await call('POST', '/v1/queue/queues/jobs/ack', { receipt });
   assert.equal(ok.status, 200);
+});
+
+test('duplicate ids conflict and stale receipts never ack a replacement', async () => {
+  await createQueue();
+  const first = await call('POST', '/v1/queue/queues/jobs/messages', {
+    id: 'same-id', payload: { version: 'old' },
+  });
+  assert.equal(first.status, 201);
+  const consumed = await call('POST', '/v1/queue/queues/jobs/consume', { maxMessages: 1 });
+  const oldReceipt = consumed.json.messages[0].receipt;
+  assert.match(oldReceipt, /\.1$/);
+
+  const conflict = await call('POST', '/v1/queue/queues/jobs/messages', {
+    id: 'same-id', payload: { version: 'replacement' },
+  });
+  assert.equal(conflict.status, 409);
+  assert.equal(conflict.json.error, 'conflict');
+
+  const acked = await call('POST', '/v1/queue/queues/jobs/ack', { receipt: oldReceipt });
+  assert.equal(acked.status, 200);
+  const replacement = await call('POST', '/v1/queue/queues/jobs/messages', {
+    id: 'same-id', payload: { version: 'replacement' },
+  });
+  assert.equal(replacement.status, 201);
+
+  const lateAck = await call('POST', '/v1/queue/queues/jobs/ack', { receipt: oldReceipt });
+  assert.equal(lateAck.status, 404);
+  const lateNack = await call('POST', '/v1/queue/queues/jobs/nack', { receipt: oldReceipt, error: 'late' });
+  assert.equal(lateNack.status, 404);
+
+  const next = await call('POST', '/v1/queue/queues/jobs/consume', { maxMessages: 1 });
+  assert.equal(next.json.messages[0].payload.version, 'replacement');
+  assert.notEqual(next.json.messages[0].receipt, oldReceipt);
+  await call('POST', '/v1/queue/queues/jobs/ack', { receipt: next.json.messages[0].receipt });
 });
 
 test('publish, peek, consume and ack', async () => {

@@ -51,6 +51,39 @@ export class RedisStreamsEngine implements StreamEngine {
     return `${this.tPrefix(tenant)}t:${topic}:events`;
   }
 
+  private compareIds(a: string, b: string): number {
+    const [msA, seqA] = a.split('-').map(Number);
+    const [msB, seqB] = b.split('-').map(Number);
+    if (msA !== msB) return msA - msB;
+    return (seqA || 0) - (seqB || 0);
+  }
+
+  /** Latest min-id required by minId and age-based retentionMs. */
+  private effectiveMinId(topic?: TopicConfig | null, now = Date.now()): string | null {
+    if (!topic) return null;
+    const configured = topic.minId && String(topic.minId).trim() ? String(topic.minId) : null;
+    const retained = topic.retentionMs && topic.retentionMs > 0
+      ? `${Math.max(0, now - topic.retentionMs)}-0`
+      : null;
+    if (configured && retained) return this.compareIds(configured, retained) >= 0 ? configured : retained;
+    return configured || retained;
+  }
+
+  private publishArgs(key: string, topic: TopicConfig | null, input: PublishInput): (string | number)[] {
+    const args: (string | number)[] = [key];
+    const minId = this.effectiveMinId(topic);
+    if (minId) {
+      args.push('MINID', '=', minId);
+    } else if (topic?.maxLen && topic.maxLen > 0) {
+      args.push('MAXLEN', '~', topic.maxLen);
+    }
+    args.push(input.id || '*');
+    args.push('payload', JSON.stringify(input.payload === undefined ? null : input.payload));
+    if (input.key) args.push('key', String(input.key));
+    if (input.headers) args.push('headers', JSON.stringify(input.headers));
+    return args;
+  }
+
   private topicsMetaKey(tenant: string): string {
     return `${this.tPrefix(tenant)}topics`;
   }
@@ -209,16 +242,10 @@ export class RedisStreamsEngine implements StreamEngine {
       const sKey = this.streamKey(tenant, topicName);
       const topic = await this.getTopic(tenant, topicName);
 
-      const args: (string | number)[] = [sKey];
-      if (topic?.maxLen && topic.maxLen > 0) {
-        args.push('MAXLEN', '~', topic.maxLen);
+      const id = (await (this.redis as any).xadd(...this.publishArgs(sKey, topic, input))) as string;
+      if (this.effectiveMinId(topic) && topic?.maxLen && topic.maxLen > 0) {
+        await (this.redis as any).xtrim(sKey, 'MAXLEN', '~', topic.maxLen);
       }
-      args.push(input.id || '*');
-      args.push('payload', JSON.stringify(input.payload === undefined ? null : input.payload));
-      if (input.key) args.push('key', String(input.key));
-      if (input.headers) args.push('headers', JSON.stringify(input.headers));
-
-      const id = (await (this.redis as any).xadd(...args)) as string;
       const [ms] = id.split('-');
 
       return {
@@ -239,15 +266,10 @@ export class RedisStreamsEngine implements StreamEngine {
     const topic = await this.getTopic(tenant, topicName);
 
     for (const input of inputs) {
-      const args: (string | number)[] = [sKey];
-      if (topic?.maxLen && topic.maxLen > 0) {
-        args.push('MAXLEN', '~', topic.maxLen);
-      }
-      args.push(input.id || '*');
-      args.push('payload', JSON.stringify(input.payload === undefined ? null : input.payload));
-      if (input.key) args.push('key', String(input.key));
-      if (input.headers) args.push('headers', JSON.stringify(input.headers));
-      (pipeline as any).xadd(...args);
+      (pipeline as any).xadd(...this.publishArgs(sKey, topic, input));
+    }
+    if (this.effectiveMinId(topic) && topic?.maxLen && topic.maxLen > 0) {
+      (pipeline as any).xtrim(sKey, 'MAXLEN', '~', topic.maxLen);
     }
 
     const execRes = await pipeline.exec();

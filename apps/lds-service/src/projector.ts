@@ -205,7 +205,16 @@ const IDENTITY_KEYS = new Set(['id', '@id', 'type', '@type', '@context', 'ngsild
  *  according to the registry definition. */
 export function toNgsiLdAttribute(name: string, value: any, def?: RegistryAttribute): any {
   if (value && typeof value === 'object' && !Array.isArray(value) && NGSI_LD_TYPES.includes(value.type)) {
-    return value;
+    // Rebuild from the explicit NGSI-LD field allowlist. Cloning the whole
+    // object would preserve attacker-controlled `_core`, `@context` or
+    // platform-looking metadata inside a typed attribute.
+    const clean: Record<string, unknown> = { type: value.type };
+    if (value.type === 'Relationship') {
+      if (value.object !== undefined) clean.object = value.object;
+    } else if (value.value !== undefined) {
+      clean.value = value.value;
+    }
+    return clean;
   }
   const kind = def?.ngsiLdType || 'Property';
   if (kind === 'Relationship') {

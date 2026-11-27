@@ -50,6 +50,30 @@ test('datasource lifecycle on memory store', async () => {
   assert.equal(await deleteDatasourceRec(ds.id), false);
 });
 
+test('account-only datasource slugs are scoped per account', async () => {
+  const makeAccountDs = (slug: string, account: string) => createDatasourceRec({
+    slug, name: 'Business Registry', entity_type: 'Organization',
+    license: 'CC-BY-4.0', license_url: null, contexts: [],
+    default_visibility: 'internal', org_id: null, account_id: account, created_by: 'user-1',
+  });
+  await makeAccountDs('registry', 'account-a');
+  const b = await makeAccountDs('other', 'account-b');
+  assert.ok(b.id);
+  await assert.rejects(() => makeAccountDs('registry', 'account-a'), /already exists/);
+  // Global rows are a separate scope from account-only rows.
+  const global = await createDatasourceRec({
+    slug: 'registry', name: 'Global', entity_type: 'Organization',
+    license: 'CC-BY-4.0', license_url: null, contexts: [],
+    default_visibility: 'internal', org_id: null, account_id: null, created_by: 'user-1',
+  });
+  assert.ok(global.id);
+  // Renaming within the same account is unique; another account is not.
+  const renamed = await updateDatasourceRec(b.id, { slug: 'registry' });
+  assert.equal(renamed?.slug, 'registry');
+  const c = await makeAccountDs('other', 'account-b');
+  await assert.rejects(() => updateDatasourceRec(c.id, { slug: 'registry' }), /already exists/);
+});
+
 test('attribute registry replace is atomic and complete', async () => {
   const ds = await makeDs();
   const reg: RegistryAttribute[] = [

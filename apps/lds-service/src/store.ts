@@ -102,6 +102,15 @@ function conflict(message: string): Error {
   return Object.assign(new Error(message), { code: 'conflict' });
 }
 
+/** Datasource slug scope: org when present, else account, else global. */
+function sameDatasourceScope(
+  left: { org_id: string | null; account_id: string | null },
+  right: { org_id: string | null; account_id: string | null },
+): boolean {
+  if (left.org_id !== null || right.org_id !== null) return left.org_id === right.org_id;
+  return left.account_id === right.account_id;
+}
+
 function isUniqueViolation(e: any): boolean {
   return String(e?.code) === '23505' || /duplicate|unique/i.test(String(e?.message));
 }
@@ -203,7 +212,7 @@ export async function createDatasourceRec(data: {
     }
   }
   for (const d of memDatasources.values()) {
-    if ((d.org_id || '') === (rec.org_id || '') && d.slug === rec.slug) {
+    if (d.slug === rec.slug && sameDatasourceScope(d, rec)) {
       throw conflict(`datasource slug '${data.slug}' already exists in this scope`);
     }
   }
@@ -262,6 +271,11 @@ export async function updateDatasourceRec(
   const cur = memDatasources.get(id);
   if (!cur) return null;
   const next = { ...cur, ...patch, updated_at: nowIso() };
+  for (const [otherId, d] of memDatasources) {
+    if (otherId !== id && d.slug === next.slug && sameDatasourceScope(d, next)) {
+      throw conflict(`datasource slug '${next.slug}' already exists in this scope`);
+    }
+  }
   memDatasources.set(id, next);
   return next;
 }

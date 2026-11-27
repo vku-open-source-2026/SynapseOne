@@ -360,7 +360,19 @@ pub fn to_ngsi_ld_attribute(
     if let Some(object) = value.as_object() {
         if let Some(Value::String(kind)) = object.get("type") {
             if NGSI_LD_TYPES.contains(&kind.as_str()) {
-                return Ok(value.clone());
+                // Explicit structural allowlist: never clone attacker-supplied
+                // NGSI-LD shaped objects wholesale. Only the type and the
+                // spec-defined payload member survive.
+                let mut clean = Map::new();
+                clean.insert("type".into(), Value::String(kind.clone()));
+                if kind == "Relationship" {
+                    if let Some(object_value) = object.get("object") {
+                        clean.insert("object".into(), object_value.clone());
+                    }
+                } else if let Some(value) = object.get("value") {
+                    clean.insert("value".into(), value.clone());
+                }
+                return Ok(Value::Object(clean));
             }
         }
     }
@@ -615,6 +627,64 @@ mod tests {
         let restricted = project_entity(&record, &registry(), &["https://ctx.example/".into()], "restricted");
         assert_eq!(restricted["ownerEmail"]["value"], "ops@acme.test");
         assert!(restricted.get("secret").is_none());
+    }
+
+    #[test]
+    fn ngsi_ld_shaped_values_are_rebuilt_from_the_field_allowlist() {
+        let shaped = json!({
+            "type": "Property",
+            "value": 42,
+            "unitCode": "C62",
+            "_core": {"tenantId": "attacker"},
+            "@context": "https://attacker.example/context.jsonld",
+            "internalId": "forged"
+        });
+        assert_eq!(
+            to_ngsi_ld_attribute("temperature", &shaped, None).unwrap(),
+            json!({"type": "Property", "value": 42})
+        );
+        let relationship = json!({
+            "type": "Relationship",
+            "object": "urn:ngsi-ld:Area:danang",
+            "value": "ignored",
+            "_core": {"pwn": true}
+        });
+        assert_eq!(
+            to_ngsi_ld_attribute("locatedIn", &relationship, None).unwrap(),
+            json!({"type": "Relationship", "object": "urn:ngsi-ld:Area:danang"})
+        );
+        let geo = json!({
+            "type": "GeoProperty",
+            "value": {"type": "Point", "coordinates": [108.2, 16.0]},
+            "metadata": {"secret": true}
+        });
+        assert_eq!(
+            to_ngsi_ld_attribute("location", &geo, None).unwrap(),
+            json!({"type": "GeoProperty", "value": {"type": "Point", "coordinates": [108.2, 16.0]}})
+        );
+
+        let mut raw = Map::new();
+        raw.insert("id".into(), json!("1"));
+        raw.insert(
+            "name".into(),
+            json!({"type": "Property", "value": "ACME", "_core": {"tenantId": "evil"}}),
+        );
+        let ing = ingest_record(
+            &DatasourceLike {
+                id: "ds1".into(),
+                entity_type: "Organization".into(),
+            },
+            &registry(),
+            &raw,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            ing.record.attributes["name"],
+            json!({"type": "Property", "value": "ACME"})
+        );
+        assert!(!ing.record.attributes["name"].to_string().contains("evil"));
     }
 
     #[test]

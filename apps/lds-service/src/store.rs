@@ -103,6 +103,19 @@ pub struct Store {
     backend: Backend,
 }
 
+/// Tenant scope used for datasource slug uniqueness. Org is authoritative when
+/// present; account-only and global rows each have their own namespace.
+fn same_datasource_scope(
+    left: (&Option<String>, &Option<String>),
+    right: (&Option<String>, &Option<String>),
+) -> bool {
+    match (left.0, right.0) {
+        (Some(left_org), Some(right_org)) => left_org == right_org,
+        (None, None) => left.1 == right.1,
+        _ => false,
+    }
+}
+
 impl Store {
     pub async fn connect(database_url: Option<&str>) -> Result<Self, String> {
         match database_url.filter(|url| !url.trim().is_empty()) {
@@ -136,8 +149,18 @@ impl Store {
         // service uses. Hand-written CREATE IF NOT EXISTS DDL silently ignored
         // every future migration; a shared journal keeps both runtimes honest.
         // Append new (journal timestamp, SQL) tuples for future migrations.
-        const MIGRATIONS: &[(i64, &str)] =
-            &[(1_792_554_131_564, include_str!("../drizzle/0000_absent_nemesis.sql"))];
+        const MIGRATIONS: &[(i64, &str, &str)] = &[
+            (
+                1_792_554_131_564,
+                "0000_absent_nemesis",
+                include_str!("../drizzle/0000_absent_nemesis.sql"),
+            ),
+            (
+                1_795_762_052_088,
+                "0001_lds_scope_slug",
+                include_str!("../drizzle/0001_lds_scope_slug.sql"),
+            ),
+        ];
         let mut connection = pool
             .acquire()
             .await
@@ -157,7 +180,7 @@ impl Store {
             .execute(&mut *connection)
             .await
             .map_err(|error| format!("migration bookkeeping: {error}"))?;
-            for (when, sql) in MIGRATIONS {
+            for (when, tag, sql) in MIGRATIONS {
                 let applied: i64 = sqlx::query_scalar(
                     r#"SELECT count(*) FROM "__drizzle_migrations_lds" WHERE created_at = $1"#,
                 )
@@ -179,7 +202,7 @@ impl Store {
                          SELECT 1 FROM "__drizzle_migrations_lds" WHERE created_at = $2
                        )"#,
                 )
-                .bind("rust-embedded-0000_absent_nemesis")
+                .bind(format!("rust-embedded-{tag}"))
                 .bind(*when)
                 .execute(&mut *connection)
                 .await
@@ -250,9 +273,10 @@ impl Store {
             Backend::Memory(memory) => {
                 let mut mem = memory.lock().await;
                 if mem.datasources.values().any(|existing| {
-                    existing.org_id.clone().unwrap_or_default()
-                        == record.org_id.clone().unwrap_or_default()
-                        && existing.slug == record.slug
+                    same_datasource_scope(
+                        (&existing.org_id, &existing.account_id),
+                        (&record.org_id, &record.account_id),
+                    ) && existing.slug == record.slug
                 }) {
                     return Err(StoreError::conflict(format!(
                         "datasource slug '{}' already exists in this scope",
@@ -394,6 +418,19 @@ impl Store {
                 }
                 if let Some(description) = patch.description {
                     next.description = description;
+                }
+                if mem.datasources.iter().any(|(other_id, existing)| {
+                    other_id != id
+                        && existing.slug == next.slug
+                        && same_datasource_scope(
+                            (&existing.org_id, &existing.account_id),
+                            (&next.org_id, &next.account_id),
+                        )
+                }) {
+                    return Err(StoreError::conflict(format!(
+                        "datasource slug '{}' already exists in this scope",
+                        next.slug
+                    )));
                 }
                 next.updated_at = iso(Utc::now());
                 mem.datasources.insert(id.to_string(), next.clone());
@@ -811,6 +848,124 @@ mod tests {
         let mut other = input();
         other.org_id = Some("org-b".into());
         assert!(store.create_datasource(other).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn datasource_slug_conflicts_per_account_for_org_less_rows() {
+        let store = Store::connect(None).await.unwrap();
+        let input = || NewDatasource {
+            slug: "registry".into(),
+            name: "Business Registry".into(),
+            entity_type: "Organization".into(),
+            license: "CC-BY-4.0".into(),
+            license_url: None,
+            contexts: vec![],
+            default_visibility: "public".into(),
+            description: None,
+            org_id: None,
+            account_id: None,
+            created_by: None,
+        };
+
+        let mut account_a = input();
+        account_a.account_id = Some("account-a".into());
+        store.create_datasource(account_a).await.unwrap();
+
+        // The same slug in another account is a different tenant scope and
+        // must not collide (audit F17).
+        let mut account_b = input();
+        account_b.account_id = Some("account-b".into());
+        store.create_datasource(account_b).await.unwrap();
+
+        let mut duplicate_a = input();
+        duplicate_a.account_id = Some("account-a".into());
+        assert!(
+            store
+                .create_datasource(duplicate_a)
+                .await
+                .unwrap_err()
+                .conflict
+        );
+
+        // Global (org-less, account-less) rows are their own scope.
+        store.create_datasource(input()).await.unwrap();
+        assert!(store.create_datasource(input()).await.unwrap_err().conflict);
+
+        // Org rows do not share the account namespace, even with equal ids.
+        let mut org_row = input();
+        org_row.org_id = Some("account-a".into());
+        org_row.account_id = None;
+        store.create_datasource(org_row).await.unwrap();
+
+        // Memory update parity: renaming across scopes is fine, colliding in
+        // the same account is rejected.
+        let mut updated = input();
+        updated.slug = "registry-2".into();
+        updated.account_id = Some("account-a".into());
+        let renamed = store.create_datasource(updated).await.unwrap();
+        let collision = DatasourcePatch {
+            slug: Some("registry".into()),
+            ..Default::default()
+        };
+        assert!(
+            store
+                .update_datasource(&renamed.id, collision)
+                .await
+                .unwrap_err()
+                .conflict
+        );
+        let other_scope = store.list_datasources().await.unwrap();
+        assert!(other_scope.iter().any(|row| row.slug == "registry"));
+    }
+
+    #[tokio::test]
+    async fn postgres_enforces_account_scope_when_configured() {
+        let Ok(url) = std::env::var("LDS_TEST_DATABASE_URL") else {
+            return;
+        };
+        let store = Store::connect(Some(&url))
+            .await
+            .expect("LDS_TEST_DATABASE_URL");
+        let slug = format!("pg-registry-{}", Utc::now().timestamp_millis());
+        let make = |account: Option<&str>, org: Option<&str>| NewDatasource {
+            slug: slug.clone(),
+            name: "Postgres scope".into(),
+            entity_type: "Organization".into(),
+            license: "CC-BY-4.0".into(),
+            license_url: None,
+            contexts: vec![],
+            default_visibility: "public".into(),
+            description: None,
+            org_id: org.map(str::to_string),
+            account_id: account.map(str::to_string),
+            created_by: None,
+        };
+        let account_a = store
+            .create_datasource(make(Some("account-a"), None))
+            .await
+            .expect("account-a row");
+        let account_b = store
+            .create_datasource(make(Some("account-b"), None))
+            .await
+            .expect("account-b row must not collide");
+        assert!(
+            store
+                .create_datasource(make(Some("account-a"), None))
+                .await
+                .unwrap_err()
+                .conflict
+        );
+        let org = store
+            .create_datasource(make(None, Some("account-a")))
+            .await
+            .expect("org scope is independent from account scope");
+        let global = store
+            .create_datasource(make(None, None))
+            .await
+            .expect("global row");
+        for id in [account_a.id, account_b.id, org.id, global.id] {
+            let _ = store.delete_datasource(&id).await;
+        }
     }
 
     #[tokio::test]

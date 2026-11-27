@@ -101,6 +101,7 @@ interface Envelope {
   dead_at?: number;
   consumer?: string;
   receipt?: string;
+  generation?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -457,6 +458,9 @@ const PUBLISH_LUA = `
       return {existing, '1'}
     end
   end
+  if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 1 then
+    return {ARGV[1], '2'}
+  end
   redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
   redis.call('HSET', KEYS[2], ARGV[1], ARGV[6])
   if ARGV[7] ~= '' then redis.call('HSET', KEYS[3], ARGV[1], ARGV[7]) end
@@ -517,7 +521,9 @@ export async function publishMessage(tenant: string, name: string, input: Publis
     return res;
   });
   const resultId = String(out?.[0] || id);
-  const duplicate = String(out?.[1] || '0') === '1';
+  const status = String(out?.[1] || '0');
+  if (status === '2') throw new QueueError('conflict', `message '${id}' already exists`);
+  const duplicate = status === '1';
   const message = duplicate ? await getMessage(tenant, name, resultId) : await getMessage(tenant, name, id);
   if (!message) throw new QueueError('conflict', 'message could not be read after publish');
   if (!duplicate) announce(tenant, name);
@@ -628,9 +634,10 @@ const CONSUME_LUA = `
       redis.call('ZREM', KEYS[1], id)
       local env = cjson.decode(raw)
       env.attempts = (env.attempts or 0) + 1
+      env.generation = (env.generation or 0) + 1
       env.available_at = nil
       ri = ri + 1
-      local receipt = receipts[ri]
+      local receipt = receipts[ri] .. '.' .. tostring(env.generation)
       env.receipt = receipt
       env.consumer = ARGV[4]
       local deadline = tonumber(ARGV[1]) + tonumber(ARGV[3])
@@ -827,9 +834,28 @@ export async function nextActivityAt(tenant: string, name: string): Promise<numb
 
 export { MAX_SIGNAL_WAIT_MS };
 
-/** Opaque, unguessable lease receipt (128 bits, base64url). */
-export function newReceipt(): string {
+/** Opaque, unguessable lease receipt token (144 bits, base64url). */
+export function newReceiptToken(): string {
   return 'rcpt_' + randomBytes(18).toString('base64url');
+}
+
+/** Receipt token carrying the delivery generation as a `.<n>` suffix so
+ *  ACK/NACK can reject stale leases after a redelivery or message-id reuse. */
+export function newReceipt(generation = 0): string {
+  return `${newReceiptToken()}.${Math.max(0, generation)}`;
+}
+
+export function receiptGeneration(receipt: string): number | null {
+  const match = /\.(\d+)$/.exec(receipt);
+  if (!match) return null;
+  const generation = Number(match[1]);
+  return Number.isSafeInteger(generation) ? generation : null;
+}
+
+export function receiptMatchesGeneration(receipt: string, generation: number | undefined): boolean {
+  const expected = receiptGeneration(receipt);
+  if (expected === null) return (generation || 0) <= 0;
+  return expected === (generation || 0);
 }
 
 export async function consumeMessages(
@@ -854,8 +880,11 @@ export async function consumeMessages(
       row.envelope.attempts = (row.envelope.attempts || 0) + 1;
       delete row.envelope.available_at;
       // Receipts are opaque capability tokens: random, never derivable from
-      // the public message id (issue #31).
-      const receipt = newReceipt();
+      // the public message id (issue #31). The generation suffix fences stale
+      // receipts after a redelivery or id reuse.
+      const generation = (row.envelope.generation || 0) + 1;
+      row.envelope.generation = generation;
+      const receipt = newReceipt(generation);
       const deadline = now + opts.visibilityTimeoutSeconds * 1000;
       row.envelope.receipt = receipt;
       row.envelope.consumer = opts.consumer || 'consumer';
@@ -869,7 +898,7 @@ export async function consumeMessages(
   const k = keysFor(tenant, name);
   // Generate the capability tokens in Node (Redis scripts must stay
   // deterministic) and hand them to Lua.
-  const receipts = JSON.stringify(Array.from({ length: Math.max(1, opts.maxMessages) }, () => newReceipt()));
+  const receipts = JSON.stringify(Array.from({ length: Math.max(1, opts.maxMessages) }, () => newReceiptToken()));
   const raw = await r(async () => (redis as any).eval(
     CONSUME_LUA, 5,
     k.pending, k.messages, k.inflight, k.receipts, k.meta,
@@ -890,8 +919,19 @@ export async function consumeMessages(
 }
 
 const ACK_LUA = `
+  local expected = string.match(ARGV[1], '%.(%d+)$')
   local id = redis.call('HGET', KEYS[4], ARGV[1])
   if not id then return '' end
+  local raw = redis.call('HGET', KEYS[1], id)
+  if raw then
+    local env = cjson.decode(raw)
+    local generation = tonumber(env.generation or 0)
+    if (expected and tonumber(expected) ~= generation) or (not expected and generation > 0) then
+      redis.call('HDEL', KEYS[4], ARGV[1])
+      redis.call('ZREM', KEYS[5], ARGV[1])
+      return ''
+    end
+  end
   redis.call('HDEL', KEYS[4], ARGV[1])
   redis.call('ZREM', KEYS[5], ARGV[1])
   redis.call('HDEL', KEYS[1], id)
@@ -907,6 +947,11 @@ export async function ackMessage(tenant: string, name: string, receipt: string):
     if (!q) return null;
     const id = q.receipts.get(receipt);
     if (!id) return null;
+    if (!receiptMatchesGeneration(receipt, q.messages.get(id)?.envelope.generation)) {
+      q.receipts.delete(receipt);
+      q.inflight.delete(receipt);
+      return null;
+    }
     q.receipts.delete(receipt);
     q.inflight.delete(receipt);
     q.messages.delete(id);
@@ -925,6 +970,7 @@ export async function ackMessage(tenant: string, name: string, receipt: string):
 }
 
 const NACK_LUA = `
+  local expected = string.match(ARGV[1], '%.(%d+)$')
   local id = redis.call('HGET', KEYS[2], ARGV[1])
   if not id then return {} end
   local raw = redis.call('HGET', KEYS[1], id)
@@ -932,6 +978,10 @@ const NACK_LUA = `
   redis.call('ZREM', KEYS[3], ARGV[1])
   if not raw then return {} end
   local env = cjson.decode(raw)
+  local generation = tonumber(env.generation or 0)
+  if (expected and tonumber(expected) ~= generation) or (not expected and generation > 0) then
+    return {}
+  end
   env.receipt = nil
   env.consumer = nil
   if ARGV[4] ~= '' then env.last_error = ARGV[4] end
@@ -967,9 +1017,14 @@ export async function nackMessage(
     if (!q) return null;
     const id = q.receipts.get(receipt);
     if (!id) return null;
+    const row = q.messages.get(id);
+    if (row && !receiptMatchesGeneration(receipt, row.envelope.generation)) {
+      q.receipts.delete(receipt);
+      q.inflight.delete(receipt);
+      return null;
+    }
     q.receipts.delete(receipt);
     q.inflight.delete(receipt);
-    const row = q.messages.get(id);
     if (!row) return null;
     const env = row.envelope;
     delete env.receipt;

@@ -1817,14 +1817,56 @@ async fn get_document(
                 .get_document(&collection.id, &id)
                 .await
                 .map_err(|error| ApiError::from(crate::error::InternalError(error.message)))?;
-            let Some(document) = document else {
+            let Some(mut loaded) = document else {
                 return Err(ApiError::not_found(format!("document '{id}' not found")));
             };
-            state
-                .cache
-                .set_document(&headers, &CachedDocument::from_stored(&document))
-                .await;
-            document
+            if state.cache.enabled() {
+                // Recheck before filling: a concurrent write commits a new
+                // version and invalidates the cache. If it won the race, never
+                // fill the old value.
+                let current = state
+                    .store
+                    .get_document(&collection.id, &id)
+                    .await
+                    .map_err(|error| ApiError::from(crate::error::InternalError(error.message)))?;
+                match current {
+                    Some(fresh)
+                        if fresh.version == loaded.version
+                            && fresh.updated_at == loaded.updated_at =>
+                    {
+                        state
+                            .cache
+                            .set_document(&headers, &CachedDocument::from_stored(&loaded))
+                            .await;
+                        // Recheck after filling as well: if the write landed
+                        // between the precheck and the SET, the postcheck
+                        // removes the resurrected value. Whichever order the
+                        // PUT's own invalidation and this fill run in, the
+                        // stale value cannot remain.
+                        let after = state
+                            .store
+                            .get_document(&collection.id, &id)
+                            .await
+                            .map_err(|error| {
+                                ApiError::from(crate::error::InternalError(error.message))
+                            })?;
+                        let still_current = after.as_ref().is_some_and(|row| {
+                            row.version == loaded.version && row.updated_at == loaded.updated_at
+                        });
+                        if !still_current {
+                            state
+                                .cache
+                                .delete_document(&headers, &collection.id, &id)
+                                .await;
+                        }
+                    }
+                    Some(fresh) => loaded = fresh,
+                    None => {
+                        return Err(ApiError::not_found(format!("document '{id}' not found")));
+                    }
+                }
+            }
+            loaded
         }
     };
     let mut value = to_api_document(&document, view, Some(&collection.mapping));

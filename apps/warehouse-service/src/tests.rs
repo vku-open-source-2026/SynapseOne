@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use crate::api::{build_app, AppState, Config};
-use crate::store::{StoreOptions, WarehouseStore};
+use crate::store::{execute, read_all, Param, StoreOptions, WarehouseStore};
 use crate::types::{NewDataset, WarehouseColumn};
 use crate::stream::StreamRuntime;
 
@@ -321,6 +321,130 @@ async fn dataset_lifecycle_and_rows() {
 
     let (_, listed) = call(&app, "GET", "/v1/warehouse/datasets", None).await;
     assert!(listed["items"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn dataset_create_rolls_back_ddl_when_metadata_insert_fails() {
+    let dir = TempDir::new();
+    let store = WarehouseStore::new(StoreOptions::file(dir.0.clone()));
+    // Sabotage the metadata insert after CREATE TABLE: an extra NOT NULL
+    // column makes the 8-column INSERT fail. The surrounding transaction must
+    // roll the new table back too.
+    store
+        .with_conn("tenant-a", |conn| {
+            execute(conn, "ALTER TABLE _datasets RENAME TO _datasets_orig", &[])
+                .map_err(|error| crate::error::internal_error(error.to_string()))?;
+            execute(
+                conn,
+                "CREATE TABLE _datasets (
+                    id VARCHAR PRIMARY KEY,
+                    name VARCHAR NOT NULL,
+                    description VARCHAR,
+                    columns_json VARCHAR NOT NULL,
+                    mode VARCHAR NOT NULL,
+                    stream_topic VARCHAR,
+                    created_at VARCHAR NOT NULL,
+                    updated_at VARCHAR NOT NULL,
+                    must_fill VARCHAR NOT NULL
+                )",
+                &[],
+            )
+            .map_err(|error| crate::error::internal_error(error.to_string()))?;
+            Ok(())
+        })
+        .await
+        .expect("sabotage metadata table");
+
+    let error = store
+        .create_dataset(
+            "tenant-a",
+            NewDataset {
+                id: "tx_create".into(),
+                name: "Tx create".into(),
+                description: "rollback".into(),
+                columns: vec![WarehouseColumn {
+                    name: "value".into(),
+                    column_type: "number".into(),
+                }],
+                mode: "batch".into(),
+                stream_topic: None,
+            },
+        )
+        .await
+        .expect_err("metadata insert must fail");
+    assert_eq!(error.code, "internal_error");
+    assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
+
+    let remaining = store
+        .with_conn("tenant-a", |conn| {
+            read_all(
+                conn,
+                "SELECT count(*) AS n FROM duckdb_tables() WHERE table_name = 'tx_create'",
+                &[],
+            )
+            .map_err(|error| crate::error::internal_error(error.to_string()))
+        })
+        .await
+        .expect("inspect tables");
+    assert_eq!(remaining.rows[0]["n"], 0, "orphan table survived rollback");
+}
+
+#[tokio::test]
+async fn dataset_delete_rolls_back_when_a_metadata_delete_fails() {
+    let dir = TempDir::new();
+    let store = WarehouseStore::new(StoreOptions::file(dir.0.clone()));
+    store
+        .create_dataset(
+            "tenant-a",
+            NewDataset {
+                id: "tx_delete".into(),
+                name: "Tx delete".into(),
+                description: String::new(),
+                columns: vec![WarehouseColumn {
+                    name: "value".into(),
+                    column_type: "number".into(),
+                }],
+                mode: "batch".into(),
+                stream_topic: None,
+            },
+        )
+        .await
+        .expect("create dataset");
+
+    // Make the post-DROP metadata step fail; the DROP and every metadata
+    // delete must roll back together.
+    store
+        .with_conn("tenant-a", |conn| {
+            execute(conn, "DROP TABLE _jobs", &[])
+                .map_err(|error| crate::error::internal_error(error.to_string()))?;
+            Ok(())
+        })
+        .await
+        .expect("drop jobs table");
+
+    let error = store
+        .delete_dataset("tenant-a", "tx_delete")
+        .await
+        .expect_err("delete must fail");
+    assert_eq!(error.code, "internal_error");
+    assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
+
+    let state = store
+        .with_conn("tenant-a", |conn| {
+            let metadata = read_all(
+                conn,
+                "SELECT count(*) AS n FROM _datasets WHERE id = ?",
+                &[Param::Text("tx_delete".into())],
+            )
+            .map_err(|error| crate::error::internal_error(error.to_string()))?;
+            let rows = read_all(conn, "SELECT count(*) AS n FROM tx_delete", &[])
+                .map_err(|error| crate::error::internal_error(error.to_string()))?;
+            Ok((metadata.rows[0]["n"].clone(), rows.rows[0]["n"].clone()))
+        })
+        .await
+        .expect("inspect rollback state");
+    assert_eq!(state.0, 1, "dataset metadata was not restored");
+    assert_eq!(state.1, 0, "dataset table was not restored");
 }
 
 #[tokio::test]

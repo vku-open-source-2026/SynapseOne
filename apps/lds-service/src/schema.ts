@@ -27,7 +27,19 @@ export const ldsDatasources = pgTable(
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
-    uniqueIndex('idx_lds_datasources_scope_slug').on(sql`coalesce(${t.orgId}, '')`, t.slug),
+    // Tenant-scope uniqueness: org rows are scoped by org; org-less rows by
+    // account; truly global rows are unique by slug. The old
+    // `(coalesce(org_id,''), slug)` index made all account-only tenants share
+    // one namespace.
+    uniqueIndex('idx_lds_datasources_org_slug')
+      .on(t.orgId, t.slug)
+      .where(sql`${t.orgId} is not null`),
+    uniqueIndex('idx_lds_datasources_account_slug')
+      .on(t.accountId, t.slug)
+      .where(sql`${t.orgId} is null and ${t.accountId} is not null`),
+    uniqueIndex('idx_lds_datasources_global_slug')
+      .on(t.slug)
+      .where(sql`${t.orgId} is null and ${t.accountId} is null`),
     index('idx_lds_datasources_tenant').on(t.orgId, t.accountId),
   ],
 );

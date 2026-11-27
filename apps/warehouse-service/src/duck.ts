@@ -274,50 +274,68 @@ export class WarehouseStore {
   }): Promise<DatasetMeta> {
     const now = nowIso();
     return this.run(tenant, async (conn) => {
-      const existing = await readAll(conn, 'SELECT id FROM _datasets WHERE id = ?', [input.id]);
-      if (existing.rows.length) {
-        throw new WarehouseError(409, 'dataset_exists', `dataset '${input.id}' already exists`);
+      await conn.run('BEGIN');
+      try {
+        const existing = await readAll(conn, 'SELECT id FROM _datasets WHERE id = ?', [input.id]);
+        if (existing.rows.length) {
+          throw new WarehouseError(409, 'dataset_exists', `dataset '${input.id}' already exists`);
+        }
+        const defs = input.columns
+          .map((column) => `${quoteIdent(column.name)} ${duckType(column.type)}`)
+          .join(', ');
+        await conn.run(`CREATE TABLE ${quoteIdent(tableName(input.id))} (${defs})`);
+        await conn.run(
+          `INSERT INTO _datasets (${DATASET_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            input.id,
+            input.name,
+            input.description ?? '',
+            JSON.stringify(input.columns),
+            input.mode ?? 'batch',
+            input.streamTopic ?? null,
+            now,
+            now,
+          ],
+        );
+        await conn.run('COMMIT');
+        return {
+          id: input.id,
+          name: input.name,
+          description: input.description ?? '',
+          columns: input.columns,
+          mode: input.mode ?? 'batch',
+          streamTopic: input.streamTopic ?? null,
+          rowCount: 0,
+          createdAt: now,
+          updatedAt: now,
+        };
+      } catch (error) {
+        try { await conn.run('ROLLBACK'); } catch { /* connection is already failed */ }
+        throw error;
       }
-      const defs = input.columns
-        .map((column) => `${quoteIdent(column.name)} ${duckType(column.type)}`)
-        .join(', ');
-      await conn.run(`CREATE TABLE ${quoteIdent(tableName(input.id))} (${defs})`);
-      await conn.run(
-        `INSERT INTO _datasets (${DATASET_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          input.id,
-          input.name,
-          input.description ?? '',
-          JSON.stringify(input.columns),
-          input.mode ?? 'batch',
-          input.streamTopic ?? null,
-          now,
-          now,
-        ],
-      );
-      return {
-        id: input.id,
-        name: input.name,
-        description: input.description ?? '',
-        columns: input.columns,
-        mode: input.mode ?? 'batch',
-        streamTopic: input.streamTopic ?? null,
-        rowCount: 0,
-        createdAt: now,
-        updatedAt: now,
-      };
     });
   }
 
   async deleteDataset(tenant: string, id: string): Promise<boolean> {
     return this.run(tenant, async (conn) => {
-      const existing = await readAll(conn, 'SELECT id FROM _datasets WHERE id = ?', [id]);
-      if (!existing.rows.length) return false;
-      await conn.run(`DROP TABLE IF EXISTS ${quoteIdent(tableName(id))}`);
-      await conn.run('DELETE FROM _jobs WHERE target_dataset_id = ?', [id]);
-      await conn.run('DELETE FROM _ingest_events WHERE dataset_id = ?', [id]);
-      await conn.run('DELETE FROM _datasets WHERE id = ?', [id]);
-      return true;
+      await conn.run('BEGIN');
+      try {
+        const existing = await readAll(conn, 'SELECT id FROM _datasets WHERE id = ?', [id]);
+        if (!existing.rows.length) {
+          await conn.run('COMMIT');
+          return false;
+        }
+        await conn.run(`DROP TABLE IF EXISTS ${quoteIdent(tableName(id))}`);
+        await conn.run('DELETE FROM _jobs WHERE target_dataset_id = ?', [id]);
+        await conn.run('DELETE FROM _ingest_events WHERE dataset_id = ?', [id]);
+        await conn.run('DELETE FROM _stream_state WHERE dataset_id = ?', [id]);
+        await conn.run('DELETE FROM _datasets WHERE id = ?', [id]);
+        await conn.run('COMMIT');
+        return true;
+      } catch (error) {
+        try { await conn.run('ROLLBACK'); } catch { /* connection is already failed */ }
+        throw error;
+      }
     });
   }
 

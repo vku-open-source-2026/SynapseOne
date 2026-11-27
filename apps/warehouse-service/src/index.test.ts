@@ -120,6 +120,15 @@ test('SQL safety rejects writes and file access', async () => {
     "SELECT * FROM query_table('_usage_hourly')",
     "SELECT * FROM query('SELECT * FROM _datasets')",
     "SELECT * FROM sniff_csv('/etc/passwd')",
+    'SELECT * FROM "query_table"(\'_usage_hourly\')',
+    'SELECT * FROM "duckdb_tables"()',
+    'SELECT * FROM "duckdb_tables"',
+    'SELECT * FROM "main"."duckdb_views"',
+    'SELECT * FROM "read_csv"(\'/etc/passwd\')',
+    'SELECT * FROM main."query_table"(\'_datasets\')',
+    "SELECT * FROM main.query_table('_datasets')",
+    'SELECT * FROM "main"."duckdb_tables"()',
+    'SELECT * FROM unknown_table_function(1)',
   ]) {
     const response = await call('POST', '/v1/warehouse/query', { sql });
     assert.equal(response.status, 400, sql);
