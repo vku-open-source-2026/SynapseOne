@@ -7,7 +7,7 @@
  *     node --test dist/platform-pg.test.js
  * The default in-memory suite skips it.
  */
-import { describe, it, before } from 'node:test';
+import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { sql } from 'drizzle-orm';
 import {
@@ -19,15 +19,27 @@ import {
   grantPlatformAdmin,
   revokePlatformAdminGuarded,
   countActivePlatformOwners,
+  getOrgBySlug,
 } from './db';
 import { upsertOrgQuota, getEffectiveQuota, listAllQuotas, deleteOrgQuota } from './quotas';
 import { createApiKeyRecord, rotateApiKey, verifyApiKey, findApiKeyById } from './tokens';
 
 const enabled = process.env.IAM_TEST_DATABASE_URL === '1' && !!process.env.DATABASE_URL;
+const savedQuotaEnv: Record<string, string | undefined> = {};
+for (const key of ['INFERENCE_QUOTA_REQUESTS_PER_MIN', 'INFERENCE_QUOTA_REQUESTS_PER_5H', 'INFERENCE_QUOTA_REQUESTS_PER_DAY', 'INFERENCE_RATE_LIMIT_PER_MIN']) {
+  savedQuotaEnv[key] = process.env[key];
+  delete process.env[key];
+}
 
 describe('platform owner guards on PostgreSQL', { skip: !enabled }, () => {
   before(async () => {
     await ensureTables();
+  });
+  after(() => {
+    for (const [key, value] of Object.entries(savedQuotaEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   });
 
   it('returns the current auth_version so re-login after revocation is valid', async () => {
@@ -97,6 +109,46 @@ describe('platform owner guards on PostgreSQL', { skip: !enabled }, () => {
     assert.equal(page.items[0].requests_per_5h, null);
     assert.equal((await listAllQuotas({ q: 'no-such-quota-org' })).total, 0);
     assert.equal(await deleteOrgQuota(org.id, 'ai'), true);
+  });
+
+  it('preserves concurrent partial quota updates without restoring stale fields', async () => {
+    const org = await createOrganization(`quota-concurrent-${Date.now()}`, 'Quota Concurrent PG QA');
+    await Promise.all([
+      upsertOrgQuota(org.id, 'inference', { requestsPerMin: 11 }, 'pg-test'),
+      upsertOrgQuota(org.id, 'inference', { requestsPerDay: 22 }, 'pg-test'),
+    ]);
+    const effective = await getEffectiveQuota(org.id, 'inference');
+    assert.equal(effective.requestsPerMin, 11);
+    assert.equal(effective.requestsPerDay, 22);
+    assert.equal(effective.unlimited, false);
+    await deleteOrgQuota(org.id, 'inference');
+  });
+
+  it('seeds the acme inference override as unlimited on a fresh database', async () => {
+    const acme = await getOrgBySlug('acme');
+    assert.ok(acme, 'acme seed organization exists');
+    const effective = await getEffectiveQuota(acme.id, 'inference');
+    assert.equal(effective.unlimited, true);
+    assert.equal(effective.overridden, true);
+  });
+
+  it('persists unlimited inference overrides and resets them to defaults', async () => {
+    const suffix = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const org = await createOrganization(`unlimited-quota-pg-${suffix}`, 'Unlimited Quota PG QA');
+    const saved = await upsertOrgQuota(org.id, 'inference', { unlimited: true }, 'pg-test');
+    assert.equal(saved.unlimited, true);
+    const effective = await getEffectiveQuota(org.id, 'inference');
+    assert.equal(effective.unlimited, true);
+    assert.equal(effective.requestsPerMin, 10);
+    assert.equal(effective.requestsPer5h, 100);
+    assert.equal(effective.requestsPerDay, 200);
+    const page = await listAllQuotas({ service: 'inference', q: org.id, limit: 1, offset: 0 });
+    assert.equal(page.total, 1);
+    assert.equal(page.items[0].unlimited, true);
+    assert.equal(await deleteOrgQuota(org.id, 'inference'), true);
+    const reset = await getEffectiveQuota(org.id, 'inference');
+    assert.equal(reset.unlimited, false);
+    assert.equal(reset.overridden, false);
   });
 
   it('rotates API keys exactly once under PostgreSQL concurrency', async () => {

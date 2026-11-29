@@ -18,7 +18,7 @@ pub const DEFAULT_SESSION_CACHE_MS: u64 = 2_000;
 pub const MAX_SESSION_CACHE_MS: u64 = 30_000;
 pub const DEFAULT_AUTHZ_CACHE_MS: u64 = 30_000;
 pub const MAX_AUTHZ_CACHE_MS: u64 = 300_000;
-pub const DEFAULT_INFERENCE_LIMIT: u32 = 60;
+pub const DEFAULT_INFERENCE_LIMIT: u32 = 10;
 pub const DEFAULT_AI_LIMIT: u32 = 30;
 pub const DEFAULT_WORKFLOW_LIMIT: u32 = 120;
 pub const MAX_RATE_LIMIT: u32 = 100_000;
@@ -144,7 +144,13 @@ impl Config {
             _ => DEFAULT_PROXY_TIMEOUT_MS,
         };
 
-        let mut ai = service_quota_defaults("AI", DEFAULT_AI_LIMIT, Some("AI_RATE_LIMIT"));
+        let mut ai = service_quota_defaults(
+            "AI",
+            DEFAULT_AI_LIMIT,
+            Some("AI_RATE_LIMIT"),
+            None,
+            None,
+        );
         ai.tpd = Some(clamped_quota(
             std::env::var("AI_QUOTA_TOKENS_PER_DAY").ok().as_deref(),
             1_000_000,
@@ -153,6 +159,8 @@ impl Config {
             "INFERENCE",
             DEFAULT_INFERENCE_LIMIT,
             Some("INFERENCE_RATE_LIMIT_PER_MIN"),
+            Some(100),
+            Some(200),
         );
         inference.tpd = Some(clamped_quota(
             std::env::var("INFERENCE_QUOTA_TOKENS_PER_DAY")
@@ -160,7 +168,13 @@ impl Config {
                 .as_deref(),
             1_000_000,
         ));
-        let mut workflow = service_quota_defaults("WORKFLOW", DEFAULT_WORKFLOW_LIMIT, None);
+        let mut workflow = service_quota_defaults(
+            "WORKFLOW",
+            DEFAULT_WORKFLOW_LIMIT,
+            None,
+            None,
+            None,
+        );
         workflow.eph = Some(clamped_quota_max(
             std::env::var("WORKFLOW_QUOTA_EXECUTIONS_PER_HOUR")
                 .ok()
@@ -241,6 +255,8 @@ fn service_quota_defaults(
     prefix: &str,
     fallback_rpm: u32,
     legacy_rpm: Option<&str>,
+    fallback_rp5h: Option<u64>,
+    fallback_rpd: Option<u64>,
 ) -> crate::quotas::ServiceDefaults {
     let preferred = std::env::var(format!("{prefix}_QUOTA_REQUESTS_PER_MIN")).ok();
     let legacy = legacy_rpm.and_then(|name| std::env::var(name).ok());
@@ -252,13 +268,13 @@ fn service_quota_defaults(
             std::env::var(format!("{prefix}_QUOTA_REQUESTS_PER_5H"))
                 .ok()
                 .as_deref(),
-            rpm * 300,
+            fallback_rp5h.unwrap_or_else(|| u64::from(rpm) * 300),
         ),
         rpd: clamped_quota(
             std::env::var(format!("{prefix}_QUOTA_REQUESTS_PER_DAY"))
                 .ok()
                 .as_deref(),
-            rpm * 1_440,
+            fallback_rpd.unwrap_or_else(|| u64::from(rpm) * 1_440),
         ),
         tpd: None,
         eph: None,

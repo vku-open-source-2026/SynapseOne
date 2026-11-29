@@ -1136,7 +1136,7 @@ and service-account tokens are rejected.
 | GET | `/v1/platform/quotas/defaults` | Global defaults for `ai`, `inference` and `workflow`. |
 | GET | `/v1/platform/quotas?service&q&limit&offset` | Paged per-organization quota overrides; search is applied before pagination. |
 | GET | `/v1/platform/orgs/:orgId/quotas` | Effective quotas, raw nullable overrides and global defaults for one tenant. |
-| PUT | `/v1/platform/orgs/:orgId/quotas` | Set an override: `{service, requestsPerMin?, requestsPer5h?, requestsPerDay?, tokensPerDay?, executionsPerHour?, concurrentExecutions?, reason?}` (step-up `org:quota:update`). Nullable fields inherit defaults. |
+| PUT | `/v1/platform/orgs/:orgId/quotas` | Set an override: `{service, requestsPerMin?, requestsPer5h?, requestsPerDay?, tokensPerDay?, executionsPerHour?, concurrentExecutions?, unlimited?, reason?}` (step-up `org:quota:update`). Omitted numeric fields preserve existing values; `null` inherits the default. `unlimited: true` bypasses all request/token/execution quotas for that organization and service. |
 | DELETE | `/v1/platform/orgs/:orgId/quotas/:service` | Reset a service override to global defaults (step-up `org:quota:update`). |
 | POST | `/v1/platform/orgs/:orgId/service-accounts/:id/revoke` | Revoke a tenant service account (step-up `org:service-account:revoke`). |
 | GET | `/v1/platform/users?q&orgId&active&isOrgAdmin&limit&offset` | Cross-tenant users. |
@@ -1202,8 +1202,9 @@ fields remain supported. `tokensPerDay` applies to `ai`/`inference`;
 - day: UTC calendar-day buckets, resetting at `00:00:00Z`.
 
 When `AI_QUOTA_REQUESTS_PER_5H` / `AI_QUOTA_REQUESTS_PER_DAY` (and the
-`INFERENCE_*` / `WORKFLOW_*` equivalents) are unset, defaults derive as
-`requestsPerMin * 300` and `requestsPerMin * 1440`. Canonical minute names are
+`WORKFLOW_*` equivalents) are unset, defaults derive as `requestsPerMin * 300`
+and `requestsPerMin * 1440`. Inference instead uses explicit defaults of
+10/minute, 100/5h and 200/day. Canonical minute names are
 `AI_QUOTA_REQUESTS_PER_MIN`, `INFERENCE_QUOTA_REQUESTS_PER_MIN` and
 `WORKFLOW_QUOTA_REQUESTS_PER_MIN`; legacy `AI_RATE_LIMIT` and
 `INFERENCE_RATE_LIMIT_PER_MIN` remain fallback inputs.

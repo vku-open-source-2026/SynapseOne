@@ -12,7 +12,7 @@ import {
 } from './quotas';
 
 const saved: Record<string, string | undefined> = {};
-for (const key of ['AI_QUOTA_REQUESTS_PER_MIN', 'AI_QUOTA_REQUESTS_PER_5H', 'AI_QUOTA_REQUESTS_PER_DAY', 'WORKFLOW_QUOTA_CONCURRENT']) saved[key] = process.env[key];
+for (const key of ['AI_QUOTA_REQUESTS_PER_MIN', 'AI_QUOTA_REQUESTS_PER_5H', 'AI_QUOTA_REQUESTS_PER_DAY', 'INFERENCE_QUOTA_REQUESTS_PER_MIN', 'INFERENCE_QUOTA_REQUESTS_PER_5H', 'INFERENCE_QUOTA_REQUESTS_PER_DAY', 'INFERENCE_RATE_LIMIT_PER_MIN', 'WORKFLOW_QUOTA_CONCURRENT']) saved[key] = process.env[key];
 beforeEach(() => {
   for (const key of Object.keys(saved)) delete process.env[key];
 });
@@ -46,6 +46,10 @@ describe('TypeScript/Rust quota parity helpers', () => {
     assert.equal(defaults.ai.requestsPer5h, 2100);
     assert.equal(defaults.ai.requestsPerDay, 10080);
     assert.equal(defaults.workflow.concurrentExecutions, 10);
+    assert.equal(defaults.inference.requestsPerMin, 10);
+    assert.equal(defaults.inference.requestsPer5h, 100);
+    assert.equal(defaults.inference.requestsPerDay, 200);
+    assert.equal(defaults.inference.unlimited, false);
     process.env.WORKFLOW_QUOTA_EXECUTIONS_PER_HOUR = '5000000';
     assert.equal(gatewayQuotaDefaults().workflow.executionsPerHour, 1_000_000);
     process.env.AI_QUOTA_REQUESTS_PER_5H = '999';
@@ -60,6 +64,7 @@ describe('TypeScript IAM quota client', () => {
   let server: http.Server;
   let base = '';
   let mode: 'ok' | 'outage' = 'ok';
+  let unlimited = false;
   let checkMode: 'allowed' | 'fiveHour' | 'outage' = 'allowed';
   let executionMode: 'allowed' | 'concurrent' | 'outage' = 'allowed';
   let seenCheck: any = null;
@@ -80,6 +85,7 @@ describe('TypeScript IAM quota client', () => {
           service: 'ai', orgId: 'o1', overridden: false,
           requestsPerMin: 3, requestsPer5h: 900, requestsPerDay: 4320,
           tokensPerDay: 1000, executionsPerHour: null, concurrentExecutions: null,
+          unlimited,
         });
       }
       if (req.url === '/internal/quota/check') {
@@ -130,7 +136,7 @@ describe('TypeScript IAM quota client', () => {
   });
   after(() => new Promise<void>((resolve) => server.close(() => resolve())));
   beforeEach(() => {
-    mode = 'ok'; checkMode = 'allowed'; executionMode = 'allowed';
+    mode = 'ok'; unlimited = false; checkMode = 'allowed'; executionMode = 'allowed';
     seenCheck = null; seenExecution = null; seenRelease = null; seenInternal = undefined;
   });
 
@@ -145,6 +151,14 @@ describe('TypeScript IAM quota client', () => {
     assert.equal(allowed?.allowed, true);
     assert.equal(seenInternal, 'internal-test');
     assert.deepEqual(seenCheck.limits, { minute: 3, fiveHour: 900, day: 4320 });
+  });
+
+  it('parses an explicit unlimited service override from IAM', async () => {
+    unlimited = true;
+    const manager = new QuotaManager(base, 'internal-test', 30_000, gatewayQuotaDefaults());
+    const lookup = await manager.effective('o1', 'inference');
+    assert.equal(lookup.authoritative, true);
+    assert.equal(lookup.quota.unlimited, true);
   });
 
   it('uses the shared IAM execution lease contract for normal and MCP admissions', async () => {

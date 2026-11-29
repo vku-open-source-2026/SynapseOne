@@ -1124,6 +1124,9 @@ async fn admit_service_quota(
         },
     };
     let quota = lookup.quota;
+    if quota.unlimited {
+        return Ok(None);
+    }
     let execution = service == QuotaService::Workflow && consumes_workflow_execution(method, path);
 
     // One atomic IAM admission is shared by normal execute/test-run/inference-job

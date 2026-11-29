@@ -52,7 +52,10 @@ export default function AdminQuotas() {
     setQuery({ service, q: q.trim(), offset: 0 });
   };
 
-  const fmtLimit = (v) => (v == null ? 'default' : Number(v).toLocaleString());
+  const fmtLimit = (v, unlimited = false) => (unlimited ? 'Unlimited' : v == null ? 'default' : Number(v).toLocaleString());
+  const applies = (service, field) => !((field === 'tokens_per_day' && service === 'workflow')
+    || ((field === 'executions_per_hour' || field === 'concurrent_executions') && service !== 'workflow'));
+  const fmtCell = (row, field) => applies(row.service, field) ? fmtLimit(row[field], row.unlimited) : 'Not applicable';
 
   return (
     <>
@@ -109,12 +112,12 @@ export default function AdminQuotas() {
                   <Link to={`/admin/orgs/${r.org_id}`} className="font-medium text-main-blue hover:underline">{r.org_slug || r.org_id?.slice(0, 8)}</Link>
                 </td>
                 <td className="py-2 pr-4"><Badge tone="blue">{r.service}</Badge></td>
-                <td className="py-2 pr-4 tabular-nums">{fmtLimit(r.requests_per_min)}</td>
-                <td className="py-2 pr-4 tabular-nums">{fmtLimit(r.requests_per_5h)}</td>
-                <td className="py-2 pr-4 tabular-nums">{fmtLimit(r.requests_per_day)}</td>
-                <td className="py-2 pr-4 tabular-nums">{fmtLimit(r.tokens_per_day)}</td>
-                <td className="py-2 pr-4 tabular-nums">{fmtLimit(r.executions_per_hour)}</td>
-                <td className="py-2 pr-4 tabular-nums">{fmtLimit(r.concurrent_executions)}</td>
+                <td className="py-2 pr-4 tabular-nums">{fmtCell(r, 'requests_per_min')}</td>
+                <td className="py-2 pr-4 tabular-nums">{fmtCell(r, 'requests_per_5h')}</td>
+                <td className="py-2 pr-4 tabular-nums">{fmtCell(r, 'requests_per_day')}</td>
+                <td className="py-2 pr-4 tabular-nums">{fmtCell(r, 'tokens_per_day')}</td>
+                <td className="py-2 pr-4 tabular-nums">{fmtCell(r, 'executions_per_hour')}</td>
+                <td className="py-2 pr-4 tabular-nums">{fmtCell(r, 'concurrent_executions')}</td>
               </tr>
             ))}
           </Table>

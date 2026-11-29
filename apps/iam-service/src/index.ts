@@ -5051,19 +5051,25 @@ async function auditMutation(req: express.Request, action: string, resource: str
       tokensPerDay: z.number().int().min(1).max(1_000_000_000).nullish(),
       executionsPerHour: z.number().int().min(1).max(1_000_000).nullish(),
       concurrentExecutions: z.number().int().min(1).max(1000).nullish(),
+      unlimited: z.boolean().optional(),
       reason: z.string().trim().max(500).nullish(),
     }).safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'invalid_body', message: parsed.error.message });
     const body = parsed.data;
     if (!isQuotaService(body.service)) return res.status(400).json({ error: 'invalid_service', message: 'service must be one of ai, inference, workflow' });
     const quotaKeys = ['requestsPerMin', 'requestsPer5h', 'requestsPerDay', 'tokensPerDay', 'executionsPerHour', 'concurrentExecutions'] as const;
-    if (!quotaKeys.some((key) => body[key] != null)) return res.status(400).json({ error: 'empty_quota', message: 'at least one non-null quota field is required; use DELETE to reset the service' });
+    if (body.unlimited === undefined && !quotaKeys.some((key) => body[key] != null)) return res.status(400).json({ error: 'empty_quota', message: 'at least one non-null quota field or unlimited flag is required; use DELETE to reset the service' });
     if (body.service === 'workflow' && body.tokensPerDay != null) return res.status(400).json({ error: 'invalid_field', message: 'tokensPerDay does not apply to workflow' });
     if (body.service !== 'workflow' && (body.executionsPerHour != null || body.concurrentExecutions != null)) return res.status(400).json({ error: 'invalid_field', message: 'executionsPerHour/concurrentExecutions only apply to workflow' });
     const org = await getOrgById(req.params.orgId);
     if (!org || (org.kind || 'tenant') !== 'tenant') return res.status(404).json({ error: 'org_not_found' });
     if (!(await requirePlatformStepUp(req, res, ctx, 'org:quota:update'))) return;
-    const fields = Object.fromEntries(quotaKeys.map((key) => [key, body[key] ?? null]));
+    const fields = {
+      ...Object.fromEntries(quotaKeys
+        .filter((key) => body[key] !== undefined)
+        .map((key) => [key, body[key]])),
+      ...(body.unlimited === undefined ? {} : { unlimited: body.unlimited }),
+    };
     const saved = await withTransaction(async () => {
       const row = await upsertOrgQuota(req.params.orgId, body.service as QuotaService, fields, ctx.user.id);
       await auditPlatformAction(req, ctx.user.id, 'platform:org:quota:update', req.params.orgId, {

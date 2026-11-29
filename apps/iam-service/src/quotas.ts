@@ -22,6 +22,7 @@ export interface OrgQuota {
   tokens_per_day: number | null;
   executions_per_hour: number | null;
   concurrent_executions: number | null;
+  unlimited: boolean;
   updated_by: string | null;
   created_at: string | null;
   updated_at: string | null;
@@ -34,17 +35,20 @@ export interface QuotaDefaults {
   tokensPerDay: number | null;
   executionsPerHour: number | null;
   concurrentExecutions: number | null;
+  unlimited: boolean;
 }
+
+type NumericQuotaField = Exclude<keyof QuotaDefaults, 'unlimited'>;
 
 export type EffectiveQuota = QuotaDefaults & {
   service: QuotaService;
   orgId: string;
   overridden: boolean;
   /** Field-level source: true means an explicit org override, false means default. */
-  overrides: Record<keyof QuotaDefaults, boolean>;
+  overrides: Record<NumericQuotaField, boolean>;
 };
 
-type QuotaFields = Partial<Record<keyof QuotaDefaults, number | null>>;
+type QuotaFields = Partial<Record<NumericQuotaField, number | null>> & { unlimited?: boolean };
 
 function envInt(name: string, fallback: number, min: number, max: number): number {
   const raw = process.env[name];
@@ -54,7 +58,13 @@ function envInt(name: string, fallback: number, min: number, max: number): numbe
   return Math.min(Math.max(Math.floor(value), min), max);
 }
 
-function serviceDefaults(prefix: string, fallbackRpm: number, legacyRpmName?: string): QuotaDefaults {
+function serviceDefaults(
+  prefix: string,
+  fallbackRpm: number,
+  legacyRpmName?: string,
+  fallbackRp5h?: number,
+  fallbackRpDay?: number,
+): QuotaDefaults {
   const requestsPerMin = envInt(
     `${prefix}_QUOTA_REQUESTS_PER_MIN`,
     legacyRpmName ? envInt(legacyRpmName, fallbackRpm, 1, 100_000) : fallbackRpm,
@@ -63,12 +73,13 @@ function serviceDefaults(prefix: string, fallbackRpm: number, legacyRpmName?: st
   );
   return {
     requestsPerMin,
-    // Fixed-window defaults are derived, not independent sliding windows.
-    requestsPer5h: envInt(`${prefix}_QUOTA_REQUESTS_PER_5H`, requestsPerMin * 300, 1, 1_000_000_000),
-    requestsPerDay: envInt(`${prefix}_QUOTA_REQUESTS_PER_DAY`, requestsPerMin * 1_440, 1, 1_000_000_000),
+    // Fixed-window defaults are derived unless the service defines explicit caps.
+    requestsPer5h: envInt(`${prefix}_QUOTA_REQUESTS_PER_5H`, fallbackRp5h ?? requestsPerMin * 300, 1, 1_000_000_000),
+    requestsPerDay: envInt(`${prefix}_QUOTA_REQUESTS_PER_DAY`, fallbackRpDay ?? requestsPerMin * 1_440, 1, 1_000_000_000),
     tokensPerDay: null,
     executionsPerHour: null,
     concurrentExecutions: null,
+    unlimited: false,
   };
 }
 
@@ -76,7 +87,7 @@ function serviceDefaults(prefix: string, fallbackRpm: number, legacyRpmName?: st
 export function quotaDefaults(): Record<QuotaService, QuotaDefaults> {
   const ai = serviceDefaults('AI', 30, 'AI_RATE_LIMIT');
   ai.tokensPerDay = envInt('AI_QUOTA_TOKENS_PER_DAY', 1_000_000, 1, 1_000_000_000);
-  const inference = serviceDefaults('INFERENCE', 60, 'INFERENCE_RATE_LIMIT_PER_MIN');
+  const inference = serviceDefaults('INFERENCE', 10, 'INFERENCE_RATE_LIMIT_PER_MIN', 100, 200);
   inference.tokensPerDay = envInt('INFERENCE_QUOTA_TOKENS_PER_DAY', 1_000_000, 1, 1_000_000_000);
   const workflow = serviceDefaults('WORKFLOW', 120);
   workflow.executionsPerHour = envInt('WORKFLOW_QUOTA_EXECUTIONS_PER_HOUR', 1_000, 1, 1_000_000);
@@ -113,6 +124,7 @@ function quotaRow(row: any): OrgQuota {
     tokens_per_day: row.tokensPerDay ?? row.tokens_per_day ?? null,
     executions_per_hour: row.executionsPerHour ?? row.executions_per_hour ?? null,
     concurrent_executions: row.concurrentExecutions ?? row.concurrent_executions ?? null,
+    unlimited: row.unlimited === true,
     updated_by: row.updatedBy ?? row.updated_by ?? null,
     created_at: iso(row.createdAt ?? row.created_at),
     updated_at: iso(row.updatedAt ?? row.updated_at),
@@ -142,7 +154,7 @@ export async function getOrgQuota(orgId: string, service: QuotaService): Promise
 export async function getEffectiveQuota(orgId: string, service: QuotaService): Promise<EffectiveQuota> {
   const defaults = quotaDefaults()[service];
   const override = await getOrgQuota(orgId, service);
-  const value = (field: keyof QuotaDefaults, snake: keyof OrgQuota): number | null =>
+  const value = (field: NumericQuotaField, snake: keyof OrgQuota): number | null =>
     override ? (override[snake] as number | null) ?? defaults[field] : defaults[field];
   return {
     service,
@@ -153,6 +165,7 @@ export async function getEffectiveQuota(orgId: string, service: QuotaService): P
     tokensPerDay: value('tokensPerDay', 'tokens_per_day'),
     executionsPerHour: value('executionsPerHour', 'executions_per_hour'),
     concurrentExecutions: value('concurrentExecutions', 'concurrent_executions'),
+    unlimited: override?.unlimited === true,
     overridden: !!override,
     overrides: {
       requestsPerMin: override?.requests_per_min != null,
@@ -174,7 +187,7 @@ export async function effectiveQuotas(orgId: string): Promise<Record<QuotaServic
   return { ai, inference, workflow };
 }
 
-/** Null clears one field; undefined preserves it. A new row starts with all NULLs. */
+/** Null clears one field; undefined preserves it atomically on conflict. */
 export async function upsertOrgQuota(
   orgId: string,
   service: QuotaService,
@@ -184,21 +197,21 @@ export async function upsertOrgQuota(
   if (getDb()) {
     await ensureTables();
     const db = getDb()!;
-    const existing = await getOrgQuota(orgId, service);
-    const values = {
-      requestsPerMin: fields.requestsPerMin === undefined ? existing?.requests_per_min ?? null : fields.requestsPerMin,
-      requestsPer5h: fields.requestsPer5h === undefined ? existing?.requests_per_5h ?? null : fields.requestsPer5h,
-      requestsPerDay: fields.requestsPerDay === undefined ? existing?.requests_per_day ?? null : fields.requestsPerDay,
-      tokensPerDay: fields.tokensPerDay === undefined ? existing?.tokens_per_day ?? null : fields.tokensPerDay,
-      executionsPerHour: fields.executionsPerHour === undefined ? existing?.executions_per_hour ?? null : fields.executionsPerHour,
-      concurrentExecutions: fields.concurrentExecutions === undefined ? existing?.concurrent_executions ?? null : fields.concurrentExecutions,
+    const provided = {
+      ...(fields.requestsPerMin !== undefined ? { requestsPerMin: fields.requestsPerMin } : {}),
+      ...(fields.requestsPer5h !== undefined ? { requestsPer5h: fields.requestsPer5h } : {}),
+      ...(fields.requestsPerDay !== undefined ? { requestsPerDay: fields.requestsPerDay } : {}),
+      ...(fields.tokensPerDay !== undefined ? { tokensPerDay: fields.tokensPerDay } : {}),
+      ...(fields.executionsPerHour !== undefined ? { executionsPerHour: fields.executionsPerHour } : {}),
+      ...(fields.concurrentExecutions !== undefined ? { concurrentExecutions: fields.concurrentExecutions } : {}),
+      ...(fields.unlimited !== undefined ? { unlimited: fields.unlimited } : {}),
     };
     const now = new Date();
     const rows = await db.insert(schema.orgQuotas).values({
-      orgId, service, ...values, updatedBy: updatedBy ?? null, updatedAt: now,
+      orgId, service, ...provided, updatedBy: updatedBy ?? null, updatedAt: now,
     }).onConflictDoUpdate({
       target: [schema.orgQuotas.orgId, schema.orgQuotas.service],
-      set: { ...values, updatedBy: updatedBy ?? null, updatedAt: now },
+      set: { ...provided, updatedBy: updatedBy ?? null, updatedAt: now },
     }).returning();
     return quotaRow(rows[0]);
   }
@@ -215,6 +228,7 @@ export async function upsertOrgQuota(
     tokens_per_day: fields.tokensPerDay === undefined ? previous?.tokens_per_day ?? null : fields.tokensPerDay,
     executions_per_hour: fields.executionsPerHour === undefined ? previous?.executions_per_hour ?? null : fields.executionsPerHour,
     concurrent_executions: fields.concurrentExecutions === undefined ? previous?.concurrent_executions ?? null : fields.concurrentExecutions,
+    unlimited: fields.unlimited === undefined ? previous?.unlimited ?? false : fields.unlimited,
     updated_by: updatedBy ?? null,
     created_at: previous?.created_at || new Date().toISOString(),
     updated_at: new Date().toISOString(),

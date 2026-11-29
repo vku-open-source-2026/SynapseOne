@@ -404,6 +404,9 @@ impl MockIam {
     fn execution_body(&self) -> Option<Value> {
         self.state.execution_body.lock().unwrap().clone()
     }
+    fn set_meter(&self, body: Value) {
+        *self.state.meter.lock().unwrap() = body;
+    }
 }
 
 fn header_value(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -533,7 +536,7 @@ async fn mock_quotas(
     }
     let (rpm, tpd, eph, concurrent) = match service.as_str() {
         "ai" => (30, Some(1_000_000), None, None),
-        "inference" => (60, Some(1_000_000), None, None),
+        "inference" => (10, Some(1_000_000), None, None),
         "workflow" => (120, None, Some(1_000), Some(10)),
         _ => {
             return (
@@ -547,11 +550,12 @@ async fn mock_quotas(
         "service": service,
         "orgId": org,
         "requestsPerMin": rpm,
-        "requestsPer5h": rpm * 300,
-        "requestsPerDay": rpm * 1440,
+        "requestsPer5h": if service == "inference" { 100 } else { rpm * 300 },
+        "requestsPerDay": if service == "inference" { 200 } else { rpm * 1440 },
         "tokensPerDay": tpd,
         "executionsPerHour": eph,
         "concurrentExecutions": concurrent,
+        "unlimited": false,
         "overridden": false,
     }))
     .into_response()
@@ -830,7 +834,14 @@ fn test_quota_defaults() -> QuotaDefaults {
     };
     QuotaDefaults {
         ai: service(30, Some(1_000_000), None, None),
-        inference: service(60, Some(1_000_000), None, None),
+        inference: ServiceDefaults {
+            rpm: 10,
+            rp5h: 100,
+            rpd: 200,
+            tpd: Some(1_000_000),
+            eph: None,
+            concurrent: None,
+        },
         workflow: service(120, None, Some(1_000), Some(10)),
     }
 }
@@ -2950,6 +2961,7 @@ async fn inference_quota_per_tenant() {
             json!({
                 "requestsPerMin": 2, "requestsPer5h": 600, "requestsPerDay": 2880,
                 "tokensPerDay": null, "executionsPerHour": null, "concurrentExecutions": null,
+                "unlimited": false,
             }),
         ),
     );
@@ -2989,6 +3001,106 @@ async fn inference_quota_per_tenant() {
     let body: Value = limited.json().await.unwrap();
     assert_eq!(body["error"], "quota_exceeded");
     assert!(body["retryAfter"].as_u64().unwrap() >= 1);
+}
+
+#[tokio::test]
+async fn unlimited_inference_quota_bypasses_shared_and_local_limits() {
+    let (iam, mock) = MockIam::spawn().await;
+    let upstream = Upstream::spawn().await;
+    mock.set_key(KeyMode::Valid {
+        account: "a1",
+        org: "o1",
+        scopes: vec!["*"],
+        owner: None,
+    });
+    mock.set_quota_override(
+        "o1",
+        "inference",
+        quota_override(
+            "o1",
+            "inference",
+            json!({
+                "requestsPerMin": 1, "requestsPer5h": 1, "requestsPerDay": 1,
+                "tokensPerDay": 1, "executionsPerHour": null, "concurrentExecutions": null,
+                "unlimited": true,
+            }),
+        ),
+    );
+    mock.set_meter(json!({
+        "orgId": "o1",
+        "tokensToday": { "ai": 0, "inference": 1_000_000 },
+        "workflowExecutionsLastHour": 0,
+    }));
+    let mut config = test_config(&iam.base);
+    config.quota_defaults.inference.rpm = 1;
+    let routes = vec![with_actions(
+        with_service(
+            route("/v1/inference", upstream.base(), AuthMode::Either),
+            "inference",
+        ),
+        vec![("/v1/inference/*", Some("POST"), "inference:Invoke")],
+    )];
+    let gateway = spawn_gateway(config, routes).await;
+    let client = http();
+    for _ in 0..3 {
+        let response = client
+            .post(format!("{}/v1/inference/chat/completions", gateway.base))
+            .header("x-api-key", "k")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+    }
+    assert_eq!(upstream.hits(), 3);
+    assert_eq!(mock.check_hits(), 0, "unlimited quota must not consume shared request windows");
+}
+
+#[tokio::test]
+async fn unlimited_workflow_quota_bypasses_execution_admission() {
+    let (iam, mock) = MockIam::spawn().await;
+    let upstream = Upstream::spawn().await;
+    mock.set_key(KeyMode::Valid {
+        account: "a1",
+        org: "o1",
+        scopes: vec!["*"],
+        owner: None,
+    });
+    mock.set_quota_override(
+        "o1",
+        "workflow",
+        quota_override(
+            "o1",
+            "workflow",
+            json!({
+                "requestsPerMin": 1, "requestsPer5h": 1, "requestsPerDay": 1,
+                "tokensPerDay": null, "executionsPerHour": 1, "concurrentExecutions": 1,
+                "unlimited": true,
+            }),
+        ),
+    );
+    let routes = vec![with_actions(
+        with_service(
+            route("/v1/workflows", upstream.base(), AuthMode::Either),
+            "workflow",
+        ),
+        vec![("/v1/workflows/*", Some("POST"), "workflow:Execute")],
+    )];
+    let gateway = spawn_gateway(test_config(&iam.base), routes).await;
+    let client = http();
+    for _ in 0..3 {
+        let response = client
+            .post(format!("{}/v1/workflows/w1/execute", gateway.base))
+            .header("x-api-key", "k")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+    }
+    assert_eq!(upstream.hits(), 3);
+    assert_eq!(mock.execution_hits(), 0, "unlimited workflow quota must bypass execution admission");
+    assert_eq!(mock.check_hits(), 0, "unlimited workflow quota must bypass request admission");
 }
 
 #[test]
@@ -3164,6 +3276,7 @@ async fn iam_and_valkey_outages_fall_back_to_local_minute_limiter() {
             mock.set_quota_override("o6", "ai", quota_override("o6", "ai", json!({
                 "requestsPerMin": 2, "requestsPer5h": 600, "requestsPerDay": 2880,
                 "tokensPerDay": null, "executionsPerHour": null, "concurrentExecutions": null,
+                "unlimited": false,
             })));
             mock.set_check_unavailable(true);
         } else {

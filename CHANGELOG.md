@@ -8,6 +8,11 @@ Format based on Keep a Changelog; versioning follows SemVer.
 ## [Unreleased]
 
 ### Added
+- **Inference quota controls:** global inference defaults are now 10 requests/minute,
+  100 requests/5 hours and 200 requests/day. Platform admins can explicitly mark an
+  organization/service override as unlimited; the gateway and workflow MCP bypass request, token and
+  execution quotas for that service while other organizations keep the defaults. The
+   seeded `acme` organization starts with unlimited inference.
 - **CLI 0.12.0 release channel:** `cli-v<version>` tags test and publish the
   single-install CLI independently of the full platform image release. Added
   ngrok-style `synapseone tunnel http <port|url> [--subdomain S] [-d]`,

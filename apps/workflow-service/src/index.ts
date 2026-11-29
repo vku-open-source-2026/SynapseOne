@@ -2803,6 +2803,7 @@ export function createApp(): express.Express {
 
   async function reserveMcpExecution(orgId: string): Promise<{ token: string } | null> {
     const effective = await mcpQuotaFetch(`/internal/quotas?orgId=${encodeURIComponent(orgId)}&service=workflow`);
+    if (effective?.unlimited === true) return null;
     const hourValue = effective?.executionsPerHour;
     const concurrentValue = effective?.concurrentExecutions;
     if (hourValue == null && concurrentValue == null) return null;

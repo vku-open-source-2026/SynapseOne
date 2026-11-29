@@ -36,9 +36,9 @@ spec:
             - { name: AI_QUOTA_REQUESTS_PER_5H, value: "" }
             - { name: AI_QUOTA_REQUESTS_PER_DAY, value: "" }
             - { name: AI_QUOTA_TOKENS_PER_DAY, value: "1000000" }
-            - { name: INFERENCE_QUOTA_REQUESTS_PER_MIN, value: "60" }
-            - { name: INFERENCE_QUOTA_REQUESTS_PER_5H, value: "" }
-            - { name: INFERENCE_QUOTA_REQUESTS_PER_DAY, value: "" }
+            - { name: INFERENCE_QUOTA_REQUESTS_PER_MIN, value: "10" }
+            - { name: INFERENCE_QUOTA_REQUESTS_PER_5H, value: "100" }
+            - { name: INFERENCE_QUOTA_REQUESTS_PER_DAY, value: "200" }
             - { name: INFERENCE_QUOTA_TOKENS_PER_DAY, value: "1000000" }
             - { name: WORKFLOW_QUOTA_REQUESTS_PER_MIN, value: "120" }
             - { name: WORKFLOW_QUOTA_REQUESTS_PER_5H, value: "" }
@@ -132,9 +132,9 @@ spec:
             - { name: AI_QUOTA_REQUESTS_PER_5H, value: "" }
             - { name: AI_QUOTA_REQUESTS_PER_DAY, value: "" }
             - { name: AI_QUOTA_TOKENS_PER_DAY, value: "1000000" }
-            - { name: INFERENCE_QUOTA_REQUESTS_PER_MIN, value: "60" }
-            - { name: INFERENCE_QUOTA_REQUESTS_PER_5H, value: "" }
-            - { name: INFERENCE_QUOTA_REQUESTS_PER_DAY, value: "" }
+            - { name: INFERENCE_QUOTA_REQUESTS_PER_MIN, value: "10" }
+            - { name: INFERENCE_QUOTA_REQUESTS_PER_5H, value: "100" }
+            - { name: INFERENCE_QUOTA_REQUESTS_PER_DAY, value: "200" }
             - { name: INFERENCE_QUOTA_TOKENS_PER_DAY, value: "1000000" }
             - { name: WORKFLOW_QUOTA_REQUESTS_PER_MIN, value: "120" }
             - { name: WORKFLOW_QUOTA_REQUESTS_PER_5H, value: "" }

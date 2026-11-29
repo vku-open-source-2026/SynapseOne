@@ -874,7 +874,7 @@ export function createApp(): express.Express {
     const value = Number(process.env.QUOTA_CACHE_TTL_MS ?? 30_000);
     return Number.isFinite(value) ? Math.min(Math.max(Math.floor(value), 0), 300_000) : 30_000;
   })();
-  const quotas = new QuotaManager(IAM_SERVICE_URL, INTERNAL_SECRET, quotaCacheTtlMs, gatewayQuotaDefaults());
+  const quotas = new QuotaManager(process.env.IAM_SERVICE_URL || IAM_SERVICE_URL, INTERNAL_SECRET, quotaCacheTtlMs, gatewayQuotaDefaults());
   const quotaHits = new Map<string, { n: number; reset: number }>();
   function localMinuteQuota(key: string, max: number): { ok: boolean; retryAfter: number } {
     const now = Date.now();
@@ -1164,6 +1164,7 @@ export function createApp(): express.Express {
               ? await quotas.effective(orgId, quotaService)
               : { quota: quotas.defaultFor(quotaService), authoritative: false };
             const quota = lookup.quota;
+            if (quota.unlimited) return next();
             const execution = quotaService === 'workflow' && consumesWorkflowExecution(req.method, req.path);
             const deny = (window: string, limit: number, retryAfter: number, unit: string, resetAt?: string) => {
               releaseExecution?.();

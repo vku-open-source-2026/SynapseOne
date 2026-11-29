@@ -251,7 +251,7 @@ Mutation cần step-up khi `SYNAPSEONE_MFA_ENABLED=true`; deployment hiện tặ
 | GET | `/v1/platform/quotas/defaults` | mặc định toàn cục |
 | GET | `/v1/platform/quotas?service&q&limit&offset` | override có phân trang |
 | GET | `/v1/platform/orgs/:orgId/quotas` | effective/raw/default |
-| PUT | `/v1/platform/orgs/:orgId/quotas` | override nullable |
+| PUT | `/v1/platform/orgs/:orgId/quotas` | override nullable; trường số bỏ qua giữ nguyên, `null` kế thừa default; `unlimited: true` bỏ qua toàn bộ quota của service |
 | DELETE | `/v1/platform/orgs/:orgId/quotas/:service` | reset default |
 | POST | `/v1/platform/orgs/:orgId/service-accounts/:id/revoke` | revoke SA |
 | GET/POST/DELETE | `/v1/platform/admins...` | quản trị platform admin |
@@ -288,8 +288,9 @@ hỗ trợ. Token/day cho `ai`/`inference`; execution/concurrency cho `workflow`
 - day: ngày UTC, reset `00:00:00Z`.
 
 Khi `AI_QUOTA_REQUESTS_PER_5H` / `AI_QUOTA_REQUESTS_PER_DAY` (và tương ứng
-`INFERENCE_*` / `WORKFLOW_*`) unset, default suy ra `requestsPerMin * 300` và
-`requestsPerMin * 1440`. Tên minute chuẩn:
+`WORKFLOW_*`) unset, default suy ra `requestsPerMin * 300` và
+`requestsPerMin * 1440`. Riêng inference dùng mặc định tường minh 10/phút, 100/5h
+và 200/ngày. Tên minute chuẩn:
 `AI_QUOTA_REQUESTS_PER_MIN`, `INFERENCE_QUOTA_REQUESTS_PER_MIN`,
 `WORKFLOW_QUOTA_REQUESTS_PER_MIN`; fallback cũ là `AI_RATE_LIMIT` và
 `INFERENCE_RATE_LIMIT_PER_MIN`.

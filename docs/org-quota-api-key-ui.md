@@ -52,10 +52,15 @@ these reads when their scopes allow IAM reads.
 `org_quotas` has one row per `(org_id, service)` and nullable fields:
 
 - `requests_per_min`, `requests_per_5h`, `requests_per_day`;
-- existing `tokens_per_day`, `executions_per_hour`, `concurrent_executions`.
+- existing `tokens_per_day`, `executions_per_hour`, `concurrent_executions`;
+- `unlimited` boolean.
 
-NULL inherits the global default. Effective API responses use camelCase and add
-`overridden` plus an `overrides` map for field-level source information.
+Omitted numeric fields preserve their current values; NULL inherits the global
+default. Effective API responses use camelCase and add `overridden` plus an
+`overrides` map for field-level source information. An
+override can also set `unlimited: true`; this bypasses all request, token and
+execution quotas for that organization/service and is shown as **Unlimited** in
+the Console.
 
 Request windows are **fixed**:
 
@@ -67,7 +72,8 @@ Request windows are **fixed**:
 
 They are not sliding windows. Defaults derive `requestsPer5h = requestsPerMin *
 300` and `requestsPerDay = requestsPerMin * 1440` when the corresponding env var
-is unset. Canonical minute names are `AI_QUOTA_REQUESTS_PER_MIN`,
+is unset, except inference which uses explicit defaults of 10/min, 100/5h and
+200/day. Canonical minute names are `AI_QUOTA_REQUESTS_PER_MIN`,
 `INFERENCE_QUOTA_REQUESTS_PER_MIN` and `WORKFLOW_QUOTA_REQUESTS_PER_MIN`.
 `AI_RATE_LIMIT` and `INFERENCE_RATE_LIMIT_PER_MIN` remain legacy fallbacks.
 Workflow concurrency defaults to 10.

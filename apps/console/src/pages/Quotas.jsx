@@ -29,6 +29,7 @@ function QuotaValue({ quota, field }) {
   if (!applies(quota.service, field)) return <span className="text-normal-text">Not applicable</span>;
   const value = quota[field];
   const overridden = quota.overrides?.[field] === true;
+  if (quota.unlimited) return <div><p className="tabular-nums">Unlimited</p><p className="text-[11px] text-normal-text">service bypass</p></div>;
   return (
     <div>
       <p className="tabular-nums">{value == null ? 'Unlimited' : Number(value).toLocaleString()}</p>

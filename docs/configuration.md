@@ -46,9 +46,9 @@ reads which key (audited from source):
 | `SYNAPSEONE_INTERNAL_SECRET` | — (dev) | gateway → service credential (`x-synapseone-internal` header); **identical** on every service in production |
 | `HSTS_ENABLED` | `false` | `true` → send `Strict-Transport-Security` (only behind TLS) |
 | `TRUST_PROXY` | `false` | Express trust-proxy: unset/`0` = direct exposure; `1` behind one nginx/Ingress hop; or a CIDR/name list. `true` is rejected (XFF spoofing). |
-| `AI_QUOTA_REQUESTS_PER_MIN` / `INFERENCE_QUOTA_REQUESTS_PER_MIN` / `WORKFLOW_QUOTA_REQUESTS_PER_MIN` | 30 / 60 / 120 | canonical per-tenant request/minute defaults; legacy `AI_RATE_LIMIT` and `INFERENCE_RATE_LIMIT_PER_MIN` remain fallback inputs |
-| `AI_QUOTA_REQUESTS_PER_5H` / `INFERENCE_QUOTA_REQUESTS_PER_5H` / `WORKFLOW_QUOTA_REQUESTS_PER_5H` | minute × 300 | fixed epoch-five-hour request defaults |
-| `AI_QUOTA_REQUESTS_PER_DAY` / `INFERENCE_QUOTA_REQUESTS_PER_DAY` / `WORKFLOW_QUOTA_REQUESTS_PER_DAY` | minute × 1440 | fixed UTC-calendar-day request defaults |
+| `AI_QUOTA_REQUESTS_PER_MIN` / `INFERENCE_QUOTA_REQUESTS_PER_MIN` / `WORKFLOW_QUOTA_REQUESTS_PER_MIN` | 30 / 10 / 120 | canonical per-tenant request/minute defaults; legacy `AI_RATE_LIMIT` and `INFERENCE_RATE_LIMIT_PER_MIN` remain fallback inputs |
+| `AI_QUOTA_REQUESTS_PER_5H` / `INFERENCE_QUOTA_REQUESTS_PER_5H` / `WORKFLOW_QUOTA_REQUESTS_PER_5H` | minute × 300 / 100 / minute × 300 | fixed epoch-five-hour request defaults |
+| `AI_QUOTA_REQUESTS_PER_DAY` / `INFERENCE_QUOTA_REQUESTS_PER_DAY` / `WORKFLOW_QUOTA_REQUESTS_PER_DAY` | minute × 1440 / 200 / minute × 1440 | fixed UTC-calendar-day request defaults |
 | `AI_QUOTA_TOKENS_PER_DAY` / `INFERENCE_QUOTA_TOKENS_PER_DAY` | 1000000 / 1000000 | existing best-effort daily token budgets |
 | `WORKFLOW_QUOTA_EXECUTIONS_PER_HOUR` / `WORKFLOW_QUOTA_CONCURRENT` | 1000 / 10 | shared workflow execution/hour and in-flight lease defaults for normal routes and MCP calls |
 | `QUOTA_CACHE_TTL_MS` | 30000 | IAM effective-quota/meter cache (0–300000 ms) |
@@ -65,7 +65,7 @@ reads which key (audited from source):
 | `DATABASE_URL` | — (memory) | `postgres://...` → enables the Postgres backend |
 | `IAM_QUOTA_VALKEY_URL` | falls back to `VALKEY_URL`, then `REDIS_URL` | Valkey used by atomic `/internal/quota/check`; unavailable/empty → 503 so the gateway uses its local minute fallback |
 | `AI_QUOTA_REQUESTS_PER_MIN` / `AI_QUOTA_REQUESTS_PER_5H` / `AI_QUOTA_REQUESTS_PER_DAY` | 30 / 9000 / 43200 | AI global request defaults; 5h/day derive from the effective minute value when unset |
-| `INFERENCE_QUOTA_REQUESTS_PER_MIN` / `INFERENCE_QUOTA_REQUESTS_PER_5H` / `INFERENCE_QUOTA_REQUESTS_PER_DAY` | 60 / 18000 / 86400 | inference global request defaults; 5h/day derive when unset |
+| `INFERENCE_QUOTA_REQUESTS_PER_MIN` / `INFERENCE_QUOTA_REQUESTS_PER_5H` / `INFERENCE_QUOTA_REQUESTS_PER_DAY` | 10 / 100 / 200 | inference global request defaults |
 | `WORKFLOW_QUOTA_REQUESTS_PER_MIN` / `WORKFLOW_QUOTA_REQUESTS_PER_5H` / `WORKFLOW_QUOTA_REQUESTS_PER_DAY` | 120 / 36000 / 172800 | workflow global request defaults; 5h/day derive when unset |
 | `AI_QUOTA_TOKENS_PER_DAY` / `INFERENCE_QUOTA_TOKENS_PER_DAY` | 1000000 / 1000000 | nullable-inherited effective token defaults |
 | `WORKFLOW_QUOTA_EXECUTIONS_PER_HOUR` / `WORKFLOW_QUOTA_CONCURRENT` | 1000 / 10 | workflow execution and concurrency defaults |

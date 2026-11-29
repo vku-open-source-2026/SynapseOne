@@ -491,6 +491,80 @@ describe('API-key owner propagation (real upstream)', () => {
 });
 
 describe('inference quota (#26)', () => {
+  it('bypasses request and token budgets for an unlimited IAM override', async () => {
+    const http = await import('node:http');
+    const seenIam: string[] = [];
+    const iam = http.createServer((req, res) => {
+      seenIam.push(String(req.url));
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/v1/keys/verify') {
+        res.end(JSON.stringify({ valid: true, account_id: 'a1', org_id: 'o1', scopes: ['*'] }));
+        return;
+      }
+      if (req.url?.startsWith('/internal/quotas?')) {
+        res.end(JSON.stringify({
+          service: 'inference', orgId: 'o1', overridden: true, unlimited: true,
+          requestsPerMin: 1, requestsPer5h: 1, requestsPerDay: 1,
+          tokensPerDay: 1, executionsPerHour: null, concurrentExecutions: null,
+        }));
+        return;
+      }
+      if (req.url === '/internal/usage/meter') {
+        res.end(JSON.stringify({ tokensToday: { ai: 0, inference: 1_000_000 } }));
+        return;
+      }
+      res.statusCode = 500;
+      res.end(JSON.stringify({ error: 'quota_check_must_not_run' }));
+    });
+    const upstream = http.createServer((_req, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise<void>((resolve) => iam.listen(0, '127.0.0.1', resolve));
+    await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+    const port = (s: any) => (typeof s.address() === 'object' ? s.address().port : 0);
+    const prev = {
+      IAM_SERVICE_URL: process.env.IAM_SERVICE_URL,
+      INFERENCE_SERVICE_URL: process.env.INFERENCE_SERVICE_URL,
+      INFERENCE_QUOTA_REQUESTS_PER_MIN: process.env.INFERENCE_QUOTA_REQUESTS_PER_MIN,
+      INFERENCE_QUOTA_REQUESTS_PER_5H: process.env.INFERENCE_QUOTA_REQUESTS_PER_5H,
+      INFERENCE_QUOTA_REQUESTS_PER_DAY: process.env.INFERENCE_QUOTA_REQUESTS_PER_DAY,
+      INFERENCE_RATE_LIMIT_PER_MIN: process.env.INFERENCE_RATE_LIMIT_PER_MIN,
+    };
+    process.env.IAM_SERVICE_URL = `http://127.0.0.1:${port(iam)}`;
+    process.env.INFERENCE_SERVICE_URL = `http://127.0.0.1:${port(upstream)}`;
+    process.env.INFERENCE_QUOTA_REQUESTS_PER_MIN = '1';
+    process.env.INFERENCE_QUOTA_REQUESTS_PER_5H = '1';
+    process.env.INFERENCE_QUOTA_REQUESTS_PER_DAY = '1';
+    delete process.env.INFERENCE_RATE_LIMIT_PER_MIN;
+    const app = createApp();
+    const gw = await new Promise<Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const base = `http://127.0.0.1:${port(gw)}`;
+    try {
+      for (let i = 0; i < 4; i++) {
+        const response = await fetch(`${base}/v1/inference/chat/completions`, {
+          method: 'POST',
+          headers: { 'X-API-Key': 'k', 'Content-Type': 'application/json' },
+          body: '{}',
+        });
+        if (response.status !== 200) {
+          const body = await response.text();
+          assert.equal(response.status, 200, `unlimited request ${i + 1}: ${body}; IAM calls: ${seenIam.join(', ')}`);
+        }
+      }
+    } finally {
+      await new Promise<void>((resolve) => gw.close(() => resolve()));
+      await new Promise<void>((resolve) => iam.close(() => resolve()));
+      await new Promise<void>((resolve) => upstream.close(() => resolve()));
+      for (const [k, v] of Object.entries(prev)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
   it('returns 429 + Retry-After after the per-tenant budget', async () => {
     const http = await import('node:http');
     const iam = http.createServer((req, res) => {
@@ -512,10 +586,16 @@ describe('inference quota (#26)', () => {
       IAM_SERVICE_URL: process.env.IAM_SERVICE_URL,
       INFERENCE_SERVICE_URL: process.env.INFERENCE_SERVICE_URL,
       INFERENCE_RATE_LIMIT_PER_MIN: process.env.INFERENCE_RATE_LIMIT_PER_MIN,
+      INFERENCE_QUOTA_REQUESTS_PER_MIN: process.env.INFERENCE_QUOTA_REQUESTS_PER_MIN,
+      INFERENCE_QUOTA_REQUESTS_PER_5H: process.env.INFERENCE_QUOTA_REQUESTS_PER_5H,
+      INFERENCE_QUOTA_REQUESTS_PER_DAY: process.env.INFERENCE_QUOTA_REQUESTS_PER_DAY,
     };
     process.env.IAM_SERVICE_URL = `http://127.0.0.1:${port(iam)}`;
     process.env.INFERENCE_SERVICE_URL = `http://127.0.0.1:${port(upstream)}`;
-    process.env.INFERENCE_RATE_LIMIT_PER_MIN = '2';
+    process.env.INFERENCE_QUOTA_REQUESTS_PER_MIN = '2';
+    process.env.INFERENCE_QUOTA_REQUESTS_PER_5H = '600';
+    process.env.INFERENCE_QUOTA_REQUESTS_PER_DAY = '2880';
+    delete process.env.INFERENCE_RATE_LIMIT_PER_MIN;
     const app = createApp();
     const gw = await new Promise<Server>((resolve) => {
       const s = app.listen(0, '127.0.0.1', () => resolve(s));

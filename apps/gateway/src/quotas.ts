@@ -18,6 +18,7 @@ export interface EffectiveQuota {
   tokensPerDay: number | null;
   executionsPerHour: number | null;
   concurrentExecutions: number | null;
+  unlimited: boolean;
   overridden: boolean;
 }
 
@@ -69,7 +70,13 @@ function intEnv(name: string, fallback: number, min: number, max: number): numbe
   return Math.min(Math.max(Math.floor(value), min), max);
 }
 
-function serviceDefaults(prefix: string, fallbackRpm: number, legacyRpm?: string) {
+function serviceDefaults(
+  prefix: string,
+  fallbackRpm: number,
+  legacyRpm?: string,
+  fallbackRp5h?: number,
+  fallbackRpDay?: number,
+) {
   const requestsPerMin = intEnv(
     `${prefix}_QUOTA_REQUESTS_PER_MIN`,
     legacyRpm ? intEnv(legacyRpm, fallbackRpm, 1, 100_000) : fallbackRpm,
@@ -78,18 +85,19 @@ function serviceDefaults(prefix: string, fallbackRpm: number, legacyRpm?: string
   );
   return {
     requestsPerMin,
-    requestsPer5h: intEnv(`${prefix}_QUOTA_REQUESTS_PER_5H`, requestsPerMin * 300, 1, 1_000_000_000),
-    requestsPerDay: intEnv(`${prefix}_QUOTA_REQUESTS_PER_DAY`, requestsPerMin * 1_440, 1, 1_000_000_000),
+    requestsPer5h: intEnv(`${prefix}_QUOTA_REQUESTS_PER_5H`, fallbackRp5h ?? requestsPerMin * 300, 1, 1_000_000_000),
+    requestsPerDay: intEnv(`${prefix}_QUOTA_REQUESTS_PER_DAY`, fallbackRpDay ?? requestsPerMin * 1_440, 1, 1_000_000_000),
     tokensPerDay: null as number | null,
     executionsPerHour: null as number | null,
     concurrentExecutions: null as number | null,
+    unlimited: false,
   };
 }
 
 export function gatewayQuotaDefaults(): Record<QuotaService, Omit<EffectiveQuota, 'service' | 'orgId' | 'overridden'>> {
   const ai = serviceDefaults('AI', 30, 'AI_RATE_LIMIT');
   ai.tokensPerDay = intEnv('AI_QUOTA_TOKENS_PER_DAY', 1_000_000, 1, 1_000_000_000);
-  const inference = serviceDefaults('INFERENCE', 60, 'INFERENCE_RATE_LIMIT_PER_MIN');
+  const inference = serviceDefaults('INFERENCE', 10, 'INFERENCE_RATE_LIMIT_PER_MIN', 100, 200);
   inference.tokensPerDay = intEnv('INFERENCE_QUOTA_TOKENS_PER_DAY', 1_000_000, 1, 1_000_000_000);
   const workflow = serviceDefaults('WORKFLOW', 120);
   workflow.executionsPerHour = intEnv('WORKFLOW_QUOTA_EXECUTIONS_PER_HOUR', 1_000, 1, 1_000_000);
@@ -123,6 +131,7 @@ function parseQuota(service: QuotaService, orgId: string, body: any): EffectiveQ
     tokensPerDay,
     executionsPerHour,
     concurrentExecutions,
+    unlimited: body.unlimited === true,
     overridden: body.overridden === true,
   };
 }

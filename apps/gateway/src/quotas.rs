@@ -94,6 +94,7 @@ pub struct EffectiveQuota {
     pub tokens_per_day: Option<u64>,
     pub executions_per_hour: Option<u64>,
     pub concurrent_executions: Option<u64>,
+    pub unlimited: bool,
     #[allow(dead_code)]
     pub overridden: bool,
 }
@@ -131,6 +132,7 @@ impl QuotaDefaults {
             tokens_per_day: defaults.tpd,
             executions_per_hour: defaults.eph,
             concurrent_executions: defaults.concurrent,
+            unlimited: false,
             overridden: false,
         }
     }
@@ -195,6 +197,7 @@ fn parse_quota(service: QuotaService, org_id: &str, body: &Value) -> Option<Effe
         tokens_per_day: optional_clamp_u64(body.get("tokensPerDay"), 1_000_000_000)?,
         executions_per_hour: optional_clamp_u64(body.get("executionsPerHour"), 1_000_000)?,
         concurrent_executions: optional_clamp_u64(body.get("concurrentExecutions"), 1_000)?,
+        unlimited: body.get("unlimited").and_then(Value::as_bool).unwrap_or(false),
         overridden: body
             .get("overridden")
             .and_then(Value::as_bool)

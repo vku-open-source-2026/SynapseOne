@@ -10,7 +10,7 @@ import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
 import { createApp } from './index';
-import { base32Decode, totp } from './mfa';
+import { base32Decode, totp, totpStep } from './mfa';
 import { queryAudit } from './db';
 
 const BOOTSTRAP = 'quotas-keys-bootstrap-secret';
@@ -28,7 +28,9 @@ describe('platform api keys and quotas', () => {
   let tenantSlug = '';
   let accountId = '';
   let recoveryCodes: string[] = [];
+  let totpSecret: Buffer = Buffer.alloc(0);
   let stepIndex = 0;
+  let lastTotpStep = -1;
 
   const headers = (token?: string, extra: Record<string, string> = {}) => ({
     'Content-Type': 'application/json',
@@ -50,8 +52,18 @@ describe('platform api keys and quotas', () => {
 
   async function stepUp(action: string) {
     const recoveryCode = recoveryCodes[stepIndex++];
-    assert.ok(recoveryCode, `no recovery code left for ${action}`);
-    const r = await call('POST', '/v1/platform/step-up', { recoveryCode, action }, platformToken);
+    if (recoveryCode) {
+      const r = await call('POST', '/v1/platform/step-up', { recoveryCode, action }, platformToken);
+      assert.equal(r.status, 200, JSON.stringify(r.json));
+      return r.json.stepUpToken as string;
+    }
+    let step = totpStep();
+    if (step === lastTotpStep) {
+      await new Promise((resolve) => setTimeout(resolve, ((step + 1) * 30_000) - Date.now() + 10));
+      step = totpStep();
+    }
+    lastTotpStep = step;
+    const r = await call('POST', '/v1/platform/step-up', { code: totp(totpSecret), action }, platformToken);
     assert.equal(r.status, 200, JSON.stringify(r.json));
     return r.json.stepUpToken as string;
   }
@@ -63,7 +75,9 @@ describe('platform api keys and quotas', () => {
           'PLATFORM_ADMIN_ENABLED', 'PLATFORM_ADMIN_REQUIRE_MFA', 'PLATFORM_ADMIN_REQUIRE_STEP_UP',
           'PLATFORM_BOOTSTRAP_SECRET', 'PLATFORM_ORG_SLUG', 'IAM_SENSITIVE_MUTATION_MODE', 'IAM_EXPOSE_LIFECYCLE_TOKENS',
           'VALKEY_URL', 'REDIS_URL', 'IAM_QUOTA_VALKEY_URL', 'AI_QUOTA_REQUESTS_PER_MIN',
-          'AI_QUOTA_REQUESTS_PER_5H', 'AI_QUOTA_REQUESTS_PER_DAY', 'WORKFLOW_QUOTA_EXECUTIONS_PER_HOUR', 'SYNAPSEONE_MFA_ENABLED']) {
+          'AI_QUOTA_REQUESTS_PER_5H', 'AI_QUOTA_REQUESTS_PER_DAY',
+          'INFERENCE_QUOTA_REQUESTS_PER_MIN', 'INFERENCE_QUOTA_REQUESTS_PER_5H', 'INFERENCE_QUOTA_REQUESTS_PER_DAY',
+          'INFERENCE_RATE_LIMIT_PER_MIN', 'WORKFLOW_QUOTA_EXECUTIONS_PER_HOUR', 'SYNAPSEONE_MFA_ENABLED']) {
           saved[k] = process.env[k];
         }
         delete process.env.NODE_ENV;
@@ -83,6 +97,10 @@ describe('platform api keys and quotas', () => {
         delete process.env.IAM_QUOTA_VALKEY_URL;
         process.env.AI_QUOTA_REQUESTS_PER_MIN = '7';
         delete process.env.AI_QUOTA_REQUESTS_PER_5H;
+        delete process.env.INFERENCE_QUOTA_REQUESTS_PER_MIN;
+        delete process.env.INFERENCE_QUOTA_REQUESTS_PER_5H;
+        delete process.env.INFERENCE_QUOTA_REQUESTS_PER_DAY;
+        delete process.env.INFERENCE_RATE_LIMIT_PER_MIN;
         delete process.env.AI_QUOTA_REQUESTS_PER_DAY;
         process.env.WORKFLOW_QUOTA_EXECUTIONS_PER_HOUR = '5000000';
         const app = createApp();
@@ -117,10 +135,12 @@ describe('platform api keys and quotas', () => {
 
             const setup = await call('POST', '/v1/auth/mfa/totp/setup', {}, ownerToken);
             assert.equal(setup.status, 200, JSON.stringify(setup.json));
+            totpSecret = base32Decode(setup.json.secret);
             const enable = await call('POST', '/v1/auth/mfa/totp/enable', {
-              code: totp(base32Decode(setup.json.secret)),
+              code: totp(totpSecret),
             }, ownerToken);
             assert.equal(enable.status, 200, JSON.stringify(enable.json));
+            lastTotpStep = totpStep();
             recoveryCodes = enable.json.recoveryCodes;
             assert.equal(recoveryCodes.length, 10);
 
@@ -272,7 +292,10 @@ describe('platform api keys and quotas', () => {
     assert.equal(defaults.json.defaults.ai.requestsPerDay, 10080);
     assert.equal(defaults.json.defaults.workflow.concurrentExecutions, 10);
     assert.equal(defaults.json.defaults.workflow.executionsPerHour, 1_000_000);
-    assert.ok(defaults.json.defaults.inference.requestsPerMin >= 1);
+    assert.equal(defaults.json.defaults.inference.requestsPerMin, 10);
+    assert.equal(defaults.json.defaults.inference.requestsPer5h, 100);
+    assert.equal(defaults.json.defaults.inference.requestsPerDay, 200);
+    assert.equal(defaults.json.defaults.inference.unlimited, false);
     assert.ok(defaults.json.defaults.workflow.requestsPerMin >= 1);
 
     const before = await call('GET', `/v1/platform/orgs/${tenantOrgId}/quotas`, undefined, platformToken);
@@ -325,11 +348,27 @@ describe('platform api keys and quotas', () => {
     assert.equal(flow.status, 200, JSON.stringify(flow.json));
     assert.equal(flow.json.effective.executionsPerHour, 500);
 
+    const unlimited = await call('PUT', `/v1/platform/orgs/${tenantOrgId}/quotas`, {
+      service: 'inference', unlimited: true, reason: 'unlimited inference smoke',
+    }, platformToken, { 'x-platform-step-up': await stepUp('org:quota:update') });
+    assert.equal(unlimited.status, 200, JSON.stringify(unlimited.json));
+    assert.equal(unlimited.json.effective.unlimited, true);
+    assert.equal(unlimited.json.quota.unlimited, true);
+
     const after = await call('GET', `/v1/platform/orgs/${tenantOrgId}/quotas`, undefined, platformToken);
     assert.equal(after.status, 200, JSON.stringify(after.json));
     assert.equal(after.json.quotas.ai.overridden, true);
     assert.equal(after.json.quotas.workflow.overridden, true);
-    assert.equal(after.json.quotas.inference.overridden, false);
+    assert.equal(after.json.quotas.inference.overridden, true);
+    assert.equal(after.json.quotas.inference.unlimited, true);
+    assert.equal(after.json.overrides.find((row: any) => row.service === 'inference').unlimited, true);
+
+    const numericWhileUnlimited = await call('PUT', `/v1/platform/orgs/${tenantOrgId}/quotas`, {
+      service: 'inference', requestsPerMin: 42,
+    }, platformToken, { 'x-platform-step-up': await stepUp('org:quota:update') });
+    assert.equal(numericWhileUnlimited.status, 200, JSON.stringify(numericWhileUnlimited.json));
+    assert.equal(numericWhileUnlimited.json.effective.unlimited, true);
+    assert.equal(numericWhileUnlimited.json.quota.requests_per_min, 42);
 
     const all = await call('GET', '/v1/platform/quotas?service=ai', undefined, platformToken);
     assert.equal(all.status, 200, JSON.stringify(all.json));
@@ -340,6 +379,17 @@ describe('platform api keys and quotas', () => {
     assert.equal(internal.status, 200, JSON.stringify(internal.json));
     assert.equal(internal.json.requestsPerMin, 120);
     assert.equal(internal.json.requestsPer5h, 50000);
+    const unlimitedInternal = await call('GET', `/internal/quotas?orgId=${tenantOrgId}&service=inference`);
+    assert.equal(unlimitedInternal.status, 200, JSON.stringify(unlimitedInternal.json));
+    assert.equal(unlimitedInternal.json.unlimited, true);
+    assert.equal(unlimitedInternal.json.requestsPerMin, 42);
+
+    const limitedAgain = await call('PUT', `/v1/platform/orgs/${tenantOrgId}/quotas`, {
+      service: 'inference', unlimited: false, requestsPerMin: null,
+    }, platformToken, { 'x-platform-step-up': await stepUp('org:quota:update') });
+    assert.equal(limitedAgain.status, 200, JSON.stringify(limitedAgain.json));
+    assert.equal(limitedAgain.json.effective.unlimited, false);
+    assert.equal(limitedAgain.json.effective.requestsPerMin, 10);
 
     const invalidCheck = await call('POST', '/internal/quota/check', {
       subject: 'org:test', service: 'ai', limits: { minute: 1, fiveHour: 0, day: 10 },

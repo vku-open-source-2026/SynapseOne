@@ -44,6 +44,7 @@ describe('MCP trigger', () => {
   let quotaReleases = 0;
   let denyNextCheck = false;
   let quotaUnavailable = false;
+  let quotaUnlimited = false;
 
   const saved: Record<string, string | undefined> = {};
   before(async () => {
@@ -57,7 +58,7 @@ describe('MCP trigger', () => {
       req.on('end', () => {
         assert.equal(req.headers['x-synapseone-internal'], INTERNAL);
         const send = (status: number, body: any) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
-        if (req.url?.startsWith('/internal/quotas?')) return send(200, { executionsPerHour: 1000, concurrentExecutions: 2 });
+        if (req.url?.startsWith('/internal/quotas?')) return send(200, { executionsPerHour: 1000, concurrentExecutions: 2, unlimited: quotaUnlimited });
         if (req.url === '/internal/workflow/execution/check') {
           quotaChecks++;
           const body = JSON.parse(raw || '{}');
@@ -201,6 +202,21 @@ describe('MCP trigger', () => {
     const called = await rpc(base, 'tools/call', { name: toolName, arguments: { path: 'service-account' } }, serviceAccountHeaders);
     assert.equal(called.body.result?.isError, undefined, JSON.stringify(called.body));
     assert.equal(quotaChecks, beforeChecks + 1);
+  });
+
+  it('bypasses MCP execution admission for an unlimited workflow override', async () => {
+    quotaUnlimited = true;
+    const beforeChecks = quotaChecks;
+    const beforeReleases = quotaReleases;
+    try {
+      const called = await rpc(base, 'tools/call', { name: toolName, arguments: { path: 'unlimited' } });
+      assert.equal(called.body.result?.isError, undefined, JSON.stringify(called.body));
+      assert.equal(called.body.result.content[0].text, 'read:unlimited');
+      assert.equal(quotaChecks, beforeChecks, 'unlimited MCP calls must not consume execution admission');
+      assert.equal(quotaReleases, beforeReleases, 'unlimited MCP calls must not acquire a lease');
+    } finally {
+      quotaUnlimited = false;
+    }
   });
 
   it('denies only the actual over-budget tools/call in a JSON-RPC batch', async () => {

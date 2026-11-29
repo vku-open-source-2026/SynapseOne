@@ -171,12 +171,20 @@ const mem = {
   platformAdmins: new Map<string, PlatformAdmin>(), // userId -> admin record
   platformStepUps: new Map<string, { user_id: string; session_jti: string; action: string; expires_at: string; used_at: string | null }>(),
   usage: [] as any[], // request/feature usage events (schedule from gateway)
+  orgQuotas: new Map<string, any>(), // `${orgId}:${service}` -> raw quota override
 };
 
 function seedMem() {
   if (mem.orgsBySlug.has('acme')) return;
   const org: Organization = { id: randomUUID(), slug: 'acme', display_name: 'ACME Demo Organization' };
   mem.orgs.set(org.id, org); mem.orgsBySlug.set(org.slug, org);
+  const quotaNow = new Date().toISOString();
+  mem.orgQuotas.set(`${org.id}:inference`, {
+    id: randomUUID(), org_id: org.id, service: 'inference',
+    requests_per_min: null, requests_per_5h: null, requests_per_day: null,
+    tokens_per_day: null, executions_per_hour: null, concurrent_executions: null,
+    unlimited: true, updated_by: 'system', created_at: quotaNow, updated_at: quotaNow,
+  });
   const acc: Account = { id: randomUUID(), org_id: org.id, slug: 'prod', display_name: 'Production' };
   mem.accounts.set(acc.id, acc);
   const adminRole: Role = { id: randomUUID(), account_id: acc.id, slug: 'admin', description: 'Full access' };

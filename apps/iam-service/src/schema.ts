@@ -432,6 +432,7 @@ export const orgQuotas = pgTable(
     tokensPerDay: integer('tokens_per_day'),
     executionsPerHour: integer('executions_per_hour'),
     concurrentExecutions: integer('concurrent_executions'),
+    unlimited: boolean('unlimited').notNull().default(false),
     updatedBy: text('updated_by'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
