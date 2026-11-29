@@ -52,25 +52,9 @@ Full-quality video: [synapseone.mp4](docs/demos/synapseone.mp4). Recorded 2026-1
 
 ## Architecture
 
-```text
-Client / SDK / CLI
-   │
-   ▼
-Gateway (:8080) ──┬──► IAM (:4001)            Org/Account/Role/Policy, JWT, API keys, OIDC
-                  ├──► Workflow (:4002)       Built-in DAG runner, cron/webhook triggers
-                  ├──► AI (:4003) / Inference (:4008)
-                  ├──► SynapseLDS (:4004)     Licensed NGSI-LD datasources & exports
-                  ├──► SynapseBase (:4005)    Document store, schema mapping, change feed
-                  ├──► Faststore (:4006)      Valkey cache, KV structures, locks
-                  ├──► SynapseQueue (:4007)   Leased messaging, retries, dead-letter queue
-                  ├──► SynapseStream (:4009)  Event log & consumer groups
-                  ├──► SynapseOCS (:4010)     Buckets, multipart uploads, presigned URLs
-                  ├──► Notifications (:4011)  Templates, preferences, durable outbox
-                  └──► Warehouse (:4012)      DuckDB OLAP SQL & stream ETL
-                       │
-                       ▼
-        Postgres 16 (PostGIS/pgvector) · Valkey 8 · SeaweedFS (S3)
-```
+<p align="center">
+  <img src="docs/screenshots/architecture-light.png" width="100%" alt="SynapseOne Tier-1 PaaS Architecture">
+</p>
 
 ## Quickstart
 
