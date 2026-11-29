@@ -53,13 +53,18 @@ không được cấp cho credential tenant. Phiên API-key cũng dùng được
 - `requests_per_min`, `requests_per_5h`, `requests_per_day`;
 - các trường hiện có `tokens_per_day`, `executions_per_hour`,
   `concurrent_executions`;
+- `storage_quota_bytes` cho dung lượng tenant OCS;
 - `unlimited` boolean.
 
 Trường số bỏ qua giữ nguyên giá trị hiện tại; NULL kế thừa mặc định toàn cục.
-Response hiệu lực dùng camelCase và bổ sung `overridden` cùng map `overrides` để
-xác định nguồn từng trường. Override có thể
-đặt `unlimited: true` để bỏ qua toàn bộ quota request, token và execution của tổ
-chức/service đó; Console hiển thị **Unlimited**.
+Response hiệu lực dùng camelCase, bổ sung `overridden`, map `overrides` và object
+`usage` chứa lượng đã dùng trong cửa sổ hiện tại (`null` nếu không khả dụng/không
+áp dụng). Counter OCS chưa tồn tại trả `null` cho đến reservation đầu tiên.
+Console hiển thị đã dùng/hạn mức và progress bar %; service unlimited hiển thị mức
+đã dùng mà không tính %. Override có thể
+đặt `unlimited: true` để bỏ qua toàn bộ quota request, token, execution và dung
+lượng OCS của tổ chức/service đó; Console hiển thị **Unlimited**. Service hỗ trợ:
+`ai`, `inference`, `workflow`, `base`, `ocs`, `faststore`.
 
 Cửa sổ request là **cố định**, không phải sliding:
 
@@ -72,10 +77,13 @@ Cửa sổ request là **cố định**, không phải sliding:
 Mặc định suy ra `requestsPer5h = requestsPerMin * 300` và
 `requestsPerDay = requestsPerMin * 1440` khi biến môi trường tương ứng chưa đặt,
 riêng inference dùng mặc định tường minh 10/phút, 100/5h và 200/ngày.
-Tên chuẩn cho minute là `AI_QUOTA_REQUESTS_PER_MIN`,
-`INFERENCE_QUOTA_REQUESTS_PER_MIN` và `WORKFLOW_QUOTA_REQUESTS_PER_MIN`.
+Base, OCS và Faststore mặc định 120/phút, 36.000/5h và 172.800/ngày. Tên chuẩn
+cho minute là `AI_QUOTA_REQUESTS_PER_MIN`, `INFERENCE_QUOTA_REQUESTS_PER_MIN`,
+`WORKFLOW_QUOTA_REQUESTS_PER_MIN`, `BASE_QUOTA_REQUESTS_PER_MIN`,
+`OCS_QUOTA_REQUESTS_PER_MIN` và `FASTSTORE_QUOTA_REQUESTS_PER_MIN`.
 `AI_RATE_LIMIT` cùng `INFERENCE_RATE_LIMIT_PER_MIN` vẫn là input tương thích cũ.
-Concurrency workflow mặc định là 10.
+Concurrency workflow mặc định là 10. OCS mặc định 5 GiB, override bằng
+`storageQuotaBytes`; `unlimited` bỏ qua cả quota org và bucket.
 
 ## Admission và hành vi khi gián đoạn
 

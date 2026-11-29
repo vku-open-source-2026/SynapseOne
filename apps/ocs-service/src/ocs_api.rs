@@ -24,7 +24,7 @@ use crate::util::{
     media_type_or_default, now_iso, parse_js_number, read_body_limited, read_json, ApiError,
     QueryParams,
 };
-use crate::{AppState, Tenant};
+use crate::{AppState, QuotaOrg, Tenant};
 
 fn bucket_not_found(bucket: &str) -> Response {
     let mut body = Map::new();
@@ -251,6 +251,7 @@ fn range_response(
 async fn put_object(
     state: &AppState,
     tenant: &str,
+    quota_org: Option<&str>,
     bucket: &str,
     key: &str,
     body: &[u8],
@@ -268,57 +269,63 @@ async fn put_object(
         }
     }
     let target = internal_key(bucket, key);
+    let _mutation = state.quotas.acquire_key_mutation(tenant, quota_org, &target).await?;
     let existing = state
         .backend
         .head(tenant, &target)
         .await
         .map_err(ApiError::backend)?;
     let existing_size = existing.as_ref().map(|meta| meta.size).unwrap_or(0);
-    let (_, tenant_bytes) = state
-        .backend
-        .usage(tenant)
-        .await
-        .map_err(ApiError::backend)?;
-    let (_, bucket_bytes) = bucket_stats(state, tenant, bucket).await?;
-    let bucket_meta = read_bucket(state, tenant, bucket).await?;
-    let tenant_next = tenant_bytes
-        .saturating_sub(existing_size)
-        .saturating_add(body.len() as u64);
-    if tenant_next > state.config.tenant_quota_bytes {
-        return Err(ApiError::new(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "quota_exceeded",
-            format!("tenant quota is {} bytes", state.config.tenant_quota_bytes),
-        )
-        .with_details(json!({
-            "usedBytes": tenant_bytes,
-            "quotaBytes": state.config.tenant_quota_bytes,
-        })));
-    }
-    if let Some(quota_bytes) = bucket_meta
-        .and_then(|meta| meta.quota_bytes)
-        .filter(|quota| *quota > 0)
-    {
-        let bucket_next = bucket_bytes
-            .saturating_sub(existing_size)
-            .saturating_add(body.len() as u64);
-        if bucket_next > quota_bytes {
-            return Err(ApiError::new(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "bucket_quota_exceeded",
-                format!("bucket quota is {quota_bytes} bytes"),
-            )
-            .with_details(json!({
-                "usedBytes": bucket_bytes,
-                "quotaBytes": quota_bytes,
-            })));
+    let admission = state.quotas.admit_write(
+        state,
+        tenant,
+        quota_org,
+        existing_size,
+        body.len() as u64,
+    ).await?;
+    let (_, bucket_bytes) = match bucket_stats(state, tenant, bucket).await {
+        Ok(stats) => stats,
+        Err(error) => {
+            state.quotas.compensate_write(&admission).await;
+            return Err(error);
+        }
+    };
+    let bucket_meta = match read_bucket(state, tenant, bucket).await {
+        Ok(meta) => meta,
+        Err(error) => {
+            state.quotas.compensate_write(&admission).await;
+            return Err(error);
+        }
+    };
+    if !admission.quota.unlimited {
+        if let Some(quota_bytes) = bucket_meta
+            .and_then(|meta| meta.quota_bytes)
+            .filter(|quota| *quota > 0)
+        {
+            let bucket_next = bucket_bytes
+                .saturating_sub(existing_size)
+                .saturating_add(body.len() as u64);
+            if bucket_next > quota_bytes {
+                state.quotas.compensate_write(&admission).await;
+                return Err(ApiError::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "bucket_quota_exceeded",
+                    format!("bucket quota is {quota_bytes} bytes"),
+                )
+                .with_details(json!({
+                    "usedBytes": bucket_bytes,
+                    "quotaBytes": quota_bytes,
+                })));
+            }
         }
     }
-    let meta = state
-        .backend
-        .put(tenant, &target, body, content_type, Some(&actual))
-        .await
-        .map_err(ApiError::backend)?;
+    let meta = match state.backend.put(tenant, &target, body, content_type, Some(&actual)).await {
+        Ok(meta) => meta,
+        Err(error) => {
+            state.quotas.compensate_write(&admission).await;
+            return Err(ApiError::backend(error));
+        }
+    };
     Ok((meta, existing.is_none()))
 }
 
@@ -554,6 +561,7 @@ async fn signed_put(
     let result = put_object(
         &state,
         &payload.tenant,
+        payload.quota_org.as_deref(),
         &payload.bucket,
         &payload.key,
         &bytes,
@@ -605,22 +613,29 @@ async fn signed_delete(State(state): State<AppState>, RawQuery(raw): RawQuery) -
     if let Some(error) = validate_ocs_key(&payload.key) {
         return error_response(StatusCode::BAD_REQUEST, "invalid_key", Some(error), None);
     }
-    match state
-        .backend
-        .delete(
-            &payload.tenant,
-            &internal_key(&payload.bucket, &payload.key),
-        )
-        .await
-    {
-        Ok(true) => Json(json!({
-            "ok": true,
-            "bucket": payload.bucket,
-            "key": payload.key,
-        }))
-        .into_response(),
-        Ok(false) => error_response(StatusCode::NOT_FOUND, "object_not_found", None, None),
-        Err(error) => backend_error(error),
+    let target = internal_key(&payload.bucket, &payload.key);
+    let _mutation = match state.quotas.acquire_key_mutation(&payload.tenant, payload.quota_org.as_deref(), &target).await {
+        Ok(guard) => guard,
+        Err(error) => return error.into_response(),
+    };
+    let size = match state.backend.head(&payload.tenant, &target).await {
+        Ok(Some(meta)) => meta.size,
+        Ok(None) => return error_response(StatusCode::NOT_FOUND, "object_not_found", None, None),
+        Err(error) => return backend_error(error),
+    };
+    if let Err(error) = state.quotas.release_write(&state, &payload.tenant, payload.quota_org.as_deref(), size).await {
+        return error.into_response();
+    }
+    match state.backend.delete(&payload.tenant, &target).await {
+        Ok(true) => Json(json!({ "ok": true, "bucket": payload.bucket, "key": payload.key })).into_response(),
+        Ok(false) => {
+            state.quotas.compensate_release(&payload.tenant, payload.quota_org.as_deref(), size).await;
+            error_response(StatusCode::NOT_FOUND, "object_not_found", None, None)
+        }
+        Err(error) => {
+            state.quotas.compensate_release(&payload.tenant, payload.quota_org.as_deref(), size).await;
+            backend_error(error)
+        }
     }
 }
 
@@ -672,6 +687,7 @@ async fn list_buckets(
 async fn create_bucket(
     State(state): State<AppState>,
     Extension(Tenant(tenant)): Extension<Tenant>,
+    Extension(QuotaOrg(quota_org)): Extension<QuotaOrg>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
@@ -696,6 +712,11 @@ async fn create_bucket(
             None,
         );
     }
+    let marker = marker_key(&name);
+    let _mutation = match state.quotas.acquire_key_mutation(&tenant, quota_org.as_deref(), &marker).await {
+        Ok(guard) => guard,
+        Err(error) => return error.into_response(),
+    };
     match read_bucket(&state, &tenant, &name).await {
         Ok(Some(_)) => {
             return error_response(
@@ -738,18 +759,23 @@ async fn create_bucket(
         owner: (!owner.is_empty()).then_some(owner),
         quota_bytes: quota,
     };
-    let marker = serde_json::to_vec(&meta).unwrap_or_default();
+    let marker_body = serde_json::to_vec(&meta).unwrap_or_default();
+    let admission = match state.quotas.admit_write(
+        &state,
+        &tenant,
+        quota_org.as_deref(),
+        0,
+        marker_body.len() as u64,
+    ).await {
+        Ok(admission) => admission,
+        Err(error) => return error.into_response(),
+    };
     if let Err(error) = state
         .backend
-        .put(
-            &tenant,
-            &marker_key(&name),
-            &marker,
-            "application/json",
-            None,
-        )
+        .put(&tenant, &marker, &marker_body, "application/json", None)
         .await
     {
+        state.quotas.compensate_write(&admission).await;
         return backend_error(error);
     }
     let (objects, bytes) = match bucket_stats(&state, &tenant, &name).await {
@@ -766,6 +792,7 @@ async fn create_bucket(
 async fn get_bucket(
     State(state): State<AppState>,
     Extension(Tenant(tenant)): Extension<Tenant>,
+    Extension(QuotaOrg(quota_org)): Extension<QuotaOrg>,
     Path(bucket): Path<String>,
 ) -> Response {
     let meta = match require_bucket(&state, &tenant, &bucket).await {
@@ -776,40 +803,54 @@ async fn get_bucket(
         Ok(stats) => stats,
         Err(error) => return error.into_response(),
     };
-    let mut response =
-        Json(json!({ "bucket": bucket_with_stats(&meta, objects, bytes) })).into_response();
+    let quota = state.quotas.effective_for_attribution(&tenant, quota_org.as_deref()).await;
+    let mut bucket_value = bucket_with_stats(&meta, objects, bytes);
+    if let Value::Object(map) = &mut bucket_value {
+        map.insert("tenantQuotaUnlimited".into(), json!(quota.unlimited));
+    }
+    let mut response = Json(json!({ "bucket": bucket_value })).into_response();
     set_header(&mut response, "cache-control", "no-store");
     set_header(&mut response, "x-ocs-bucket", &bucket);
     set_header(
         &mut response,
         "x-ocs-quota-bytes",
-        &meta
-            .quota_bytes
-            .filter(|quota| *quota > 0)
-            .unwrap_or(state.config.tenant_quota_bytes)
-            .to_string(),
+        &if quota.unlimited {
+            quota.bytes
+        } else {
+            meta.quota_bytes.filter(|value| *value > 0).unwrap_or(quota.bytes)
+        }
+        .to_string(),
     );
+    if quota.unlimited {
+        set_header(&mut response, "x-ocs-tenant-quota-unlimited", "true");
+    }
     response
 }
 
 async fn head_bucket(
     State(state): State<AppState>,
     Extension(Tenant(tenant)): Extension<Tenant>,
+    Extension(QuotaOrg(quota_org)): Extension<QuotaOrg>,
     Path(bucket): Path<String>,
 ) -> Response {
     match read_bucket(&state, &tenant, &bucket).await {
         Ok(Some(meta)) => {
+            let quota = state.quotas.effective_for_attribution(&tenant, quota_org.as_deref()).await;
             let mut response = StatusCode::OK.into_response();
             set_header(&mut response, "x-ocs-bucket", &bucket);
             set_header(
                 &mut response,
                 "x-ocs-quota-bytes",
-                &meta
-                    .quota_bytes
-                    .filter(|quota| *quota > 0)
-                    .unwrap_or(state.config.tenant_quota_bytes)
-                    .to_string(),
+                &if quota.unlimited {
+                    quota.bytes
+                } else {
+                    meta.quota_bytes.filter(|value| *value > 0).unwrap_or(quota.bytes)
+                }
+                .to_string(),
             );
+            if quota.unlimited {
+                set_header(&mut response, "x-ocs-tenant-quota-unlimited", "true");
+            }
             response
         }
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
@@ -820,6 +861,7 @@ async fn head_bucket(
 async fn bucket_stats_handler(
     State(state): State<AppState>,
     Extension(Tenant(tenant)): Extension<Tenant>,
+    Extension(QuotaOrg(quota_org)): Extension<QuotaOrg>,
     Path(bucket): Path<String>,
 ) -> Response {
     let meta = match read_bucket(&state, &tenant, &bucket).await {
@@ -831,14 +873,17 @@ async fn bucket_stats_handler(
         Ok(stats) => stats,
         Err(error) => return error.into_response(),
     };
+    let quota = state.quotas.effective_for_attribution(&tenant, quota_org.as_deref()).await;
     Json(json!({
         "bucket": bucket,
         "objects": objects,
         "bytes": bytes,
-        "quotaBytes": meta
-            .quota_bytes
-            .filter(|quota| *quota > 0)
-            .unwrap_or(state.config.tenant_quota_bytes),
+        "quotaBytes": if quota.unlimited {
+            quota.bytes
+        } else {
+            meta.quota_bytes.filter(|value| *value > 0).unwrap_or(quota.bytes)
+        },
+        "tenantQuotaUnlimited": quota.unlimited,
     }))
     .into_response()
 }
@@ -846,6 +891,7 @@ async fn bucket_stats_handler(
 async fn delete_bucket(
     State(state): State<AppState>,
     Extension(Tenant(tenant)): Extension<Tenant>,
+    Extension(QuotaOrg(quota_org)): Extension<QuotaOrg>,
     Path(bucket): Path<String>,
     RawQuery(raw): RawQuery,
 ) -> Response {
@@ -882,12 +928,51 @@ async fn delete_bucket(
         return (StatusCode::CONFLICT, Json(Value::Object(body))).into_response();
     }
     for object in &objects {
-        if let Err(error) = state.backend.delete(&tenant, &object.key).await {
-            return backend_error(error);
+        let _mutation = match state.quotas.acquire_key_mutation(&tenant, quota_org.as_deref(), &object.key).await {
+            Ok(guard) => guard,
+            Err(error) => return error.into_response(),
+        };
+        // The listing may predate an overwrite or delete; re-read the size while
+        // holding the mutation lock so accounting matches the bytes we delete.
+        let size = match state.backend.head(&tenant, &object.key).await {
+            Ok(Some(meta)) => meta.size,
+            Ok(None) => continue,
+            Err(error) => return backend_error(error),
+        };
+        if let Err(error) = state.quotas.release_write(&state, &tenant, quota_org.as_deref(), size).await {
+            return error.into_response();
+        }
+        match state.backend.delete(&tenant, &object.key).await {
+            Ok(true) => {}
+            Ok(false) => {
+                // A concurrent mutation removed the key after our head call;
+                // restore the bytes we just released.
+                state.quotas.compensate_release(&tenant, quota_org.as_deref(), size).await;
+            }
+            Err(error) => {
+                state.quotas.compensate_release(&tenant, quota_org.as_deref(), size).await;
+                return backend_error(error);
+            }
         }
     }
-    if let Err(error) = state.backend.delete(&tenant, &marker_key(&bucket)).await {
-        return backend_error(error);
+    let marker = marker_key(&bucket);
+    let _marker_mutation = match state.quotas.acquire_key_mutation(&tenant, quota_org.as_deref(), &marker).await {
+        Ok(guard) => guard,
+        Err(error) => return error.into_response(),
+    };
+    let marker_size = state.backend.head(&tenant, &marker).await.ok().flatten().map(|meta| meta.size).unwrap_or(0);
+    if let Err(error) = state.quotas.release_write(&state, &tenant, quota_org.as_deref(), marker_size).await {
+        return error.into_response();
+    }
+    match state.backend.delete(&tenant, &marker).await {
+        Ok(true) => {}
+        Ok(false) => {
+            state.quotas.compensate_release(&tenant, quota_org.as_deref(), marker_size).await;
+        }
+        Err(error) => {
+            state.quotas.compensate_release(&tenant, quota_org.as_deref(), marker_size).await;
+            return backend_error(error);
+        }
     }
     Json(json!({
         "ok": true,
@@ -979,6 +1064,7 @@ async fn list_objects(
 async fn copy_object(
     State(state): State<AppState>,
     Extension(Tenant(tenant)): Extension<Tenant>,
+    Extension(QuotaOrg(quota_org)): Extension<QuotaOrg>,
     Path(bucket): Path<String>,
     headers: HeaderMap,
     body: Body,
@@ -1037,6 +1123,7 @@ async fn copy_object(
     match put_object(
         &state,
         &tenant,
+        quota_org.as_deref(),
         &bucket,
         &destination_key,
         &source.body,
@@ -1068,6 +1155,7 @@ async fn copy_object(
 async fn put_object_handler(
     State(state): State<AppState>,
     Extension(Tenant(tenant)): Extension<Tenant>,
+    Extension(QuotaOrg(quota_org)): Extension<QuotaOrg>,
     Path((bucket, key)): Path<(String, String)>,
     headers: HeaderMap,
     body: Body,
@@ -1130,6 +1218,7 @@ async fn put_object_handler(
     match put_object(
         &state,
         &tenant,
+        quota_org.as_deref(),
         &bucket,
         &key,
         &bytes,
@@ -1270,6 +1359,7 @@ async fn head_object(
 async fn delete_object(
     State(state): State<AppState>,
     Extension(Tenant(tenant)): Extension<Tenant>,
+    Extension(QuotaOrg(quota_org)): Extension<QuotaOrg>,
     Path((bucket, key)): Path<(String, String)>,
 ) -> Response {
     if let Err(response) = require_bucket(&state, &tenant, &bucket).await {
@@ -1278,20 +1368,36 @@ async fn delete_object(
     if let Some(error) = validate_ocs_key(&key) {
         return error_response(StatusCode::BAD_REQUEST, "invalid_key", Some(error), None);
     }
-    match state
-        .backend
-        .delete(&tenant, &internal_key(&bucket, &key))
-        .await
-    {
+    let target = internal_key(&bucket, &key);
+    let _mutation = match state.quotas.acquire_key_mutation(&tenant, quota_org.as_deref(), &target).await {
+        Ok(guard) => guard,
+        Err(error) => return error.into_response(),
+    };
+    let size = match state.backend.head(&tenant, &target).await {
+        Ok(Some(meta)) => meta.size,
+        Ok(None) => return error_response(StatusCode::NOT_FOUND, "object_not_found", None, None),
+        Err(error) => return backend_error(error),
+    };
+    if let Err(error) = state.quotas.release_write(&state, &tenant, quota_org.as_deref(), size).await {
+        return error.into_response();
+    }
+    match state.backend.delete(&tenant, &target).await {
         Ok(true) => Json(json!({ "ok": true, "bucket": bucket, "key": key })).into_response(),
-        Ok(false) => error_response(StatusCode::NOT_FOUND, "object_not_found", None, None),
-        Err(error) => backend_error(error),
+        Ok(false) => {
+            state.quotas.compensate_release(&tenant, quota_org.as_deref(), size).await;
+            error_response(StatusCode::NOT_FOUND, "object_not_found", None, None)
+        }
+        Err(error) => {
+            state.quotas.compensate_release(&tenant, quota_org.as_deref(), size).await;
+            backend_error(error)
+        }
     }
 }
 
 async fn presign_object(
     State(state): State<AppState>,
     Extension(Tenant(tenant)): Extension<Tenant>,
+    Extension(QuotaOrg(quota_org)): Extension<QuotaOrg>,
     Path(bucket): Path<String>,
     headers: HeaderMap,
     body: Body,
@@ -1323,6 +1429,7 @@ async fn presign_object(
         Err(error) => return error.into_response(),
     };
     let payload = PresignPayload {
+        quota_org: quota_org.or_else(|| tenant.strip_prefix("org:").map(str::to_string)),
         tenant,
         bucket: bucket.clone(),
         key: key.clone(),
@@ -1464,6 +1571,7 @@ async fn upload_part(
 async fn complete_multipart(
     State(state): State<AppState>,
     Extension(Tenant(tenant)): Extension<Tenant>,
+    Extension(QuotaOrg(quota_org)): Extension<QuotaOrg>,
     Path((bucket, upload_id)): Path<(String, String)>,
     headers: HeaderMap,
     body: Body,
@@ -1524,73 +1632,59 @@ async fn complete_multipart(
         };
         final_size = final_size.saturating_add(*size);
     }
+    let _mutation = match state.quotas.acquire_key_mutation(&tenant, quota_org.as_deref(), &target).await {
+        Ok(guard) => guard,
+        Err(error) => return error.into_response(),
+    };
     let existing = match state.backend.head(&tenant, &target).await {
         Ok(existing) => existing,
         Err(error) => return backend_error(error),
     };
     let existing_size = existing.as_ref().map(|meta| meta.size).unwrap_or(0);
-    let (_, tenant_bytes) = match state.backend.usage(&tenant).await {
-        Ok(usage) => usage,
-        Err(error) => return backend_error(error),
+    let admission = match state.quotas.admit_write(
+        &state,
+        &tenant,
+        quota_org.as_deref(),
+        existing_size,
+        final_size,
+    ).await {
+        Ok(admission) => admission,
+        Err(error) => {
+            if error.code == "quota_exceeded" {
+                if let Err(abort_error) = state.backend.abort_multipart(&tenant, &upload_id, &target).await {
+                    tracing::warn!("[storage] abort of tenant-quota-exceeding upload {upload_id} failed: {abort_error}");
+                }
+            }
+            return error.into_response();
+        }
     };
     let (_, bucket_bytes) = match bucket_stats(&state, &tenant, &bucket).await {
         Ok(stats) => stats,
-        Err(error) => return error.into_response(),
-    };
-    let tenant_next = tenant_bytes
-        .saturating_sub(existing_size)
-        .saturating_add(final_size);
-    if tenant_next > state.config.tenant_quota_bytes {
-        // Abort the rejected upload so its parts do not keep occupying
-        // storage; the error still reports the quota envelope.
-        if let Err(error) = state
-            .backend
-            .abort_multipart(&tenant, &upload_id, &target)
-            .await
-        {
-            tracing::warn!(
-                "[storage] abort of tenant-quota-exceeding upload {upload_id} failed: {error}"
-            );
+        Err(error) => {
+            state.quotas.compensate_write(&admission).await;
+            return error.into_response();
         }
-        return error_response(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "quota_exceeded",
-            Some(format!(
-                "tenant quota is {} bytes",
-                state.config.tenant_quota_bytes
-            )),
-            Some(json!({
-                "usedBytes": tenant_bytes,
-                "quotaBytes": state.config.tenant_quota_bytes,
-            })),
-        );
-    }
-    if let Some(quota_bytes) = bucket_meta
-        .and_then(|meta| meta.quota_bytes)
-        .filter(|quota| *quota > 0)
-    {
-        let bucket_next = bucket_bytes
-            .saturating_sub(existing_size)
-            .saturating_add(final_size);
-        if bucket_next > quota_bytes {
-            if let Err(error) = state
-                .backend
-                .abort_multipart(&tenant, &upload_id, &target)
-                .await
-            {
-                tracing::warn!(
-                    "[storage] abort of bucket-quota-exceeding upload {upload_id} failed: {error}"
+    };
+    if !admission.quota.unlimited {
+        if let Some(quota_bytes) = bucket_meta
+            .and_then(|meta| meta.quota_bytes)
+            .filter(|quota| *quota > 0)
+        {
+            let bucket_next = bucket_bytes
+                .saturating_sub(existing_size)
+                .saturating_add(final_size);
+            if bucket_next > quota_bytes {
+                state.quotas.compensate_write(&admission).await;
+                if let Err(error) = state.backend.abort_multipart(&tenant, &upload_id, &target).await {
+                    tracing::warn!("[storage] abort of bucket-quota-exceeding upload {upload_id} failed: {error}");
+                }
+                return error_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "bucket_quota_exceeded",
+                    Some(format!("bucket quota is {quota_bytes} bytes")),
+                    Some(json!({ "usedBytes": bucket_bytes, "quotaBytes": quota_bytes })),
                 );
             }
-            return error_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "bucket_quota_exceeded",
-                Some(format!("bucket quota is {quota_bytes} bytes")),
-                Some(json!({
-                    "usedBytes": bucket_bytes,
-                    "quotaBytes": quota_bytes,
-                })),
-            );
         }
     }
     match state
@@ -1606,7 +1700,10 @@ async fn complete_multipart(
             })),
         )
             .into_response(),
-        Err(error) => backend_error(error),
+        Err(error) => {
+            state.quotas.compensate_write(&admission).await;
+            backend_error(error)
+        }
     }
 }
 

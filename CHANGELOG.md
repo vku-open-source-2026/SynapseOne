@@ -8,6 +8,11 @@ Format based on Keep a Changelog; versioning follows SemVer.
 ## [Unreleased]
 
 ### Added
+- **Data-service organization quotas:** SynapseBase, SynapseOCS/storage and
+  SynapseFaststore now use the central minute/5-hour/day request quota control
+  plane. OCS enforces IAM/Valkey-backed per-org `storageQuotaBytes` and
+  `unlimited` overrides with atomic byte reservations across org/account
+  namespaces. Console quota pages show current usage and percentage progress.
 - **Mandatory first-login password rotation:** invited and SCIM-provisioned users
   receive a restricted session until they replace the initial password. IAM and the
   gateway enforce `403 password_change_required`; Console redirects to a dedicated
@@ -19,7 +24,7 @@ Format based on Keep a Changelog; versioning follows SemVer.
   100 requests/5 hours and 200 requests/day. Platform admins can explicitly mark an
   organization/service override as unlimited; the gateway and workflow MCP bypass request, token and
   execution quotas for that service while other organizations keep the defaults. The
-   seeded `acme` organization starts with unlimited inference.
+  seeded `acme` organization starts with unlimited inference.
 - **CLI 0.12.0 release channel:** `cli-v<version>` tags test and publish the
   single-install CLI independently of the full platform image release. Added
   ngrok-style `synapseone tunnel http <port|url> [--subdomain S] [-d]`,

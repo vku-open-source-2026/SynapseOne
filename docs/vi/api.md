@@ -269,10 +269,11 @@ response create/rotate. Rotation là đường khôi phục secret duy nhất. T
 platform create/rotate đều `Cache-Control: noStore`; platform mutation cần step-up
 và audit.
 
-### Service quota (AI / Inference / Workflow)
+### Service quota (AI / Inference / Workflow / Base / OCS / Faststore)
 
 `org_quotas` lưu override nullable cho `(org_id, service)`. NULL kế thừa default.
-Effective response có `overridden` và map `overrides`. Request limit:
+Effective response có `overridden`, map `overrides` và object `usage` chứa lượng đã
+dùng trong cửa sổ hiện tại (`null` nếu không khả dụng/không áp dụng). Request limit:
 
 - `requestsPerMin` / `requests_per_min`;
 - `requestsPer5h` / `requests_per_5h`;
@@ -280,6 +281,8 @@ Effective response có `overridden` và map `overrides`. Request limit:
 
 Các trường `tokensPerDay`, `executionsPerHour`, `concurrentExecutions` vẫn được
 hỗ trợ. Token/day cho `ai`/`inference`; execution/concurrency cho `workflow`.
+`storageQuotaBytes` chỉ áp dụng cho `ocs` và do OCS enforce cho tenant theo org.
+`unlimited: true` bỏ qua quota request/tài nguyên, gồm cả quota byte của bucket OCS.
 
 **Cửa sổ cố định, không sliding:**
 
@@ -287,13 +290,16 @@ hỗ trợ. Token/day cho `ai`/`inference`; execution/concurrency cho `workflow`
 - five-hour: bucket 18.000 giây theo epoch;
 - day: ngày UTC, reset `00:00:00Z`.
 
-Khi `AI_QUOTA_REQUESTS_PER_5H` / `AI_QUOTA_REQUESTS_PER_DAY` (và tương ứng
-`WORKFLOW_*`) unset, default suy ra `requestsPerMin * 300` và
-`requestsPerMin * 1440`. Riêng inference dùng mặc định tường minh 10/phút, 100/5h
-và 200/ngày. Tên minute chuẩn:
-`AI_QUOTA_REQUESTS_PER_MIN`, `INFERENCE_QUOTA_REQUESTS_PER_MIN`,
-`WORKFLOW_QUOTA_REQUESTS_PER_MIN`; fallback cũ là `AI_RATE_LIMIT` và
-`INFERENCE_RATE_LIMIT_PER_MIN`.
+Khi biến 5h/day tương ứng unset, default suy ra `requestsPerMin * 300` và
+`requestsPerMin * 1440`. Riêng inference dùng 10/phút, 100/5h và 200/ngày.
+Base, OCS và Faststore mặc định 120/phút, 36.000/5h và 172.800/ngày. Tên minute
+chuẩn: `AI_QUOTA_REQUESTS_PER_MIN`, `INFERENCE_QUOTA_REQUESTS_PER_MIN`,
+`WORKFLOW_QUOTA_REQUESTS_PER_MIN`, `BASE_QUOTA_REQUESTS_PER_MIN`,
+`OCS_QUOTA_REQUESTS_PER_MIN`, `FASTSTORE_QUOTA_REQUESTS_PER_MIN`; fallback cũ là
+`AI_RATE_LIMIT` và `INFERENCE_RATE_LIMIT_PER_MIN`.
+
+URL OCS ký HMAC công khai không tính request quota ở gateway vì mang credential
+riêng; OCS vẫn enforce quota byte theo org và attribution trong signed token.
 
 Gateway lấy IAM effective quota (cache `QUOTA_CACHE_TTL_MS`, mặc định 30s), xác
 định org sở hữu gồm service-account, rồi gọi internal:

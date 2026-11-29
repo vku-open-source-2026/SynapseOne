@@ -183,6 +183,7 @@ function seedMem() {
     id: randomUUID(), org_id: org.id, service: 'inference',
     requests_per_min: null, requests_per_5h: null, requests_per_day: null,
     tokens_per_day: null, executions_per_hour: null, concurrent_executions: null,
+    storage_quota_bytes: null,
     unlimited: true, updated_by: 'system', created_at: quotaNow, updated_at: quotaNow,
   });
   const acc: Account = { id: randomUUID(), org_id: org.id, slug: 'prod', display_name: 'Production' };

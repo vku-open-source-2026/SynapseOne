@@ -6,7 +6,7 @@
  */
 // TypeScript behavioural reference for the Rust gateway quota client.
 
-export const QUOTA_SERVICES = ['ai', 'inference', 'workflow'] as const;
+export const QUOTA_SERVICES = ['ai', 'inference', 'workflow', 'base', 'ocs', 'faststore'] as const;
 export type QuotaService = (typeof QUOTA_SERVICES)[number];
 
 export interface EffectiveQuota {
@@ -18,6 +18,7 @@ export interface EffectiveQuota {
   tokensPerDay: number | null;
   executionsPerHour: number | null;
   concurrentExecutions: number | null;
+  storageQuotaBytes: number | null;
   unlimited: boolean;
   overridden: boolean;
 }
@@ -49,6 +50,12 @@ export interface ExecutionAdmissionResult {
 export function quotaServiceForRoute(path: string): QuotaService | null {
   if (path === '/v1/ai' || path.startsWith('/v1/ai/')) return 'ai';
   if (path === '/v1/inference' || path.startsWith('/v1/inference/')) return 'inference';
+  if (path === '/v1/base' || path.startsWith('/v1/base/') || path === '/v1/search' || path.startsWith('/v1/search/')) return 'base';
+  // HMAC-signed public URLs carry their own credential and are byte-quota
+  // enforced by OCS; do not charge an unrelated optional gateway principal.
+  if (path === '/v1/ocs/signed') return null;
+  if (path === '/v1/ocs' || path.startsWith('/v1/ocs/') || path === '/v1/storage' || path.startsWith('/v1/storage/')) return 'ocs';
+  if (path === '/v1/faststore' || path.startsWith('/v1/faststore/')) return 'faststore';
   for (const prefix of ['/v1/workflows', '/v1/templates', '/v1/human-tasks', '/v1/executions', '/v1/credentials', '/v1/inference-jobs', '/v1/secrets', '/mcp']) {
     if (path === prefix || path.startsWith(`${prefix}/`)) return 'workflow';
   }
@@ -90,6 +97,7 @@ function serviceDefaults(
     tokensPerDay: null as number | null,
     executionsPerHour: null as number | null,
     concurrentExecutions: null as number | null,
+    storageQuotaBytes: null as number | null,
     unlimited: false,
   };
 }
@@ -102,7 +110,11 @@ export function gatewayQuotaDefaults(): Record<QuotaService, Omit<EffectiveQuota
   const workflow = serviceDefaults('WORKFLOW', 120);
   workflow.executionsPerHour = intEnv('WORKFLOW_QUOTA_EXECUTIONS_PER_HOUR', 1_000, 1, 1_000_000);
   workflow.concurrentExecutions = intEnv('WORKFLOW_QUOTA_CONCURRENT', 10, 1, 1_000);
-  return { ai, inference, workflow };
+  const base = serviceDefaults('BASE', 120);
+  const ocs = serviceDefaults('OCS', 120);
+  ocs.storageQuotaBytes = intEnv('STORAGE_TENANT_QUOTA_BYTES', 5 * 1024 ** 3, 1_024, 1024 ** 4);
+  const faststore = serviceDefaults('FASTSTORE', 120);
+  return { ai, inference, workflow, base, ocs, faststore };
 }
 
 function positive(value: unknown, max: number): value is number {
@@ -114,6 +126,11 @@ function nullablePositive(value: unknown, max: number): number | null | undefine
   return positive(value, max) ? value : undefined;
 }
 
+function nullableStorageQuota(value: unknown): number | null | undefined {
+  if (value == null) return null;
+  return positive(value, 1024 ** 4) && value >= 1_024 ? value : undefined;
+}
+
 function parseQuota(service: QuotaService, orgId: string, body: any): EffectiveQuota | null {
   if (!body || !positive(body.requestsPerMin, 100_000)
     || !positive(body.requestsPer5h, 1_000_000_000)
@@ -121,7 +138,9 @@ function parseQuota(service: QuotaService, orgId: string, body: any): EffectiveQ
   const tokensPerDay = nullablePositive(body.tokensPerDay, 1_000_000_000);
   const executionsPerHour = nullablePositive(body.executionsPerHour, 1_000_000);
   const concurrentExecutions = nullablePositive(body.concurrentExecutions, 1_000);
-  if (tokensPerDay === undefined || executionsPerHour === undefined || concurrentExecutions === undefined) return null;
+  const storageQuotaBytes = nullableStorageQuota(body.storageQuotaBytes);
+  if (tokensPerDay === undefined || executionsPerHour === undefined || concurrentExecutions === undefined || storageQuotaBytes === undefined) return null;
+  if (service !== 'ocs' && body.storageQuotaBytes != null) return null;
   return {
     service,
     orgId,
@@ -131,6 +150,7 @@ function parseQuota(service: QuotaService, orgId: string, body: any): EffectiveQ
     tokensPerDay,
     executionsPerHour,
     concurrentExecutions,
+    storageQuotaBytes,
     unlimited: body.unlimited === true,
     overridden: body.overridden === true,
   };
@@ -152,6 +172,8 @@ async function fetchJson(url: string, init: RequestInit = {}): Promise<any | nul
 
 export class QuotaManager {
   private readonly quotaCache = new Map<string, { quota: EffectiveQuota; at: number }>();
+  private readonly negativeCache = new Map<string, number>();
+  private readonly inflight = new Map<string, Promise<QuotaLookup>>();
   private readonly meterCache = new Map<string, { meter: any; at: number }>();
 
   constructor(
@@ -169,16 +191,39 @@ export class QuotaManager {
     return { service, orgId: '', overridden: false, ...this.defaults[service] };
   }
 
+  private stale(service: QuotaService, key: string): QuotaLookup {
+    const cached = this.quotaCache.get(key);
+    return { quota: cached?.quota || this.defaultFor(service), authoritative: false };
+  }
+
   async effective(orgId: string, service: QuotaService): Promise<QuotaLookup> {
     const key = `${service}:${orgId}`;
     const hit = this.quotaCache.get(key);
-    if (hit && Date.now() - hit.at < this.ttlMs) return { quota: hit.quota, authoritative: true };
-    const body = await fetchJson(`${this.iamBase}/internal/quotas?orgId=${encodeURIComponent(orgId)}&service=${service}`, { headers: this.headers() });
-    const quota = parseQuota(service, orgId, body);
-    if (!quota) return { quota: this.defaultFor(service), authoritative: false };
-    if (this.quotaCache.size > 10_000) this.quotaCache.clear();
-    this.quotaCache.set(key, { quota, at: Date.now() });
-    return { quota, authoritative: true };
+    if (hit && this.ttlMs > 0 && Date.now() - hit.at < this.ttlMs) {
+      return { quota: hit.quota, authoritative: true };
+    }
+    const negativeAt = this.negativeCache.get(key);
+    if (negativeAt && Date.now() - negativeAt < 5_000) return this.stale(service, key);
+    const pending = this.inflight.get(key);
+    if (pending) return pending;
+
+    const lookup = (async () => {
+      const body = await fetchJson(`${this.iamBase}/internal/quotas?orgId=${encodeURIComponent(orgId)}&service=${service}`, { headers: this.headers() });
+      const quota = parseQuota(service, orgId, body);
+      if (!quota) {
+        if (this.negativeCache.size > 10_000) this.negativeCache.clear();
+        this.negativeCache.set(key, Date.now());
+        return this.stale(service, key);
+      }
+      if (this.quotaCache.size > 10_000) this.quotaCache.clear();
+      this.quotaCache.set(key, { quota, at: Date.now() });
+      this.negativeCache.delete(key);
+      return { quota, authoritative: true };
+    })().finally(() => {
+      if (this.inflight.get(key) === lookup) this.inflight.delete(key);
+    });
+    this.inflight.set(key, lookup);
+    return lookup;
   }
 
   async check(subject: string, quota: EffectiveQuota): Promise<QuotaCheckResult | null> {

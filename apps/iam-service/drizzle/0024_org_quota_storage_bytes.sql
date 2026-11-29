@@ -1,0 +1,1 @@
+ALTER TABLE "org_quotas" ADD COLUMN "storage_quota_bytes" bigint;

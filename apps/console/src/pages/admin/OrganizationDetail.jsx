@@ -4,6 +4,8 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useParams } from 'react-router-dom';
 import { usePlatformAuth } from '../../lib/platform-auth.jsx';
 import { normalizeTenantKeyScopes } from '../../lib/api-key-scopes.js';
+import { QUOTA_FIELDS, QUOTA_SERVICES, changedQuotaFields, quotaFieldApplies } from '../../lib/quotas.js';
+import QuotaUsage from '../../components/QuotaUsage.jsx';
 import AdminActionDialog from '../../components/AdminActionDialog.jsx';
 import TenantKeyScopePicker from '../../components/TenantKeyScopePicker.jsx';
 import { Badge, Btn, Card, Empty, Err, Field, Input, Modal, PageTitle, Skeleton, StatValue, Table } from '../../components/ui.jsx';
@@ -66,7 +68,7 @@ function OrganizationDetailContent({ orgId }) {
   const [form, setForm] = useState({ slug: '', displayName: '', reason: '', code: '' });
   const [roleForm, setRoleForm] = useState({ accountId: '', slug: '', description: '', code: '' });
   const [keyForm, setKeyForm] = useState({ accountId: '', name: '', scopes: [], expiresInDays: '90', reason: '', code: '' });
-  const [quotaForm, setQuotaForm] = useState({ requestsPerMin: '', requestsPer5h: '', requestsPerDay: '', tokensPerDay: '', executionsPerHour: '', concurrentExecutions: '', unlimited: false, reason: '', code: '' });
+  const [quotaForm, setQuotaForm] = useState({ requestsPerMin: '', requestsPer5h: '', requestsPerDay: '', tokensPerDay: '', executionsPerHour: '', concurrentExecutions: '', storageQuotaBytes: '', unlimited: false, reason: '', code: '' });
   const [policyForm, setPolicyForm] = useState({ accountId: '', slug: '', description: '', document: '{\n  "Version": "2026-01-01",\n  "Statement": [\n    { "Effect": "Deny", "Action": ["*"], "Resource": ["*"] }\n  ]\n}', code: '' });
   const canWrite = platform.role === 'owner' || platform.role === 'operator';
   const authorizeStepUp = (code, action) => platform.stepUpRequired ? platform.stepUp(code, action) : Promise.resolve(null);
@@ -102,7 +104,7 @@ function OrganizationDetailContent({ orgId }) {
     setNotice(null); setCreatedKey(null); setConfirm(null); setTab('overview');
     setCreateKeyOpen(false); setCreateAccountOpen(false); setCreateRoleOpen(false); setCreatePolicyOpen(false);
     setKeyForm({ accountId: '', name: '', scopes: [], expiresInDays: '90', reason: '', code: '' });
-    setQuotaForm({ requestsPerMin: '', requestsPer5h: '', requestsPerDay: '', tokensPerDay: '', executionsPerHour: '', concurrentExecutions: '', unlimited: false, reason: '', code: '' });
+    setQuotaForm({ requestsPerMin: '', requestsPer5h: '', requestsPerDay: '', tokensPerDay: '', executionsPerHour: '', concurrentExecutions: '', storageQuotaBytes: '', unlimited: false, reason: '', code: '' });
   }, [orgId]);
   useEffect(() => { load(); loadAudit(); }, [load, loadAudit]);
   useEffect(() => {
@@ -114,6 +116,7 @@ function OrganizationDetailContent({ orgId }) {
       tokensPerDay: raw?.tokens_per_day == null ? '' : String(raw.tokens_per_day),
       executionsPerHour: raw?.executions_per_hour == null ? '' : String(raw.executions_per_hour),
       concurrentExecutions: raw?.concurrent_executions == null ? '' : String(raw.concurrent_executions),
+      storageQuotaBytes: raw?.storage_quota_bytes == null ? '' : String(raw.storage_quota_bytes),
       unlimited: data?.quotaEffective?.[quotaService]?.unlimited === true,
       reason: '',
       code: '',
@@ -214,24 +217,28 @@ function OrganizationDetailContent({ orgId }) {
     } catch (ex) { setModalErr(ex); } finally { setBusy(false); }
   };
 
-  const emptyToNull = (v) => (String(v ?? '').trim() === '' ? null : Number(String(v).trim()));
-  const quotaFields = [
-    ['requestsPerMin', 'requests_per_min'],
-    ['requestsPer5h', 'requests_per_5h'],
-    ['requestsPerDay', 'requests_per_day'],
-    ['tokensPerDay', 'tokens_per_day'],
-    ['executionsPerHour', 'executions_per_hour'],
-    ['concurrentExecutions', 'concurrent_executions'],
-  ];
+  const quotaFields = QUOTA_FIELDS;
+  const quotaRanges = {
+    requestsPerMin: [1, 100_000],
+    requestsPer5h: [1, 1_000_000_000],
+    requestsPerDay: [1, 1_000_000_000],
+    tokensPerDay: [1, 1_000_000_000],
+    executionsPerHour: [1, 1_000_000],
+    concurrentExecutions: [1, 1_000],
+    storageQuotaBytes: [1_024, 1024 ** 4],
+  };
   const rawQuota = data?.quotas?.find((row) => row.service === quotaService);
 
   const saveQuota = async (e) => {
     e.preventDefault(); if (busy) return; setBusy(true); setErr(null); setModalErr(null);
     try {
       for (const [key] of quotaFields) {
+        if (!quotaFieldApplies(quotaService, key)) continue;
         const raw = String(quotaForm[key] ?? '').trim();
-        if (raw !== '' && (!Number.isInteger(Number(raw)) || Number(raw) < 1)) {
-          throw { body: { error: 'invalid_body', message: `${key} must be a positive integer or empty (empty = global default)` } };
+        const value = Number(raw);
+        const [min, max] = quotaRanges[key];
+        if (raw !== '' && (!Number.isInteger(value) || value < min || value > max)) {
+          throw { body: { error: 'invalid_body', message: `${key} must be an integer in ${min}..${max} or empty (empty = global default)` } };
         }
       }
       const step = await authorizeStepUp(quotaForm.code.trim(), 'org:quota:update');
@@ -239,15 +246,13 @@ function OrganizationDetailContent({ orgId }) {
         method: 'PUT',
         body: {
           service: quotaService,
-          ...Object.fromEntries(quotaFields
-            .filter(([key, rawKey]) => (rawQuota?.[rawKey] ?? null) !== emptyToNull(quotaForm[key]))
-            .map(([key]) => [key, emptyToNull(quotaForm[key])])),
+          ...changedQuotaFields(quotaForm, rawQuota, quotaService),
           unlimited: quotaForm.unlimited,
           ...(quotaForm.reason.trim() ? { reason: quotaForm.reason.trim() } : {}),
         },
         stepUpToken: step?.token,
       });
-      setQuotaForm({ requestsPerMin: '', requestsPer5h: '', requestsPerDay: '', tokensPerDay: '', executionsPerHour: '', concurrentExecutions: '', unlimited: false, reason: '', code: '' });
+      setQuotaForm({ requestsPerMin: '', requestsPer5h: '', requestsPerDay: '', tokensPerDay: '', executionsPerHour: '', concurrentExecutions: '', storageQuotaBytes: '', unlimited: false, reason: '', code: '' });
       setNotice(`Quota override saved for ${quotaService}. Effective at the edge within ~30 seconds.`);
       await load(); await loadAudit();
     } catch (ex) { setModalErr(ex); } finally { setBusy(false); }
@@ -324,22 +329,16 @@ function OrganizationDetailContent({ orgId }) {
     </Card>);
     if (tab === 'quotas') {
       const eff = data.quotaEffective || {};
-      const services = ['ai', 'inference', 'workflow'];
+      const services = QUOTA_SERVICES;
       const current = eff[quotaService] || {};
       return (<>
         <Card>
-          <div className="flex justify-between mb-3"><h3 className="font-semibold">Effective quotas</h3><Link to="/admin/quotas" className="text-xs text-main-blue hover:underline">All overrides →</Link></div>
-          {services.length ? <Table head={['Service', 'Requests/min', 'Requests/5h', 'Requests/day', 'Tokens/day', 'Flow exec/hour', 'Concurrent']}>{services.map((s) => {
+          <div className="flex items-center justify-between mb-3"><h3 className="font-semibold">Effective quotas</h3><div className="flex items-center gap-3"><Btn kind="secondary" onClick={load}>Refresh usage</Btn><Link to="/admin/quotas" className="text-xs text-main-blue hover:underline">All overrides →</Link></div></div>
+          {services.length ? <Table head={['Service', 'Requests/min', 'Requests/5h', 'Requests/day', 'Tokens/day', 'Flow exec/hour', 'Concurrent', 'Storage bytes']}>{services.map((s) => {
             const q = eff[s] || {};
-            const cell = (v, field) => {
-              const applicable = !((field === 'tokensPerDay' && s === 'workflow') || ((field === 'executionsPerHour' || field === 'concurrentExecutions') && s !== 'workflow'));
-              if (!applicable) return <span className="text-normal-text">not applicable</span>;
-              if (q.unlimited) return <div><p className="tabular-nums">Unlimited</p><p className="text-[11px] text-normal-text">service bypass</p></div>;
-              return <div><p className="tabular-nums">{v == null ? 'unlimited' : Number(v).toLocaleString()}</p><p className="text-[11px] text-normal-text">{quotaFieldSource(q, field)}</p></div>;
-            };
-            return <tr key={s} className="border-t border-slate-100"><td className="py-2 pr-4 font-mono">{s}</td><td className="py-2 pr-4">{cell(q.requestsPerMin, 'requestsPerMin')}</td><td className="py-2 pr-4">{cell(q.requestsPer5h, 'requestsPer5h')}</td><td className="py-2 pr-4">{cell(q.requestsPerDay, 'requestsPerDay')}</td><td className="py-2 pr-4">{cell(q.tokensPerDay, 'tokensPerDay')}</td><td className="py-2 pr-4">{cell(q.executionsPerHour, 'executionsPerHour')}</td><td className="py-2 pr-4">{cell(q.concurrentExecutions, 'concurrentExecutions')}</td></tr>;
+            return <tr key={s} className="border-t border-slate-100"><td className="py-2 pr-4 font-mono">{s}</td>{QUOTA_FIELDS.map(([field]) => <td key={field} className="py-2 pr-4"><QuotaUsage quota={q} field={field} /></td>)}</tr>;
           })}</Table> : <Empty text="No quota data" />}
-          <p className="mt-2 text-xs text-normal-text">Request windows are fixed: minute epoch buckets, five-hour epoch buckets and UTC calendar days. Tokens/day applies to AI &amp; Inference; flow executions/hour and concurrency apply to Workflow. Effective within ~30 seconds.</p>
+          <p className="mt-2 text-xs text-normal-text">Request windows are fixed: minute epoch buckets, five-hour epoch buckets and UTC calendar days. Tokens/day applies to AI &amp; Inference; flow executions/hour and concurrency apply to Workflow; storage bytes apply only to OCS. Effective within ~30 seconds.</p>
         </Card>
         {canWrite && (
           <Card className="mt-4">
@@ -356,12 +355,22 @@ function OrganizationDetailContent({ orgId }) {
                 Unlimited service quota (bỏ qua toàn bộ giới hạn của service này)
               </label>
               <div className="grid grid-cols-2 gap-3">
-                <Field label="Requests/min (empty = default)"><Input value={quotaForm.requestsPerMin} onChange={(e) => setQuotaForm({ ...quotaForm, requestsPerMin: e.target.value })} placeholder={String(data.quotaDefaults?.[quotaService]?.requestsPerMin ?? '')} inputMode="numeric" disabled={quotaForm.unlimited} /></Field>
-                <Field label="Requests/5h (empty = default)"><Input value={quotaForm.requestsPer5h} onChange={(e) => setQuotaForm({ ...quotaForm, requestsPer5h: e.target.value })} placeholder={String(data.quotaDefaults?.[quotaService]?.requestsPer5h ?? '')} inputMode="numeric" disabled={quotaForm.unlimited} /></Field>
-                <Field label="Requests/day (empty = default)"><Input value={quotaForm.requestsPerDay} onChange={(e) => setQuotaForm({ ...quotaForm, requestsPerDay: e.target.value })} placeholder={String(data.quotaDefaults?.[quotaService]?.requestsPerDay ?? '')} inputMode="numeric" disabled={quotaForm.unlimited} /></Field>
-                {(quotaService === 'ai' || quotaService === 'inference') && <Field label="Tokens/day (empty = default)"><Input value={quotaForm.tokensPerDay} onChange={(e) => setQuotaForm({ ...quotaForm, tokensPerDay: e.target.value })} placeholder={String(data.quotaDefaults?.[quotaService]?.tokensPerDay ?? '')} inputMode="numeric" disabled={quotaForm.unlimited} /></Field>}
-                {quotaService === 'workflow' && <Field label="Flow executions/hour (empty = default)"><Input value={quotaForm.executionsPerHour} onChange={(e) => setQuotaForm({ ...quotaForm, executionsPerHour: e.target.value })} placeholder={String(data.quotaDefaults?.workflow?.executionsPerHour ?? '')} inputMode="numeric" disabled={quotaForm.unlimited} /></Field>}
-                {quotaService === 'workflow' && <Field label="Concurrent flows (empty = default)"><Input value={quotaForm.concurrentExecutions} onChange={(e) => setQuotaForm({ ...quotaForm, concurrentExecutions: e.target.value })} placeholder={String(data.quotaDefaults?.workflow?.concurrentExecutions ?? '')} inputMode="numeric" disabled={quotaForm.unlimited} /></Field>}
+                {QUOTA_FIELDS.map(([field, , label]) => {
+                  const applicable = quotaFieldApplies(quotaService, field);
+                  const defaultValue = data.quotaDefaults?.[quotaService]?.[field];
+                  const placeholder = !applicable ? 'Not applicable' : defaultValue == null ? '' : String(defaultValue);
+                  return (
+                    <Field key={field} label={`${label}${applicable ? ' (empty = default)' : ''}`}>
+                      <Input
+                        value={applicable ? quotaForm[field] : ''}
+                        onChange={(e) => setQuotaForm({ ...quotaForm, [field]: e.target.value })}
+                        placeholder={placeholder}
+                        inputMode="numeric"
+                        disabled={!applicable || quotaForm.unlimited}
+                      />
+                    </Field>
+                  );
+                })}
               </div>
               <Field label="Reason (audit log)"><Input value={quotaForm.reason} onChange={(e) => setQuotaForm({ ...quotaForm, reason: e.target.value })} placeholder="Campaign launch" /></Field>
               <StepUpCodeField value={quotaForm.code} onChange={(e) => setQuotaForm({ ...quotaForm, code: e.target.value })} />

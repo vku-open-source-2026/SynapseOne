@@ -18,10 +18,32 @@ export const DEFAULT_BUCKET = 'default';
 export const OCS_PREFIX = '@ocs/';
 export const BUCKET_MARKER = '.bucket';
 
+export interface OcsWriteAdmission {
+  quota: { unlimited: boolean; bytes: number; accountIds: string[]; orgId?: string };
+  reservedDelta: number | null;
+}
+
 export interface OcsOptions {
   maxObjectBytes: number;
   tenantQuotaBytes: number;
+  resolveTenantQuota?: (tenant: string) => Promise<{ bytes: number; unlimited: boolean }>;
+  admitWrite?: (
+    backend: Backend,
+    tenant: string,
+    quotaTenant: string,
+    existingSize: number,
+    newSize: number,
+  ) => Promise<OcsWriteAdmission>;
+  compensateWrite?: (admission: OcsWriteAdmission) => Promise<void>;
+  releaseWrite?: (backend: Backend, tenant: string, quotaTenant: string, size: number) => Promise<void>;
+  compensateRelease?: (backend: Backend, tenant: string, quotaTenant: string, size: number) => Promise<void>;
   allowedTypes: string[];
+}
+
+async function quotaFor(options: OcsOptions, tenant: string): Promise<{ bytes: number; unlimited: boolean }> {
+  return options.resolveTenantQuota
+    ? options.resolveTenantQuota(tenant)
+    : { bytes: options.tenantQuotaBytes, unlimited: false };
 }
 
 export interface BucketMeta {
@@ -64,6 +86,7 @@ export interface PresignPayload {
   method: 'GET' | 'PUT' | 'DELETE' | 'HEAD';
   exp: number;
   nonce: string;
+  quotaOrg?: string;
 }
 
 function presignSecret(): string {
@@ -120,6 +143,10 @@ function keyFromReq(req: Request): string {
 
 function tenantOf(req: Request): string {
   return String((req as any).tenant || '');
+}
+
+function quotaTenantOf(req: Request): string {
+  return String((req as any).quotaTenant || tenantOf(req));
 }
 
 function internalKey(bucket: string, key: string): string {
@@ -259,6 +286,7 @@ function ensureAllowedType(type: string, allowedTypes: string[]): void {
 async function putObject(
   backend: Backend,
   tenant: string,
+  quotaTenant: string,
   bucket: string,
   key: string,
   body: Buffer,
@@ -275,29 +303,43 @@ async function putObject(
   }
   const target = internalKey(bucket, key);
   const existing = await backend.head(tenant, target);
-  const [tenantUsage, bucketUsage, bucketMeta] = await Promise.all([
-    backend.usage(tenant),
+  const [bucketUsage, bucketMeta] = await Promise.all([
     bucketStats(backend, tenant, bucket),
     readBucket(backend, tenant, bucket),
   ]);
-  const tenantNext = tenantUsage.bytes - (existing?.size || 0) + body.length;
-  if (tenantNext > options.tenantQuotaBytes) {
-    const error = new Error(`tenant quota is ${options.tenantQuotaBytes} bytes`);
-    (error as any).status = 413;
-    (error as any).code = 'quota_exceeded';
-    (error as any).details = { usedBytes: tenantUsage.bytes, quotaBytes: options.tenantQuotaBytes };
-    throw error;
+  let admission: OcsWriteAdmission | null = null;
+  let unlimited = false;
+  if (options.admitWrite) {
+    admission = await options.admitWrite(backend, tenant, quotaTenant, existing?.size || 0, body.length);
+    unlimited = admission.quota.unlimited;
+  } else {
+    const tenantUsage = await backend.usage(tenant);
+    const quota = await quotaFor(options, quotaTenant);
+    unlimited = quota.unlimited;
+    if (!unlimited && tenantUsage.bytes - (existing?.size || 0) + body.length > quota.bytes) {
+      const error = new Error(`tenant quota is ${quota.bytes} bytes`);
+      (error as any).status = 413;
+      (error as any).code = 'quota_exceeded';
+      (error as any).details = { usedBytes: tenantUsage.bytes, quotaBytes: quota.bytes };
+      throw error;
+    }
   }
   const quotaBytes = bucketMeta?.quotaBytes;
-  if (quotaBytes && bucketUsage.bytes - (existing?.size || 0) + body.length > quotaBytes) {
+  if (!unlimited && quotaBytes && bucketUsage.bytes - (existing?.size || 0) + body.length > quotaBytes) {
+    if (admission) await options.compensateWrite?.(admission);
     const error = new Error(`bucket quota is ${quotaBytes} bytes`);
     (error as any).status = 413;
     (error as any).code = 'bucket_quota_exceeded';
     (error as any).details = { usedBytes: bucketUsage.bytes, quotaBytes };
     throw error;
   }
-  const meta = await backend.put(tenant, target, body, contentType, actual);
-  return { meta: publicMeta(bucket, meta), created: !existing };
+  try {
+    const meta = await backend.put(tenant, target, body, contentType, actual);
+    return { meta: publicMeta(bucket, meta), created: !existing };
+  } catch (error) {
+    if (admission) await options.compensateWrite?.(admission);
+    throw error;
+  }
 }
 
 function sendError(res: Response, error: any): void {
@@ -370,7 +412,7 @@ export function registerOcsRoutes(app: Express, backend: Backend, options: OcsOp
       const type = mediaType(req);
       ensureAllowedType(type, options.allowedTypes);
       const checksum = String(req.headers['x-object-checksum-sha256'] || '').trim().toLowerCase();
-      const result = await putObject(backend, payload.tenant, payload.bucket, payload.key, body, type, options, checksum || undefined);
+      const result = await putObject(backend, payload.tenant, payload.quotaOrg ? `org:${payload.quotaOrg}` : payload.tenant, payload.bucket, payload.key, body, type, options, checksum || undefined);
       res.setHeader('ETag', `"${result.meta.etag}"`);
       res.status(result.created ? 201 : 200).json({ bucket: payload.bucket, object: result.meta });
     } catch (error) {
@@ -382,8 +424,16 @@ export function registerOcsRoutes(app: Express, backend: Backend, options: OcsOp
     try {
       const payload = verifyPresignToken(String(req.query.token || ''), 'DELETE');
       if (!(await readBucket(backend, payload.tenant, payload.bucket))) return res.status(404).json({ error: 'bucket_not_found' });
-      const deleted = await backend.delete(payload.tenant, internalKey(payload.bucket, payload.key));
-      if (!deleted) return res.status(404).json({ error: 'object_not_found' });
+      const target = internalKey(payload.bucket, payload.key);
+      const existing = await backend.head(payload.tenant, target);
+      if (!existing) return res.status(404).json({ error: 'object_not_found' });
+      const quotaTenant = payload.quotaOrg ? `org:${payload.quotaOrg}` : payload.tenant;
+      await options.releaseWrite?.(backend, payload.tenant, quotaTenant, existing.size);
+      const deleted = await backend.delete(payload.tenant, target);
+      if (!deleted) {
+        await options.compensateRelease?.(backend, payload.tenant, quotaTenant, existing.size);
+        return res.status(404).json({ error: 'object_not_found' });
+      }
       res.json({ ok: true, bucket: payload.bucket, key: payload.key });
     } catch (error) {
       sendError(res, error);
@@ -440,7 +490,17 @@ export function registerOcsRoutes(app: Express, backend: Backend, options: OcsOp
         ...(ownerOf(req) ? { owner: ownerOf(req) } : {}),
         ...(quota !== undefined ? { quotaBytes: quota } : {}),
       };
-      await backend.put(tenant, markerKey(name), Buffer.from(JSON.stringify(meta)), 'application/json');
+      const marker = markerKey(name);
+      const markerBody = Buffer.from(JSON.stringify(meta));
+      const admission = options.admitWrite
+        ? await options.admitWrite(backend, tenant, quotaTenantOf(req), 0, markerBody.length)
+        : null;
+      try {
+        await backend.put(tenant, marker, markerBody, 'application/json');
+      } catch (error) {
+        if (admission) await options.compensateWrite?.(admission);
+        throw error;
+      }
       res.status(201).json({ bucket: { ...meta, ...(await bucketStats(backend, tenant, name)) } });
     } catch (error) {
       sendError(res, error);
@@ -452,10 +512,12 @@ export function registerOcsRoutes(app: Express, backend: Backend, options: OcsOp
       const bucket = String(req.params.bucket || '');
       const meta = await requireBucket(backend, tenantOf(req), bucket, res, true);
       if (!meta) return;
+      const quota = await quotaFor(options, quotaTenantOf(req));
       res.setHeader('cache-control', 'no-store');
       res.setHeader('x-ocs-bucket', bucket);
-      res.setHeader('x-ocs-quota-bytes', String(meta.quotaBytes || options.tenantQuotaBytes));
-      res.json({ bucket: meta });
+      res.setHeader('x-ocs-quota-bytes', String(quota.unlimited ? quota.bytes : meta.quotaBytes || quota.bytes));
+      if (quota.unlimited) res.setHeader('x-ocs-tenant-quota-unlimited', 'true');
+      res.json({ bucket: { ...meta, tenantQuotaUnlimited: quota.unlimited } });
     } catch (error) {
       sendError(res, error);
     }
@@ -466,8 +528,10 @@ export function registerOcsRoutes(app: Express, backend: Backend, options: OcsOp
       const bucket = String(req.params.bucket || '');
       const meta = await readBucket(backend, tenantOf(req), bucket);
       if (!meta) return res.status(404).end();
+      const quota = await quotaFor(options, quotaTenantOf(req));
       res.setHeader('x-ocs-bucket', bucket);
-      res.setHeader('x-ocs-quota-bytes', String(meta.quotaBytes || options.tenantQuotaBytes));
+      res.setHeader('x-ocs-quota-bytes', String(quota.unlimited ? quota.bytes : meta.quotaBytes || quota.bytes));
+      if (quota.unlimited) res.setHeader('x-ocs-tenant-quota-unlimited', 'true');
       res.status(200).end();
     } catch {
       res.status(502).end();
@@ -480,7 +544,13 @@ export function registerOcsRoutes(app: Express, backend: Backend, options: OcsOp
       const meta = await readBucket(backend, tenantOf(req), bucket);
       if (!meta) return res.status(404).json({ error: 'bucket_not_found' });
       const usage = await bucketStats(backend, tenantOf(req), bucket);
-      res.json({ bucket, ...usage, quotaBytes: meta.quotaBytes || options.tenantQuotaBytes });
+      const quota = await quotaFor(options, quotaTenantOf(req));
+      res.json({
+        bucket,
+        ...usage,
+        quotaBytes: quota.unlimited ? quota.bytes : meta.quotaBytes || quota.bytes,
+        tenantQuotaUnlimited: quota.unlimited,
+      });
     } catch (error) {
       sendError(res, error);
     }
@@ -505,8 +575,37 @@ export function registerOcsRoutes(app: Express, backend: Backend, options: OcsOp
           objects: objects.length,
         });
       }
-      for (const object of objects) await backend.delete(tenant, object.key);
-      await backend.delete(tenant, markerKey(bucket));
+      const quotaTenant = quotaTenantOf(req);
+      for (const object of objects) {
+        // The listing may predate an overwrite or delete; re-read the size so
+        // accounting matches the bytes we delete.
+        const current = await backend.head(tenant, object.key);
+        if (!current) continue;
+        const size = current.size;
+        await options.releaseWrite?.(backend, tenant, quotaTenant, size);
+        try {
+          if (!await backend.delete(tenant, object.key)) {
+            // A concurrent mutation removed the key after our head call;
+            // restore the bytes we just released.
+            await options.compensateRelease?.(backend, tenant, quotaTenant, size);
+          }
+        } catch (error) {
+          await options.compensateRelease?.(backend, tenant, quotaTenant, size);
+          throw error;
+        }
+      }
+      const marker = markerKey(bucket);
+      const markerMeta = await backend.head(tenant, marker);
+      const markerSize = markerMeta?.size || 0;
+      await options.releaseWrite?.(backend, tenant, quotaTenant, markerSize);
+      try {
+        if (!await backend.delete(tenant, marker)) {
+          await options.compensateRelease?.(backend, tenant, quotaTenant, markerSize);
+        }
+      } catch (error) {
+        await options.compensateRelease?.(backend, tenant, quotaTenant, markerSize);
+        throw error;
+      }
       res.json({ ok: true, bucket, deletedObjects: objects.length });
     } catch (error) {
       sendError(res, error);
@@ -576,7 +675,7 @@ export function registerOcsRoutes(app: Express, backend: Backend, options: OcsOp
       if (!source) return res.status(404).json({ error: 'source_not_found' });
       const contentType = body.contentType === undefined ? source.contentType : String(body.contentType).split(';')[0].trim().toLowerCase();
       ensureAllowedType(contentType, options.allowedTypes);
-      const result = await putObject(backend, tenant, bucket, destinationKey, source.body, contentType, options, checksumHex(source.body));
+      const result = await putObject(backend, tenant, quotaTenantOf(req), bucket, destinationKey, source.body, contentType, options, checksumHex(source.body));
       res.status(result.created ? 201 : 200).json({ bucket, object: result.meta, source: { bucket: sourceBucket, key: sourceKey } });
     } catch (error) {
       sendError(res, error);
@@ -600,7 +699,7 @@ export function registerOcsRoutes(app: Express, backend: Backend, options: OcsOp
       const type = mediaType(req);
       ensureAllowedType(type, options.allowedTypes);
       const checksum = String(req.headers['x-object-checksum-sha256'] || req.headers['x-amz-checksum-sha256'] || '').trim().toLowerCase();
-      const result = await putObject(backend, tenant, bucket, key, body, type, options, checksum || undefined);
+      const result = await putObject(backend, tenant, quotaTenantOf(req), bucket, key, body, type, options, checksum || undefined);
       res.setHeader('ETag', `"${result.meta.etag}"`);
       res.status(result.created ? 201 : 200).json({ bucket, object: result.meta });
     } catch (error) {
@@ -669,8 +768,16 @@ export function registerOcsRoutes(app: Express, backend: Backend, options: OcsOp
       const bucket = String(req.params.bucket || '');
       if (!(await requireBucket(backend, tenant, bucket, res))) return;
       const key = keyFromReq(req);
-      const deleted = await backend.delete(tenant, internalKey(bucket, key));
-      if (!deleted) return res.status(404).json({ error: 'object_not_found' });
+      const target = internalKey(bucket, key);
+      const existing = await backend.head(tenant, target);
+      if (!existing) return res.status(404).json({ error: 'object_not_found' });
+      const quotaTenant = quotaTenantOf(req);
+      await options.releaseWrite?.(backend, tenant, quotaTenant, existing.size);
+      const deleted = await backend.delete(tenant, target);
+      if (!deleted) {
+        await options.compensateRelease?.(backend, tenant, quotaTenant, existing.size);
+        return res.status(404).json({ error: 'object_not_found' });
+      }
       res.json({ ok: true, bucket, key });
     } catch (error) {
       sendError(res, error);
@@ -690,8 +797,10 @@ export function registerOcsRoutes(app: Express, backend: Backend, options: OcsOp
       const method = String(body.method || 'GET').toUpperCase();
       if (!['GET', 'PUT', 'DELETE', 'HEAD'].includes(method)) return res.status(400).json({ error: 'invalid_method' });
       const expiresIn = parseExpires(body.expiresIn);
+      const quotaTenant = quotaTenantOf(req);
       const payload: PresignPayload = {
         tenant,
+        quotaOrg: quotaTenant.startsWith('org:') ? quotaTenant.slice(4) : undefined,
         bucket,
         key,
         method: method as PresignPayload['method'],
@@ -785,22 +894,35 @@ export function registerOcsRoutes(app: Express, backend: Backend, options: OcsOp
         finalSize += size;
       }
       const existing = await backend.head(tenant, target);
-      const [tenantUsage, bucketUsage, bucketMeta] = await Promise.all([
-        backend.usage(tenant),
+      const [bucketUsage, bucketMeta] = await Promise.all([
         bucketStats(backend, tenant, bucket),
         readBucket(backend, tenant, bucket),
       ]);
-      const tenantNext = tenantUsage.bytes - (existing?.size || 0) + finalSize;
-      if (tenantNext > options.tenantQuotaBytes) {
-        await backend.abortMultipart?.(tenant, String(req.params.id), target).catch(() => undefined);
-        return res.status(413).json({
-          error: 'quota_exceeded',
-          message: `tenant quota is ${options.tenantQuotaBytes} bytes`,
-          details: { usedBytes: tenantUsage.bytes, quotaBytes: options.tenantQuotaBytes },
-        });
+      let admission: OcsWriteAdmission | null = null;
+      let unlimited = false;
+      try {
+        if (options.admitWrite) {
+          admission = await options.admitWrite(backend, tenant, quotaTenantOf(req), existing?.size || 0, finalSize);
+          unlimited = admission.quota.unlimited;
+        } else {
+          const tenantUsage = await backend.usage(tenant);
+          const quota = await quotaFor(options, quotaTenantOf(req));
+          unlimited = quota.unlimited;
+          if (!unlimited && tenantUsage.bytes - (existing?.size || 0) + finalSize > quota.bytes) {
+            throw Object.assign(new Error(`tenant quota is ${quota.bytes} bytes`), {
+              status: 413, code: 'quota_exceeded', details: { usedBytes: tenantUsage.bytes, quotaBytes: quota.bytes },
+            });
+          }
+        }
+      } catch (error) {
+        if ((error as any)?.code === 'quota_exceeded') {
+          await backend.abortMultipart?.(tenant, String(req.params.id), target).catch(() => undefined);
+        }
+        throw error;
       }
       const quotaBytes = bucketMeta?.quotaBytes;
-      if (quotaBytes && bucketUsage.bytes - (existing?.size || 0) + finalSize > quotaBytes) {
+      if (!unlimited && quotaBytes && bucketUsage.bytes - (existing?.size || 0) + finalSize > quotaBytes) {
+        if (admission) await options.compensateWrite?.(admission);
         await backend.abortMultipart?.(tenant, String(req.params.id), target).catch(() => undefined);
         return res.status(413).json({
           error: 'bucket_quota_exceeded',
@@ -808,8 +930,13 @@ export function registerOcsRoutes(app: Express, backend: Backend, options: OcsOp
           details: { usedBytes: bucketUsage.bytes, quotaBytes },
         });
       }
-      const meta = await backend.completeMultipart(tenant, String(req.params.id), target, clean);
-      res.status(201).json({ bucket, object: publicMeta(bucket, meta) });
+      try {
+        const meta = await backend.completeMultipart(tenant, String(req.params.id), target, clean);
+        res.status(201).json({ bucket, object: publicMeta(bucket, meta) });
+      } catch (error) {
+        if (admission) await options.compensateWrite?.(admission);
+        throw error;
+      }
     } catch (error) {
       sendError(res, error);
     }

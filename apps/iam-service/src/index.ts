@@ -66,7 +66,11 @@ import {
   quotaDefaults, isQuotaService, listOrgQuotas, getEffectiveQuota, effectiveQuotas,
   upsertOrgQuota, deleteOrgQuota, listAllQuotas, type QuotaService,
 } from './quotas';
-import { getQuotaMeter, getQuotaMeterHealth, validateQuotaCheck, validateExecutionAdmission } from './quota-meter';
+import {
+  getQuotaMeter, getQuotaMeterHealth, validateQuotaCheck, validateExecutionAdmission,
+  validateStorageQuotaReservation, validateStorageLockAcquire, validateStorageLockRelease,
+} from './quota-meter';
+import { attachQuotaUsageToItems, effectiveQuotasWithUsage } from './quota-usage';
 import { startUsageRollup } from './usage-rollup';
 import { assertOidcConfig, isPublicHttpsUrl, createOidcState, exchangeCode, authorizationEndpoint, oidcSettings, OidcError } from './oidc';
 import {
@@ -2985,7 +2989,7 @@ async function auditMutation(req: express.Request, action: string, resource: str
       return res.status(403).json({ error: 'forbidden', message: 'organization belongs to another tenant' });
     }
     const [quotas, overrides] = await Promise.all([
-      effectiveQuotas(req.params.orgId),
+      effectiveQuotasWithUsage(req.params.orgId),
       listOrgQuotas(req.params.orgId),
     ]);
     noStore(res);
@@ -4840,7 +4844,7 @@ async function auditMutation(req: express.Request, action: string, resource: str
     if (!out) return res.status(404).json({ error: 'org_not_found' });
     const [quotas, quotaEffective] = await Promise.all([
       listOrgQuotas(req.params.orgId),
-      effectiveQuotas(req.params.orgId),
+      effectiveQuotasWithUsage(req.params.orgId),
     ]);
     const owners = new Map<string, any>((out.users || []).map((user: any) => [user.id, user]));
     for (const key of out.keys || []) {
@@ -5058,7 +5062,7 @@ async function auditMutation(req: express.Request, action: string, resource: str
     const ctx = await currentPlatformAdmin(req, res, 'auditor');
     if (!ctx) return;
     const service = typeof req.query.service === 'string' ? req.query.service : undefined;
-    if (service && !isQuotaService(service)) return res.status(400).json({ error: 'invalid_service', message: 'service must be one of ai, inference, workflow' });
+    if (service && !isQuotaService(service)) return res.status(400).json({ error: 'invalid_service', message: 'service must be one of ai, inference, workflow, base, ocs, faststore' });
     const limit = req.query.limit === undefined ? 50 : Number(req.query.limit);
     const offset = req.query.offset === undefined ? 0 : Number(req.query.offset);
     if (!Number.isInteger(limit) || limit < 1 || limit > 200 || !Number.isInteger(offset) || offset < 0 || offset > 100_000) {
@@ -5069,8 +5073,9 @@ async function auditMutation(req: express.Request, action: string, resource: str
       q: typeof req.query.q === 'string' ? req.query.q : undefined,
       limit, offset,
     });
+    const items = await attachQuotaUsageToItems(out.items);
     noStore(res);
-    res.json({ ...out, limit, offset, nextOffset: offset + out.items.length < out.total ? offset + out.items.length : null });
+    res.json({ ...out, items, limit, offset, nextOffset: offset + items.length < out.total ? offset + items.length : null });
   });
 
   app.get('/v1/platform/orgs/:orgId/quotas', async (req, res) => {
@@ -5079,7 +5084,7 @@ async function auditMutation(req: express.Request, action: string, resource: str
     if (!isUuid(req.params.orgId)) return res.status(400).json({ error: 'invalid_id' });
     const org = await getOrgById(req.params.orgId);
     if (!org || (org.kind || 'tenant') !== 'tenant') return res.status(404).json({ error: 'org_not_found' });
-    const [quotas, overrides] = await Promise.all([effectiveQuotas(req.params.orgId), listOrgQuotas(req.params.orgId)]);
+    const [quotas, overrides] = await Promise.all([effectiveQuotasWithUsage(req.params.orgId), listOrgQuotas(req.params.orgId)]);
     noStore(res);
     res.json({ orgId: req.params.orgId, quotas, overrides, defaults: quotaDefaults() });
   });
@@ -5096,16 +5101,18 @@ async function auditMutation(req: express.Request, action: string, resource: str
       tokensPerDay: z.number().int().min(1).max(1_000_000_000).nullish(),
       executionsPerHour: z.number().int().min(1).max(1_000_000).nullish(),
       concurrentExecutions: z.number().int().min(1).max(1000).nullish(),
+      storageQuotaBytes: z.number().int().min(1_024).max(1024 ** 4).nullish(),
       unlimited: z.boolean().optional(),
       reason: z.string().trim().max(500).nullish(),
     }).safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'invalid_body', message: parsed.error.message });
     const body = parsed.data;
-    if (!isQuotaService(body.service)) return res.status(400).json({ error: 'invalid_service', message: 'service must be one of ai, inference, workflow' });
-    const quotaKeys = ['requestsPerMin', 'requestsPer5h', 'requestsPerDay', 'tokensPerDay', 'executionsPerHour', 'concurrentExecutions'] as const;
-    if (body.unlimited === undefined && !quotaKeys.some((key) => body[key] != null)) return res.status(400).json({ error: 'empty_quota', message: 'at least one non-null quota field or unlimited flag is required; use DELETE to reset the service' });
-    if (body.service === 'workflow' && body.tokensPerDay != null) return res.status(400).json({ error: 'invalid_field', message: 'tokensPerDay does not apply to workflow' });
+    if (!isQuotaService(body.service)) return res.status(400).json({ error: 'invalid_service', message: 'service must be one of ai, inference, workflow, base, ocs, faststore' });
+    const quotaKeys = ['requestsPerMin', 'requestsPer5h', 'requestsPerDay', 'tokensPerDay', 'executionsPerHour', 'concurrentExecutions', 'storageQuotaBytes'] as const;
+    if (body.unlimited === undefined && !quotaKeys.some((key) => body[key] != null) && body.storageQuotaBytes === undefined) return res.status(400).json({ error: 'empty_quota', message: 'at least one non-null quota field or unlimited flag is required; use DELETE to reset the service' });
+    if (!['ai', 'inference'].includes(body.service) && body.tokensPerDay != null) return res.status(400).json({ error: 'invalid_field', message: 'tokensPerDay only applies to ai and inference' });
     if (body.service !== 'workflow' && (body.executionsPerHour != null || body.concurrentExecutions != null)) return res.status(400).json({ error: 'invalid_field', message: 'executionsPerHour/concurrentExecutions only apply to workflow' });
+    if (body.service !== 'ocs' && body.storageQuotaBytes !== undefined) return res.status(400).json({ error: 'invalid_field', message: 'storageQuotaBytes only applies to ocs' });
     const org = await getOrgById(req.params.orgId);
     if (!org || (org.kind || 'tenant') !== 'tenant') return res.status(404).json({ error: 'org_not_found' });
     if (!(await requirePlatformStepUp(req, res, ctx, 'org:quota:update'))) return;
@@ -5130,7 +5137,7 @@ async function auditMutation(req: express.Request, action: string, resource: str
     const ctx = await currentPlatformAdmin(req, res, 'operator');
     if (!ctx) return;
     if (!isUuid(req.params.orgId)) return res.status(400).json({ error: 'invalid_id' });
-    if (!isQuotaService(req.params.service)) return res.status(400).json({ error: 'invalid_service', message: 'service must be one of ai, inference, workflow' });
+    if (!isQuotaService(req.params.service)) return res.status(400).json({ error: 'invalid_service', message: 'service must be one of ai, inference, workflow, base, ocs, faststore' });
     const org = await getOrgById(req.params.orgId);
     if (!org || (org.kind || 'tenant') !== 'tenant') return res.status(404).json({ error: 'org_not_found' });
     if (!(await requirePlatformStepUp(req, res, ctx, 'org:quota:update'))) return;
@@ -5907,14 +5914,85 @@ async function auditMutation(req: express.Request, action: string, resource: str
     }
   });
 
+  // Distributed per-key mutexes serialize OCS read/modify/write mutations. The
+  // global /internal gate authenticates the caller with the shared secret.
+  app.post('/internal/storage/lock/acquire', async (req, res) => {
+    const input = validateStorageLockAcquire(req.body);
+    if (!input) {
+      return res.status(400).json({
+        error: 'invalid_body',
+        message: 'orgId must be a UUID, keyHash 64 lowercase hex characters, token 16..128 URL-safe characters, and ttlSeconds an integer from 5 to 120',
+      });
+    }
+    noStore(res);
+    try {
+      res.json(await getQuotaMeter().acquireStorageLock(input));
+    } catch {
+      res.status(503).json({ error: 'quota_unavailable', message: 'lock store unavailable' });
+    }
+  });
+
+  app.post('/internal/storage/lock/release', async (req, res) => {
+    const input = validateStorageLockRelease(req.body);
+    if (!input) {
+      return res.status(400).json({
+        error: 'invalid_body',
+        message: 'orgId must be a UUID, keyHash 64 lowercase hex characters, and token 16..128 URL-safe characters',
+      });
+    }
+    noStore(res);
+    try {
+      res.json({ released: await getQuotaMeter().releaseStorageLock(input) });
+    } catch {
+      res.status(503).json({ error: 'quota_unavailable', message: 'lock store unavailable' });
+    }
+  });
+
+  // OCS reserves bytes against one durable, organization-wide counter. The
+  // aggregate observed usage seeds a missing counter only; subsequent account
+  // namespaces share that counter rather than resetting it.
+  app.post('/internal/storage/quota/reserve', async (req, res) => {
+    const input = validateStorageQuotaReservation(req.body);
+    if (!input) {
+      return res.status(400).json({
+        error: 'invalid_body',
+        message: 'orgId must be a UUID, delta an integer within +/- 1 TiB, and observedUsed a nonnegative safe integer',
+      });
+    }
+    noStore(res);
+    try {
+      const effective = await getEffectiveQuota(input.orgId, 'ocs');
+      if (effective.unlimited) {
+        const reserved = await getQuotaMeter().reserveStorage(input, Number.MAX_SAFE_INTEGER);
+        return res.json({ ...reserved, unlimited: true, quotaBytes: effective.storageQuotaBytes });
+      }
+      if (effective.storageQuotaBytes === null) throw new Error('storage_quota_unconfigured');
+      res.json(await getQuotaMeter().reserveStorage(input, effective.storageQuotaBytes));
+    } catch {
+      res.status(503).json({ error: 'quota_unavailable', message: 'quota store unavailable' });
+    }
+  });
+
   app.get('/internal/quotas', async (req, res) => {
     const orgId = String(req.query.orgId || '');
     const service = String(req.query.service || '');
     if (!isUuid(orgId)) return res.status(400).json({ error: 'invalid_orgId' });
-    if (!isQuotaService(service)) return res.status(400).json({ error: 'invalid_service', message: 'service must be one of ai, inference, workflow' });
+    if (!isQuotaService(service)) return res.status(400).json({ error: 'invalid_service', message: 'service must be one of ai, inference, workflow, base, ocs, faststore' });
     const effective = await getEffectiveQuota(orgId, service);
+    // Internal-only OCS contract: aggregate existing org and account usage on
+    // the first reservation. Retired accounts still hold bytes and must count;
+    // authorization prevents new writes with retired credentials.
+    const storageAccountIds = service === 'ocs'
+      ? (await listAccounts(orgId))
+        .map((account) => account.id)
+        .sort()
+      : undefined;
     noStore(res);
-    res.json({ ...effective, defaults: quotaDefaults()[service] });
+    res.json({
+      ...effective,
+      ...(storageAccountIds ? { storageAccountIds } : {}),
+      defaults: quotaDefaults()[service],
+    });
   });
 
   app.get('/internal/quotas/org/:orgId', async (req, res) => {

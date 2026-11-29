@@ -9,8 +9,9 @@ import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import Redis from 'ioredis';
 import {
-  QuotaMeter, createQuotaRedis, quotaKeys, quotaWindows, validateQuotaCheck,
-  type QuotaCheckInput,
+  QuotaMeter, QUOTA_USAGE_READ_LUA, createQuotaRedis, emptyQuotaUsage, executionKeys,
+  quotaKeys, quotaWindows, storageQuotaKey, validateQuotaCheck,
+  type QuotaCheckInput, type QuotaUsageInput,
 } from './quota-meter';
 
 const input: QuotaCheckInput = {
@@ -67,16 +68,165 @@ describe('fixed quota windows', () => {
     assert.ok(keys[2].endsWith(':day:2026-11-26'));
   });
 
+  it('namespaces counters independently for Base, OCS and Faststore', () => {
+    for (const service of ['base', 'ocs', 'faststore'] as const) {
+      const keys = quotaKeys({ ...input, service }, Date.parse('2026-11-26T00:00:00.000Z'));
+      assert.ok(keys.every((key) => key.startsWith(`quota:v1:${service}:${input.subject}:`)));
+    }
+  });
+
   it('validates subject, service and all three positive integer limits', () => {
     assert.deepEqual(validateQuotaCheck(input), input);
     assert.equal(validateQuotaCheck({ ...input, subject: '../secret' }), null);
-    assert.equal(validateQuotaCheck({ ...input, service: 'ocs' }), null);
+    assert.deepEqual(validateQuotaCheck({ ...input, service: 'ocs' }), { ...input, service: 'ocs' });
+    assert.deepEqual(validateQuotaCheck({ ...input, service: 'base' }), { ...input, service: 'base' });
+    assert.deepEqual(validateQuotaCheck({ ...input, service: 'faststore' }), { ...input, service: 'faststore' });
+    assert.equal(validateQuotaCheck({ ...input, service: 'storage' }), null);
     assert.equal(validateQuotaCheck({ ...input, limits: { minute: 1, fiveHour: 1.5, day: 10 } }), null);
     assert.equal(validateQuotaCheck({ ...input, limits: { minute: 1, fiveHour: 10 } }), null);
   });
 
   it('fails explicitly when Valkey is unavailable', async () => {
     await assert.rejects(() => new QuotaMeter(null).check(input), /quota_store_unavailable/);
+  });
+});
+
+describe('read-only quota usage lookup', () => {
+  const orgId = '00000000-0000-4000-8000-000000000001';
+  const now = Date.parse('2026-11-26T23:59:59.999Z');
+
+  it('reads the exact org/service fixed-window buckets without mutating counters', async () => {
+    let captured: { script: string; count: number; args: Array<string | number> } | null = null;
+    const fake = {
+      status: 'ready',
+      async eval(script: string, count: number, ...args: Array<string | number>) {
+        captured = { script, count, args };
+        return ['11', '12', '13'];
+      },
+    };
+    const meter = new QuotaMeter(fake);
+    const usage = await meter.readUsage({ orgId, service: 'ai' }, now);
+    assert.deepEqual(usage, {
+      ...emptyQuotaUsage(), requestsPerMin: 11, requestsPer5h: 12, requestsPerDay: 13,
+    });
+    const value = captured as unknown as { script: string; count: number; args: Array<string | number> };
+    assert.equal(value.script, QUOTA_USAGE_READ_LUA);
+    assert.doesNotMatch(value.script, /INCR|SET|ZADD|ZREM|EXPIRE|PERSIST/);
+    assert.equal(value.count, 3);
+    assert.deepEqual(value.args.slice(0, 3), quotaKeys({ subject: `org:${orgId}`, service: 'ai' }, now));
+    assert.ok(String(value.args[0]).startsWith(`quota:v1:ai:org:${orgId}:minute:`));
+    assert.ok(String(value.args[1]).includes(':fiveHour:'));
+    assert.ok(String(value.args[2]).endsWith(':day:2026-11-26'));
+    assert.deepEqual(value.args.slice(3), ['0', '0', String(Math.floor(now / 1000))]);
+    assert.deepEqual(meter.health(), {
+      configured: true, status: 'ready', checks: 0, allowed: 0, denied: 0, unavailable: 0, lastErrorAt: null,
+    });
+  });
+
+  it('samples the clock once and selects the new UTC day at the boundary', async () => {
+    const boundary = Date.parse('2026-11-27T00:00:00.000Z');
+    const original = Date.now;
+    let samples = 0;
+    let dayKey = '';
+    Date.now = () => (++samples === 1 ? boundary - 1 : boundary);
+    try {
+      await new QuotaMeter({
+        status: 'ready',
+        async eval(_script: string, count: number, ...args: Array<string | number>) {
+          dayKey = String(args[count - 1]);
+          return ['0', '0', '0'];
+        },
+      }).readUsage({ orgId, service: 'base' });
+      assert.equal(samples, 1);
+      assert.ok(dayKey.endsWith(':day:2026-11-26'));
+    } finally {
+      Date.now = original;
+    }
+  });
+
+  it('returns zero for missing request keys and null for non-applicable dimensions', async () => {
+    const usage = await new QuotaMeter({
+      status: 'ready', eval: async () => ['0', '0', '0'],
+    }).readUsage({ orgId, service: 'faststore' }, now);
+    assert.deepEqual(usage, {
+      ...emptyQuotaUsage(), requestsPerMin: 0, requestsPer5h: 0, requestsPerDay: 0,
+    });
+  });
+
+  it('keeps a missing OCS storage counter unknown', async () => {
+    const usage = await new QuotaMeter({
+      status: 'ready', eval: async () => ['0', '0', '0', ''],
+    }).readUsage({ orgId, service: 'ocs' }, now);
+    assert.equal(usage?.storageQuotaBytes, null);
+    assert.deepEqual(usage, {
+      ...emptyQuotaUsage(), requestsPerMin: 0, requestsPer5h: 0, requestsPerDay: 0,
+    });
+  });
+
+  it('reads workflow executionHour and counts only non-stale concurrent leases', async () => {
+    let captured: { count: number; args: Array<string | number> } | null = null;
+    const usage = await new QuotaMeter({
+      status: 'ready',
+      async eval(_script: string, count: number, ...args: Array<string | number>) {
+        captured = { count, args };
+        return ['1', '2', '3', '4', '2'];
+      },
+    }).readUsage({ orgId, service: 'workflow' }, now);
+    assert.deepEqual(usage, {
+      ...emptyQuotaUsage(),
+      requestsPerMin: 1, requestsPer5h: 2, requestsPerDay: 3,
+      executionsPerHour: 4, concurrentExecutions: 2,
+    });
+    const value = captured as unknown as { count: number; args: Array<string | number> };
+    const subject = `org:${orgId}`;
+    assert.equal(value.count, 5);
+    assert.deepEqual(value.args.slice(0, 3), quotaKeys({ subject, service: 'workflow' }, now));
+    assert.deepEqual(value.args.slice(3, 5), executionKeys(subject, Math.floor(now / 1000)));
+    assert.deepEqual(value.args.slice(5), ['5', '0', String(Math.floor(now / 1000))]);
+  });
+
+  it('reads OCS storageBytes and keeps a missing counter unknown', async () => {
+    let captured: { count: number; args: Array<string | number> } | null = null;
+    const fake = {
+      status: 'ready',
+      async eval(_script: string, count: number, ...args: Array<string | number>) {
+        captured = { count, args };
+        return ['5', '6', '7', String(Number.MAX_SAFE_INTEGER)];
+      },
+    };
+    const usage = await new QuotaMeter(fake).readUsage({ orgId, service: 'ocs' }, now);
+    assert.deepEqual(usage, {
+      ...emptyQuotaUsage(),
+      requestsPerMin: 5, requestsPer5h: 6, requestsPerDay: 7,
+      storageQuotaBytes: Number.MAX_SAFE_INTEGER,
+    });
+    const value = captured as unknown as { count: number; args: Array<string | number> };
+    assert.equal(value.count, 4);
+    assert.equal(value.args[3], storageQuotaKey(orgId));
+
+    const missing = await new QuotaMeter({
+      status: 'ready', eval: async () => ['0', '0', '0', ''],
+    }).readUsage({ orgId, service: 'ocs' }, now);
+    assert.equal(missing?.storageQuotaBytes, null);
+  });
+
+  it('returns null for absent, unavailable or malformed stores without affecting admission health', async () => {
+    const input: QuotaUsageInput = { orgId, service: 'ai' };
+    const meters = [
+      new QuotaMeter(null),
+      new QuotaMeter({ status: 'connecting', eval: async () => [] }),
+      new QuotaMeter({ status: 'ready', eval: async () => { throw new Error('offline'); } }),
+      new QuotaMeter({ status: 'ready', eval: async () => [] }),
+      new QuotaMeter({ status: 'ready', eval: async () => ['1', '-1', '2'] }),
+      new QuotaMeter({ status: 'ready', eval: async () => ['1', '2.5', '3'] }),
+      new QuotaMeter({ status: 'ready', eval: async () => ['1', '2', String(Number.MAX_SAFE_INTEGER + 1)] }),
+    ];
+    for (const meter of meters) {
+      assert.equal(await meter.readUsage(input, now), null);
+      assert.equal(meter.health().checks, 0);
+      assert.equal(meter.health().unavailable, 0);
+    }
+    assert.equal(await new QuotaMeter(null).readUsage({ orgId: '../other', service: 'ai' }, now), null);
   });
 });
 
@@ -180,6 +330,64 @@ describe('atomic Valkey multi-window admission', { skip: !valkeyUrl }, () => {
     const mcpHourlyDenied = await meter.admitExecution({ subject, limits }, now);
     assert.equal(mcpHourlyDenied.allowed, false);
     assert.equal(mcpHourlyDenied.window, 'hour');
+  });
+
+  it('reads real usage without writing and keeps organizations/services isolated', async () => {
+    const orgA = randomUUID();
+    const orgB = randomUUID();
+    const nowSeconds = Math.floor(now / 1000);
+    const values: Array<[string, string]> = [];
+    const expected: Record<string, { min: number; five: number; day: number }> = {};
+    for (const [index, service] of (['ai', 'inference', 'workflow', 'base', 'ocs', 'faststore'] as const).entries()) {
+      const counts = { min: index + 1, five: index + 11, day: index + 21 };
+      expected[service] = counts;
+      const keysA = quotaKeys({ subject: `org:${orgA}`, service }, now);
+      const keysB = quotaKeys({ subject: `org:${orgB}`, service }, now);
+      track(...keysA, ...keysB);
+      values.push(
+        [keysA[0], String(counts.min)], [keysA[1], String(counts.five)], [keysA[2], String(counts.day)],
+        [keysB[0], '101'], [keysB[1], '102'], [keysB[2], '103'],
+      );
+    }
+    const [hourA, concurrentA] = executionKeys(`org:${orgA}`, nowSeconds);
+    const [hourB, concurrentB] = executionKeys(`org:${orgB}`, nowSeconds);
+    const storageA = storageQuotaKey(orgA);
+    const storageB = storageQuotaKey(orgB);
+    track(hourA, concurrentA, hourB, concurrentB, storageA, storageB);
+    values.push([hourA, '31'], [hourB, '32'], [storageA, '4096'], [storageB, '8192']);
+    await redis.mset(...values.flat());
+    await redis.zadd(concurrentA, nowSeconds - 1, 'stale', nowSeconds + 1, 'live-a', nowSeconds + 100, 'live-b');
+    await redis.zadd(concurrentB, nowSeconds + 1, 'other-org');
+
+    for (const service of ['ai', 'inference', 'workflow', 'base', 'ocs', 'faststore'] as const) {
+      const usage = await meter.readUsage({ orgId: orgA, service }, now);
+      const counts = expected[service];
+      assert.equal(usage?.requestsPerMin, counts.min, service);
+      assert.equal(usage?.requestsPer5h, counts.five, service);
+      assert.equal(usage?.requestsPerDay, counts.day, service);
+    }
+    assert.deepEqual(await meter.readUsage({ orgId: orgA, service: 'workflow' }, now), {
+      ...emptyQuotaUsage(),
+      requestsPerMin: expected.workflow.min,
+      requestsPer5h: expected.workflow.five,
+      requestsPerDay: expected.workflow.day,
+      executionsPerHour: 31,
+      concurrentExecutions: 2,
+    });
+    assert.equal((await meter.readUsage({ orgId: orgB, service: 'workflow' }, now))?.concurrentExecutions, 1);
+    assert.equal((await meter.readUsage({ orgId: orgA, service: 'ocs' }, now))?.storageQuotaBytes, 4096);
+    assert.equal((await meter.readUsage({ orgId: orgB, service: 'ocs' }, now))?.storageQuotaBytes, 8192);
+    assert.equal(await redis.zcard(concurrentA), 3, 'usage lookup must not prune stale leases');
+    assert.equal(await redis.get(hourA), '31');
+    assert.equal(await redis.get(storageA), '4096');
+
+    const missingOrg = randomUUID();
+    const missingStorageKey = storageQuotaKey(missingOrg);
+    track(missingStorageKey);
+    assert.deepEqual(await meter.readUsage({ orgId: missingOrg, service: 'ocs' }, now), {
+      ...emptyQuotaUsage(), requestsPerMin: 0, requestsPer5h: 0, requestsPerDay: 0, storageQuotaBytes: null,
+    });
+    assert.equal(await redis.exists(missingStorageKey), 0, 'read-only lookup must not seed storage');
   });
 
   it('reconnects after a transient connection loss and resumes admission', async () => {

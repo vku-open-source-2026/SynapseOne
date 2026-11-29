@@ -44,6 +44,8 @@ pub struct PresignPayload {
     pub exp: i64,
     #[serde(default)]
     pub nonce: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_org: Option<String>,
 }
 
 pub fn validate_bucket_name(name: &str) -> Option<String> {
@@ -278,6 +280,7 @@ mod tests {
             method: "GET".into(),
             exp: chrono::Utc::now().timestamp() + 60,
             nonce: "n".into(),
+            quota_org: None,
         };
         let token = create_presign_token(&payload, "secret");
         let verified = verify_presign_token(&token, "GET", "secret").expect("valid token");
@@ -314,6 +317,7 @@ mod tests {
             method: "GET".into(),
             exp: 1,
             nonce: "n".into(),
+            quota_org: None,
         };
         let token = create_presign_token(&payload, "secret");
         let error = verify_presign_token(&token, "GET", "secret").unwrap_err();

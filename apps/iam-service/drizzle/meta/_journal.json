@@ -155,6 +155,13 @@
       "when": 1798001000009,
       "tag": "0023_first_login_password_change",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1798001000010,
+      "tag": "0024_org_quota_storage_bytes",
+      "breakpoints": true
     }
   ]
 }

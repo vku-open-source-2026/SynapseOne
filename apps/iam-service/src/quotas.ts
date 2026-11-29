@@ -9,7 +9,7 @@ import { and, asc, desc, eq, ilike, or, sql } from 'drizzle-orm';
 import * as schema from './schema';
 import { __mem, ensureTables, getDb } from './db';
 
-export const QUOTA_SERVICES = ['ai', 'inference', 'workflow'] as const;
+export const QUOTA_SERVICES = ['ai', 'inference', 'workflow', 'base', 'ocs', 'faststore'] as const;
 export type QuotaService = (typeof QUOTA_SERVICES)[number];
 
 export interface OrgQuota {
@@ -22,6 +22,7 @@ export interface OrgQuota {
   tokens_per_day: number | null;
   executions_per_hour: number | null;
   concurrent_executions: number | null;
+  storage_quota_bytes: number | null;
   unlimited: boolean;
   updated_by: string | null;
   created_at: string | null;
@@ -35,6 +36,7 @@ export interface QuotaDefaults {
   tokensPerDay: number | null;
   executionsPerHour: number | null;
   concurrentExecutions: number | null;
+  storageQuotaBytes: number | null;
   unlimited: boolean;
 }
 
@@ -47,6 +49,18 @@ export type EffectiveQuota = QuotaDefaults & {
   /** Field-level source: true means an explicit org override, false means default. */
   overrides: Record<NumericQuotaField, boolean>;
 };
+
+export interface QuotaUsage {
+  requestsPerMin: number | null;
+  requestsPer5h: number | null;
+  requestsPerDay: number | null;
+  tokensPerDay: number | null;
+  executionsPerHour: number | null;
+  concurrentExecutions: number | null;
+  storageQuotaBytes: number | null;
+}
+
+export type EffectiveQuotaWithUsage = EffectiveQuota & { usage: QuotaUsage };
 
 type QuotaFields = Partial<Record<NumericQuotaField, number | null>> & { unlimited?: boolean };
 
@@ -79,6 +93,7 @@ function serviceDefaults(
     tokensPerDay: null,
     executionsPerHour: null,
     concurrentExecutions: null,
+    storageQuotaBytes: null,
     unlimited: false,
   };
 }
@@ -92,7 +107,11 @@ export function quotaDefaults(): Record<QuotaService, QuotaDefaults> {
   const workflow = serviceDefaults('WORKFLOW', 120);
   workflow.executionsPerHour = envInt('WORKFLOW_QUOTA_EXECUTIONS_PER_HOUR', 1_000, 1, 1_000_000);
   workflow.concurrentExecutions = envInt('WORKFLOW_QUOTA_CONCURRENT', 10, 1, 1_000);
-  return { ai, inference, workflow };
+  const base = serviceDefaults('BASE', 120);
+  const ocs = serviceDefaults('OCS', 120);
+  ocs.storageQuotaBytes = envInt('STORAGE_TENANT_QUOTA_BYTES', 5 * 1024 ** 3, 1_024, 1024 ** 4);
+  const faststore = serviceDefaults('FASTSTORE', 120);
+  return { ai, inference, workflow, base, ocs, faststore };
 }
 
 export function isQuotaService(value: string): value is QuotaService {
@@ -124,6 +143,7 @@ function quotaRow(row: any): OrgQuota {
     tokens_per_day: row.tokensPerDay ?? row.tokens_per_day ?? null,
     executions_per_hour: row.executionsPerHour ?? row.executions_per_hour ?? null,
     concurrent_executions: row.concurrentExecutions ?? row.concurrent_executions ?? null,
+    storage_quota_bytes: row.storageQuotaBytes ?? row.storage_quota_bytes ?? null,
     unlimited: row.unlimited === true,
     updated_by: row.updatedBy ?? row.updated_by ?? null,
     created_at: iso(row.createdAt ?? row.created_at),
@@ -165,6 +185,7 @@ export async function getEffectiveQuota(orgId: string, service: QuotaService): P
     tokensPerDay: value('tokensPerDay', 'tokens_per_day'),
     executionsPerHour: value('executionsPerHour', 'executions_per_hour'),
     concurrentExecutions: value('concurrentExecutions', 'concurrent_executions'),
+    storageQuotaBytes: value('storageQuotaBytes', 'storage_quota_bytes'),
     unlimited: override?.unlimited === true,
     overridden: !!override,
     overrides: {
@@ -174,17 +195,21 @@ export async function getEffectiveQuota(orgId: string, service: QuotaService): P
       tokensPerDay: override?.tokens_per_day != null,
       executionsPerHour: override?.executions_per_hour != null,
       concurrentExecutions: override?.concurrent_executions != null,
+      storageQuotaBytes: override?.storage_quota_bytes != null,
     },
   };
 }
 
 export async function effectiveQuotas(orgId: string): Promise<Record<QuotaService, EffectiveQuota>> {
-  const [ai, inference, workflow] = await Promise.all([
+  const [ai, inference, workflow, base, ocs, faststore] = await Promise.all([
     getEffectiveQuota(orgId, 'ai'),
     getEffectiveQuota(orgId, 'inference'),
     getEffectiveQuota(orgId, 'workflow'),
+    getEffectiveQuota(orgId, 'base'),
+    getEffectiveQuota(orgId, 'ocs'),
+    getEffectiveQuota(orgId, 'faststore'),
   ]);
-  return { ai, inference, workflow };
+  return { ai, inference, workflow, base, ocs, faststore };
 }
 
 /** Null clears one field; undefined preserves it atomically on conflict. */
@@ -204,6 +229,7 @@ export async function upsertOrgQuota(
       ...(fields.tokensPerDay !== undefined ? { tokensPerDay: fields.tokensPerDay } : {}),
       ...(fields.executionsPerHour !== undefined ? { executionsPerHour: fields.executionsPerHour } : {}),
       ...(fields.concurrentExecutions !== undefined ? { concurrentExecutions: fields.concurrentExecutions } : {}),
+      ...(fields.storageQuotaBytes !== undefined ? { storageQuotaBytes: fields.storageQuotaBytes } : {}),
       ...(fields.unlimited !== undefined ? { unlimited: fields.unlimited } : {}),
     };
     const now = new Date();
@@ -228,6 +254,7 @@ export async function upsertOrgQuota(
     tokens_per_day: fields.tokensPerDay === undefined ? previous?.tokens_per_day ?? null : fields.tokensPerDay,
     executions_per_hour: fields.executionsPerHour === undefined ? previous?.executions_per_hour ?? null : fields.executionsPerHour,
     concurrent_executions: fields.concurrentExecutions === undefined ? previous?.concurrent_executions ?? null : fields.concurrentExecutions,
+    storage_quota_bytes: fields.storageQuotaBytes === undefined ? previous?.storage_quota_bytes ?? null : fields.storageQuotaBytes,
     unlimited: fields.unlimited === undefined ? previous?.unlimited ?? false : fields.unlimited,
     updated_by: updatedBy ?? null,
     created_at: previous?.created_at || new Date().toISOString(),

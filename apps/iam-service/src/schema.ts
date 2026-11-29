@@ -7,6 +7,7 @@
  */
 import { sql } from 'drizzle-orm';
 import {
+  bigint,
   boolean,
   index,
   integer,
@@ -423,7 +424,7 @@ export const scimGroups = pgTable(
 
 /** Per-organization service quotas managed by platform (super) admins.
  *  One row per (org, service). NULL = inherit the global default from env.
- *  Services: 'ai' | 'inference' | 'workflow'. */
+ *  Services: 'ai' | 'inference' | 'workflow' | 'base' | 'ocs' | 'faststore'. */
 export const orgQuotas = pgTable(
   'org_quotas',
   {
@@ -436,6 +437,7 @@ export const orgQuotas = pgTable(
     tokensPerDay: integer('tokens_per_day'),
     executionsPerHour: integer('executions_per_hour'),
     concurrentExecutions: integer('concurrent_executions'),
+    storageQuotaBytes: bigint('storage_quota_bytes', { mode: 'number' }),
     unlimited: boolean('unlimited').notNull().default(false),
     updatedBy: text('updated_by'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),

@@ -53,14 +53,20 @@ these reads when their scopes allow IAM reads.
 
 - `requests_per_min`, `requests_per_5h`, `requests_per_day`;
 - existing `tokens_per_day`, `executions_per_hour`, `concurrent_executions`;
+- `storage_quota_bytes` for OCS tenant storage;
 - `unlimited` boolean.
 
 Omitted numeric fields preserve their current values; NULL inherits the global
-default. Effective API responses use camelCase and add `overridden` plus an
-`overrides` map for field-level source information. An
-override can also set `unlimited: true`; this bypasses all request, token and
-execution quotas for that organization/service and is shown as **Unlimited** in
-the Console.
+default. Effective API responses use camelCase, add `overridden` plus an
+`overrides` map for field-level source information, and include a `usage` object
+with current-window used values for request, token, workflow and OCS storage
+dimensions. A missing OCS storage counter is `null` (unknown) until the first
+reservation; request counters default to zero. Console renders used/limit plus
+percentage progress; unlimited services show used values without a percentage. An
+override can also set `unlimited: true`; this bypasses all request, token,
+execution and OCS storage-byte quotas for that organization/service and is shown
+as **Unlimited** in the Console. Supported services are `ai`, `inference`,
+`workflow`, `base`, `ocs` and `faststore`.
 
 Request windows are **fixed**:
 
@@ -73,10 +79,14 @@ Request windows are **fixed**:
 They are not sliding windows. Defaults derive `requestsPer5h = requestsPerMin *
 300` and `requestsPerDay = requestsPerMin * 1440` when the corresponding env var
 is unset, except inference which uses explicit defaults of 10/min, 100/5h and
-200/day. Canonical minute names are `AI_QUOTA_REQUESTS_PER_MIN`,
-`INFERENCE_QUOTA_REQUESTS_PER_MIN` and `WORKFLOW_QUOTA_REQUESTS_PER_MIN`.
-`AI_RATE_LIMIT` and `INFERENCE_RATE_LIMIT_PER_MIN` remain legacy fallbacks.
-Workflow concurrency defaults to 10.
+200/day. Base, OCS and Faststore default to 120/minute, 36,000/5h and
+172,800/day. Canonical minute names are `AI_QUOTA_REQUESTS_PER_MIN`,
+`INFERENCE_QUOTA_REQUESTS_PER_MIN`, `WORKFLOW_QUOTA_REQUESTS_PER_MIN`,
+`BASE_QUOTA_REQUESTS_PER_MIN`, `OCS_QUOTA_REQUESTS_PER_MIN` and
+`FASTSTORE_QUOTA_REQUESTS_PER_MIN`. `AI_RATE_LIMIT` and
+`INFERENCE_RATE_LIMIT_PER_MIN` remain legacy fallbacks. Workflow concurrency
+defaults to 10. OCS storage defaults to 5 GiB and can be overridden with
+`storageQuotaBytes`; `unlimited` bypasses the org and bucket byte caps.
 
 ## Admission and outage behavior
 

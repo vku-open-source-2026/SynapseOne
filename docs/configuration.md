@@ -46,9 +46,9 @@ reads which key (audited from source):
 | `SYNAPSEONE_INTERNAL_SECRET` | — (dev) | gateway → service credential (`x-synapseone-internal` header); **identical** on every service in production |
 | `HSTS_ENABLED` | `false` | `true` → send `Strict-Transport-Security` (only behind TLS) |
 | `TRUST_PROXY` | `false` | Express trust-proxy: unset/`0` = direct exposure; `1` behind one nginx/Ingress hop; or a CIDR/name list. `true` is rejected (XFF spoofing). |
-| `AI_QUOTA_REQUESTS_PER_MIN` / `INFERENCE_QUOTA_REQUESTS_PER_MIN` / `WORKFLOW_QUOTA_REQUESTS_PER_MIN` | 30 / 10 / 120 | canonical per-tenant request/minute defaults; legacy `AI_RATE_LIMIT` and `INFERENCE_RATE_LIMIT_PER_MIN` remain fallback inputs |
-| `AI_QUOTA_REQUESTS_PER_5H` / `INFERENCE_QUOTA_REQUESTS_PER_5H` / `WORKFLOW_QUOTA_REQUESTS_PER_5H` | minute × 300 / 100 / minute × 300 | fixed epoch-five-hour request defaults |
-| `AI_QUOTA_REQUESTS_PER_DAY` / `INFERENCE_QUOTA_REQUESTS_PER_DAY` / `WORKFLOW_QUOTA_REQUESTS_PER_DAY` | minute × 1440 / 200 / minute × 1440 | fixed UTC-calendar-day request defaults |
+| `AI_QUOTA_REQUESTS_PER_MIN` / `INFERENCE_QUOTA_REQUESTS_PER_MIN` / `WORKFLOW_QUOTA_REQUESTS_PER_MIN` / `BASE_QUOTA_REQUESTS_PER_MIN` / `OCS_QUOTA_REQUESTS_PER_MIN` / `FASTSTORE_QUOTA_REQUESTS_PER_MIN` | 30 / 10 / 120 / 120 / 120 / 120 | canonical per-tenant request/minute defaults; legacy `AI_RATE_LIMIT` and `INFERENCE_RATE_LIMIT_PER_MIN` remain fallback inputs |
+| corresponding `*_QUOTA_REQUESTS_PER_5H` | minute × 300 / 100 / minute × 300 / minute × 300 / minute × 300 / minute × 300 | fixed epoch-five-hour request defaults |
+| corresponding `*_QUOTA_REQUESTS_PER_DAY` | minute × 1440 / 200 / minute × 1440 / minute × 1440 / minute × 1440 / minute × 1440 | fixed UTC-calendar-day request defaults |
 | `AI_QUOTA_TOKENS_PER_DAY` / `INFERENCE_QUOTA_TOKENS_PER_DAY` | 1000000 / 1000000 | existing best-effort daily token budgets |
 | `WORKFLOW_QUOTA_EXECUTIONS_PER_HOUR` / `WORKFLOW_QUOTA_CONCURRENT` | 1000 / 10 | shared workflow execution/hour and in-flight lease defaults for normal routes and MCP calls |
 | `QUOTA_CACHE_TTL_MS` | 30000 | IAM effective-quota/meter cache (0–300000 ms) |
@@ -67,6 +67,10 @@ reads which key (audited from source):
 | `AI_QUOTA_REQUESTS_PER_MIN` / `AI_QUOTA_REQUESTS_PER_5H` / `AI_QUOTA_REQUESTS_PER_DAY` | 30 / 9000 / 43200 | AI global request defaults; 5h/day derive from the effective minute value when unset |
 | `INFERENCE_QUOTA_REQUESTS_PER_MIN` / `INFERENCE_QUOTA_REQUESTS_PER_5H` / `INFERENCE_QUOTA_REQUESTS_PER_DAY` | 10 / 100 / 200 | inference global request defaults |
 | `WORKFLOW_QUOTA_REQUESTS_PER_MIN` / `WORKFLOW_QUOTA_REQUESTS_PER_5H` / `WORKFLOW_QUOTA_REQUESTS_PER_DAY` | 120 / 36000 / 172800 | workflow global request defaults; 5h/day derive when unset |
+| `BASE_QUOTA_REQUESTS_PER_MIN` / `BASE_QUOTA_REQUESTS_PER_5H` / `BASE_QUOTA_REQUESTS_PER_DAY` | 120 / 36000 / 172800 | SynapseBase and Base-backed search request defaults |
+| `OCS_QUOTA_REQUESTS_PER_MIN` / `OCS_QUOTA_REQUESTS_PER_5H` / `OCS_QUOTA_REQUESTS_PER_DAY` | 120 / 36000 / 172800 | SynapseOCS/legacy storage request defaults |
+| `FASTSTORE_QUOTA_REQUESTS_PER_MIN` / `FASTSTORE_QUOTA_REQUESTS_PER_5H` / `FASTSTORE_QUOTA_REQUESTS_PER_DAY` | 120 / 36000 / 172800 | SynapseFaststore request defaults |
+| `STORAGE_TENANT_QUOTA_BYTES` | 5368709120 | default OCS tenant bytes; per-org `storageQuotaBytes` overrides and `unlimited` are enforced by OCS |
 | `AI_QUOTA_TOKENS_PER_DAY` / `INFERENCE_QUOTA_TOKENS_PER_DAY` | 1000000 / 1000000 | nullable-inherited effective token defaults |
 | `WORKFLOW_QUOTA_EXECUTIONS_PER_HOUR` / `WORKFLOW_QUOTA_CONCURRENT` | 1000 / 10 | workflow execution and concurrency defaults |
 | `IAM_JWT_SECRET` | — | HS256 for access/service JWTs (≥32 random chars); boot fails in `NODE_ENV=production` when weak/default |
@@ -292,7 +296,10 @@ See `docs/object-storage.md`. Key settings: `STORAGE_BACKEND` (`fs|s3`, required
 production), `STORAGE_S3_ENDPOINT/BUCKET/REGION/ACCESS_KEY/SECRET_KEY/PATH_STYLE`,
 `STORAGE_FS_ROOT`, `STORAGE_MAX_OBJECT_BYTES` (25 MiB by default; production
 sets 128 MiB for signed release uploads), `STORAGE_TENANT_QUOTA_BYTES`
-(5 GiB), `STORAGE_ALLOWED_CONTENT_TYPES`.
+(5 GiB fallback), `STORAGE_ALLOWED_CONTENT_TYPES`, `IAM_SERVICE_URL`
+(`http://iam:4001`) and `OCS_QUOTA_CACHE_MS` (30000). OCS reads the effective
+`storageQuotaBytes`/`unlimited` override from IAM for `org:` tenants; IAM outages
+use the cached value or the global fallback.
 
 ## Backups (`pg-backup`, `s3-backup` in docker-compose.yml)
 

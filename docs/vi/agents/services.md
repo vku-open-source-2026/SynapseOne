@@ -31,7 +31,7 @@ Queue, Stream, OCS/storage, Notifications, Warehouse và Lakehouse.
 - Verify API-key qua IAM `/v1/keys/verify` (timeout 5s, fail-closed).
 - Không buffer body proxy; timeout theo route 1–300s.
 - Limiter in-memory: auth 120/min, ready 30/min.
-- Quota service `ai`/`inference`/`workflow`: IAM effective quota cache ~30s;
+- Quota service `ai`/`inference`/`workflow`/`base`/`ocs`/`faststore`: IAM effective quota cache ~30s;
   tenant dùng `POST /internal/quota/check` cho admission nguyên tử cửa sổ cố định
   epoch-minute, epoch-five-hour và UTC-day. Anonymous và IAM/Valkey outage dùng
   minute limiter cục bộ. 429 có `window`, `limit`, `retryAfterSeconds`,
@@ -54,8 +54,9 @@ Queue, Stream, OCS/storage, Notifications, Warehouse và Lakehouse.
 `USAGE_TELEMETRY`, `AI_QUOTA_REQUESTS_PER_MIN` (30),
 `INFERENCE_QUOTA_REQUESTS_PER_MIN` (10), `INFERENCE_QUOTA_REQUESTS_PER_5H` (100), `INFERENCE_QUOTA_REQUESTS_PER_DAY` (200), `WORKFLOW_QUOTA_REQUESTS_PER_MIN` (120),
 các `*_QUOTA_REQUESTS_PER_5H` (minute × 300), `*_QUOTA_REQUESTS_PER_DAY`
-(minute × 1440) cho AI/Workflow (inference dùng mặc định tường minh 100/5h và
-200/ngày), `AI_QUOTA_TOKENS_PER_DAY`, `INFERENCE_QUOTA_TOKENS_PER_DAY` (1M),
+(minute × 1440) cho AI/Workflow/Base/OCS/Faststore (inference dùng mặc định
+tường minh 100/5h và 200/ngày), `AI_QUOTA_TOKENS_PER_DAY`,
+`INFERENCE_QUOTA_TOKENS_PER_DAY` (1M),
 `WORKFLOW_QUOTA_EXECUTIONS_PER_HOUR` (1000), `WORKFLOW_QUOTA_CONCURRENT` (10),
 `QUOTA_CACHE_TTL_MS` (30s). `INFERENCE_RATE_LIMIT_PER_MIN` là fallback cũ.
 
@@ -153,8 +154,9 @@ connector dùng `SYNAPSETUNNEL_CONNECTOR_TOKEN` và `SYNAPSETUNNEL_SERVER_URL`.
   công khai; cần internal secret khi cấu hình.
 
 **Dữ liệu:** organizations, accounts, users, roles, policies, role_policies,
-user_roles, api_keys, service_accounts, `org_quotas` (nullable override, NULL =
-default; request window cố định minute/5h/UTC-day), refresh_tokens, workflows,
+user_roles, api_keys, service_accounts, `org_quotas` (nullable override cho
+ai/inference/workflow/base/ocs/faststore, NULL = default; request window cố định
+minute/5h/UTC-day và OCS `storage_quota_bytes`), refresh_tokens, workflows,
 usage_events, audit_log.
 
 **Quy tắc:**
@@ -182,7 +184,8 @@ usage_events, audit_log.
 (fallback `VALKEY_URL`/`REDIS_URL`), `AI_QUOTA_REQUESTS_PER_MIN` (30),
 `INFERENCE_QUOTA_REQUESTS_PER_MIN` (10), `INFERENCE_QUOTA_REQUESTS_PER_5H` (100), `INFERENCE_QUOTA_REQUESTS_PER_DAY` (200), `WORKFLOW_QUOTA_REQUESTS_PER_MIN` (120),
 `*_QUOTA_REQUESTS_PER_5H` (minute × 300), `*_QUOTA_REQUESTS_PER_DAY`
-(minute × 1440) cho AI/Workflow, `AI_QUOTA_TOKENS_PER_DAY`,
+(minute × 1440) cho AI/Workflow/Base/OCS/Faststore,
+`STORAGE_TENANT_QUOTA_BYTES` (5 GiB), `AI_QUOTA_TOKENS_PER_DAY`,
 `INFERENCE_QUOTA_TOKENS_PER_DAY` (1M),
 `WORKFLOW_QUOTA_EXECUTIONS_PER_HOUR` (1000), `WORKFLOW_QUOTA_CONCURRENT` (10).
 

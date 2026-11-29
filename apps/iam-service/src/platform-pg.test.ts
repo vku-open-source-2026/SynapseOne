@@ -30,7 +30,7 @@ import { createApiKeyRecord, rotateApiKey, verifyApiKey, findApiKeyById, newRefr
 
 const enabled = process.env.IAM_TEST_DATABASE_URL === '1' && !!process.env.DATABASE_URL;
 const savedQuotaEnv: Record<string, string | undefined> = {};
-for (const key of ['INFERENCE_QUOTA_REQUESTS_PER_MIN', 'INFERENCE_QUOTA_REQUESTS_PER_5H', 'INFERENCE_QUOTA_REQUESTS_PER_DAY', 'INFERENCE_RATE_LIMIT_PER_MIN']) {
+for (const key of ['INFERENCE_QUOTA_REQUESTS_PER_MIN', 'INFERENCE_QUOTA_REQUESTS_PER_5H', 'INFERENCE_QUOTA_REQUESTS_PER_DAY', 'INFERENCE_RATE_LIMIT_PER_MIN', 'OCS_QUOTA_REQUESTS_PER_MIN', 'OCS_QUOTA_REQUESTS_PER_5H', 'OCS_QUOTA_REQUESTS_PER_DAY', 'STORAGE_TENANT_QUOTA_BYTES']) {
   savedQuotaEnv[key] = process.env[key];
   delete process.env[key];
 }
@@ -70,7 +70,11 @@ describe('platform owner guards on PostgreSQL', { skip: !enabled }, () => {
     `);
     assert.equal(rotatedColumn.rows.length, 1, 'api_keys.rotated_at exists');
     const journal = await db.execute(sql`select count(*)::int as n from drizzle.__drizzle_migrations_iam`);
-    assert.ok(Number(journal.rows[0].n) >= 22, 'IAM migration journal includes the first-login password migration');
+    assert.ok(Number(journal.rows[0].n) >= 23, 'IAM migration journal includes the current migration sequence');
+    const storageMigration = await db.execute(sql`
+      select created_at from drizzle.__drizzle_migrations_iam where created_at = 1798001000010
+    `);
+    assert.equal(storageMigration.rows.length, 1, 'IAM migration journal includes the OCS storage quota migration');
 
     const suffix = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
     const baseline = await countActivePlatformOwners();
@@ -156,6 +160,43 @@ describe('platform owner guards on PostgreSQL', { skip: !enabled }, () => {
     assert.equal(page.items[0].requests_per_5h, null);
     assert.equal((await listAllQuotas({ q: 'no-such-quota-org' })).total, 0);
     assert.equal(await deleteOrgQuota(org.id, 'ai'), true);
+  });
+
+  it('persists nullable OCS storage bytes as bigint and preserves sparse request updates', async () => {
+    const db = getDb()!;
+    const column = await db.execute(sql`
+      select data_type, is_nullable from information_schema.columns
+      where table_schema = 'public' and table_name = 'org_quotas' and column_name = 'storage_quota_bytes'
+    `);
+    assert.equal(column.rows.length, 1);
+    assert.equal(column.rows[0].data_type, 'bigint');
+    assert.equal(column.rows[0].is_nullable, 'YES');
+
+    const org = await createOrganization(`ocs-quota-pg-${Date.now()}`, 'OCS Quota PG QA');
+    await upsertOrgQuota(org.id, 'ocs', {
+      requestsPerMin: 11,
+      storageQuotaBytes: 1024 ** 4,
+      unlimited: true,
+    }, 'pg-test');
+    const sparse = await upsertOrgQuota(org.id, 'ocs', { requestsPerDay: 22 }, 'pg-test');
+    assert.equal(sparse.storage_quota_bytes, 1024 ** 4);
+    assert.equal(sparse.requests_per_min, 11);
+    assert.equal(sparse.unlimited, true);
+    const effective = await getEffectiveQuota(org.id, 'ocs');
+    assert.equal(effective.storageQuotaBytes, 1024 ** 4);
+    assert.equal(effective.requestsPerDay, 22);
+    assert.equal(effective.overrides.storageQuotaBytes, true);
+    assert.equal(effective.unlimited, true);
+    const page = await listAllQuotas({ service: 'ocs', q: org.id, limit: 1, offset: 0 });
+    assert.equal(page.items[0].storage_quota_bytes, 1024 ** 4);
+
+    await upsertOrgQuota(org.id, 'ocs', { storageQuotaBytes: null, unlimited: false }, 'pg-test');
+    const inherited = await getEffectiveQuota(org.id, 'ocs');
+    assert.equal(inherited.storageQuotaBytes, 5 * 1024 ** 3);
+    assert.equal(inherited.overrides.storageQuotaBytes, false);
+    assert.equal(inherited.requestsPerMin, 11);
+    assert.equal(inherited.unlimited, false);
+    await deleteOrgQuota(org.id, 'ocs');
   });
 
   it('preserves concurrent partial quota updates without restoring stale fields', async () => {

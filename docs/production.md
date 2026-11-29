@@ -59,6 +59,7 @@ Use when taking SynapseOne off your laptop. Every item already has a mechanism â
       rate limits use `X-Forwarded-For` rather than the edge container IP.
       `TRUST_PROXY=true` is rejected (spoofable). The edge must strip inbound XFF.
 - [ ] `INFERENCE_QUOTA_REQUESTS_PER_MIN`, `INFERENCE_QUOTA_REQUESTS_PER_5H`, and `INFERENCE_QUOTA_REQUESTS_PER_DAY` set the per-tenant inference request defaults (10/min, 100/5h, 200/day; legacy `INFERENCE_RATE_LIMIT_PER_MIN` remains a fallback). Exceeding a window returns `429` + `Retry-After`; an organization/service override can explicitly set `unlimited: true` to bypass all quota windows and token limits.
+- [ ] `BASE_QUOTA_*`, `OCS_QUOTA_*` and `FASTSTORE_QUOTA_*` default to 120 requests/minute, 36,000/5h and 172,800/day. IAM and gateway receive the same `STORAGE_TENANT_QUOTA_BYTES` fallback as OCS; OCS uses `IAM_SERVICE_URL` plus `OCS_QUOTA_CACHE_MS` to enforce per-org `storageQuotaBytes` and `unlimited`.
 - [ ] For the unlimited/sparse quota API rollout, apply the IAM migration and deploy
       the new IAM first; drain old IAM replicas before deploying the new Console.
       Older IAM treats omitted numeric fields as `null` and does not accept an

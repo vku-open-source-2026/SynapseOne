@@ -490,6 +490,101 @@ describe('API-key owner propagation (real upstream)', () => {
   });
 });
 
+describe('data service quotas', () => {
+  it('meters Base/Search and Faststore independently while unlimited OCS bypasses requests', async () => {
+    const http = await import('node:http');
+    const counts = new Map<string, number>();
+    let checkHits = 0;
+    const iam = http.createServer((req, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/v1/keys/verify') {
+        res.end(JSON.stringify({ valid: true, account_id: 'a1', org_id: 'o1', scopes: ['*'] }));
+        return;
+      }
+      if (req.url?.startsWith('/internal/quotas?')) {
+        const service = new URL(req.url, 'http://localhost').searchParams.get('service') || '';
+        res.end(JSON.stringify({
+          service, orgId: 'o1', overridden: true,
+          requestsPerMin: service === 'base' ? 2 : 1,
+          requestsPer5h: 10, requestsPerDay: 100,
+          tokensPerDay: null, executionsPerHour: null, concurrentExecutions: null,
+          storageQuotaBytes: service === 'ocs' ? 1024 ** 4 : null,
+          unlimited: service === 'ocs',
+        }));
+        return;
+      }
+      if (req.url === '/internal/quota/check') {
+        let body = '';
+        req.on('data', (chunk) => { body += chunk; });
+        req.on('end', () => {
+          checkHits++;
+          const input = JSON.parse(body);
+          const count = (counts.get(input.service) || 0) + 1;
+          counts.set(input.service, count);
+          res.end(JSON.stringify({
+            allowed: count <= input.limits.minute, window: 'minute', count,
+            limit: input.limits.minute, retryAfterSeconds: count <= input.limits.minute ? 0 : 60,
+          }));
+        });
+        return;
+      }
+      res.statusCode = 500;
+      res.end(JSON.stringify({ error: 'unexpected_iam_call' }));
+    });
+    const upstream = http.createServer((_req, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise<void>((resolve) => iam.listen(0, '127.0.0.1', resolve));
+    await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+    const port = (s: any) => (typeof s.address() === 'object' ? s.address().port : 0);
+    const prev = {
+      IAM_SERVICE_URL: process.env.IAM_SERVICE_URL,
+      BASE_SERVICE_URL: process.env.BASE_SERVICE_URL,
+      OCS_SERVICE_URL: process.env.OCS_SERVICE_URL,
+      STORAGE_SERVICE_URL: process.env.STORAGE_SERVICE_URL,
+      FASTSTORE_SERVICE_URL: process.env.FASTSTORE_SERVICE_URL,
+    };
+    process.env.IAM_SERVICE_URL = `http://127.0.0.1:${port(iam)}`;
+    process.env.BASE_SERVICE_URL = `http://127.0.0.1:${port(upstream)}`;
+    process.env.OCS_SERVICE_URL = `http://127.0.0.1:${port(upstream)}`;
+    process.env.STORAGE_SERVICE_URL = `http://127.0.0.1:${port(upstream)}`;
+    process.env.FASTSTORE_SERVICE_URL = `http://127.0.0.1:${port(upstream)}`;
+    const app = createApp();
+    const gw = await new Promise<Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const base = `http://127.0.0.1:${port(gw)}`;
+    const hit = (path: string) => fetch(`${base}${path}`, { headers: { 'X-API-Key': 'k' } });
+    try {
+      assert.equal((await hit('/v1/base/collections')).status, 200);
+      assert.equal((await hit('/v1/search')).status, 200);
+      const baseLimited = await hit('/v1/base/collections');
+      assert.equal(baseLimited.status, 429);
+      assert.equal((await baseLimited.json()).service, 'base');
+
+      for (const path of ['/v1/ocs/buckets', '/v1/ocs/buckets', '/v1/storage/objects']) {
+        assert.equal((await hit(path)).status, 200, `unlimited OCS request: ${path}`);
+      }
+      assert.equal(counts.has('ocs'), false, 'unlimited OCS must not consume shared request windows');
+
+      assert.equal((await hit('/v1/faststore/keys')).status, 200);
+      const faststoreLimited = await hit('/v1/faststore/keys');
+      assert.equal(faststoreLimited.status, 429);
+      assert.equal((await faststoreLimited.json()).service, 'faststore');
+      assert.ok(checkHits >= 5);
+    } finally {
+      await new Promise<void>((resolve) => gw.close(() => resolve()));
+      await new Promise<void>((resolve) => iam.close(() => resolve()));
+      await new Promise<void>((resolve) => upstream.close(() => resolve()));
+      for (const [k, v] of Object.entries(prev)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+});
+
 describe('inference quota (#26)', () => {
   it('bypasses request and token budgets for an unlimited IAM override', async () => {
     const http = await import('node:http');
