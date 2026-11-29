@@ -21,7 +21,7 @@ import {
   listRoles, listPolicies, logAudit, listAudit, queryAudit, countAudit, queryAuditRead, countAuditRead, purgeAudit,
   getRoleById, getPolicyById, getAccountById, accountsForUser, getOrgById,
   policiesForRole, rolesForUser, ensureTables,
-  setUserPassword, markEmailVerified, storeOneTimeToken, consumeOneTimeToken,
+  setUserPassword, setUserMustChangePassword, markEmailVerified, storeOneTimeToken, consumeOneTimeToken,
   setUserActive, updateUserProfile, publicUser, bumpAuthVersion,
   setOrgAdmin, orgHasAdmin, assignRoleToServiceAccount, unassignRoleFromServiceAccount, rolesForServiceAccount,
   countActiveOrgAdmins, setOrgAdminGuarded, setUserActiveGuarded, pingDb,
@@ -298,9 +298,13 @@ async function resolveCallerUser(req: express.Request, trustStamped: boolean): P
   return null;
 }
 
+function isUserSessionClaims(claims: any): boolean {
+  return !claims?.kind || claims.kind === 'user';
+}
+
 /** A user JWT must still map to an active account. Disabling or deleting a
  *  user must invalidate existing access tokens before their natural expiry. */
-async function claimsUserStatus(claims: any): Promise<'ok' | 'inactive' | 'revoked' | 'org_suspended'> {
+async function claimsUserStatus(claims: any): Promise<'ok' | 'inactive' | 'revoked' | 'org_suspended' | 'password_change_required'> {
   if (!claims) return 'revoked';
   if (claims.kind === 'service-account') {
     const sa = await getServiceAccount(String(claims.sub || ''));
@@ -315,11 +319,18 @@ async function claimsUserStatus(claims: any): Promise<'ok' | 'inactive' | 'revok
   const org = await getOrgById(user.org_id);
   if (org && org.status === 'suspended') return 'org_suspended';
   // Credential epoch: logout-all/disable/MFA-reset bumps users.auth_version.
-  return Number(claims.ver || 0) === Number(user.auth_version || 0) ? 'ok' : 'revoked';
+  if (Number(claims.ver || 0) !== Number(user.auth_version || 0)) return 'revoked';
+  if (isUserSessionClaims(claims) && claims.pcr === true) return 'password_change_required';
+  return 'ok';
 }
 
 function orgSuspendedResponse(res: express.Response): express.Response {
   return res.status(403).json({ error: 'org_suspended', message: 'This organization is suspended. Contact a platform administrator.' });
+}
+
+function passwordChangeRequiredResponse(res: express.Response): express.Response {
+  noStore(res);
+  return res.status(403).json({ error: 'password_change_required', message: 'Change your initial password before using protected APIs.' });
 }
 
 /** Machine credentials stay account-bound; only human login JWTs get the
@@ -770,11 +781,18 @@ async function auditPlatformDenied(
   }
 }
 
-/** Issue a one-time activation code for a passwordless invited account. */
+/** Issue a one-time activation code for a passwordless invited account. The
+ * requirement and token are written together; callers may join this transaction. */
 async function issueInvite(user: User): Promise<string | null> {
   if (user.password_hash) return null;
   const token = newOneTimeToken('invite');
-  await storeOneTimeToken(user.id, token.hash, 'invite', inviteTokenExpiry());
+  await withTransaction(async () => {
+    if (!(await setUserMustChangePassword(user.id, true))) {
+      throw Object.assign(new Error('user_not_found'), { status: 404 });
+    }
+    await storeOneTimeToken(user.id, token.hash, 'invite', inviteTokenExpiry());
+  });
+  user.must_change_password = true;
   return token.value;
 }
 
@@ -868,23 +886,25 @@ export function exposesLifecycleTokens(): boolean {
 
 /** Issue an access+refresh pair for a user (login/register/refresh). */
 async function issueSession(
-  user: { id: string; email: string; org_id: string; auth_version?: number; is_org_admin?: boolean },
-  options: { amr?: string[]; authTime?: number } = {},
-): Promise<{ accessToken: string; expiresIn: number; refreshToken: string; user: unknown }> {
+  user: { id: string; email: string; org_id: string; password_hash?: string; must_change_password?: boolean; auth_version?: number; is_org_admin?: boolean },
+  options: { amr?: string[]; authTime?: number; mustChangePassword?: boolean } = {},
+): Promise<{ accessToken: string; expiresIn: number; refreshToken: string; mustChangePassword: boolean; user: unknown }> {
   const roles = await rolesForUser(user.id).then((rows) => rows.map((r) => r.slug).slice(0, 50)).catch(() => []);
+  const mustChangePassword = options.mustChangePassword ?? (!!user.password_hash && user.must_change_password === true);
   const { token, expiresIn } = signAccess({
     sub: user.id,
     email: user.email,
     org: user.org_id,
     ver: Number(user.auth_version) || 0,
+    pcr: mustChangePassword,
     adm: user.is_org_admin === true,
     ...(roles.length ? { roles } : {}),
     ...(options.amr && options.amr.length ? { amr: options.amr } : {}),
     ...(options.authTime ? { auth_time: options.authTime } : {}),
   });
   const rt = newRefreshToken();
-  await storeRefresh(user.id, rt.hash, refreshExpiry());
-  return { accessToken: token, expiresIn, refreshToken: rt.value, user: publicUser(user as User) };
+  await storeRefresh(user.id, rt.hash, refreshExpiry(), mustChangePassword);
+  return { accessToken: token, expiresIn, refreshToken: rt.value, mustChangePassword, user: publicUser(user as User) };
 }
 
 function sendLocked(res: express.Response, seconds: number) {
@@ -1379,6 +1399,7 @@ async function auditMutation(req: express.Request, action: string, resource: str
           const state = await claimsUserStatus(claims);
           if (state !== 'ok') {
             if (state === 'org_suspended') return orgSuspendedResponse(res);
+            if (state === 'password_change_required') return passwordChangeRequiredResponse(res);
             return res.status(401).json(state === 'revoked'
               ? { error: 'token_revoked', message: 'This session was revoked. Sign in again.' }
               : { error: 'account_deactivated', message: 'This account has been deactivated.' });
@@ -1404,6 +1425,7 @@ async function auditMutation(req: express.Request, action: string, resource: str
         const state = await claimsUserStatus(claims);
         if (state !== 'ok') {
           if (state === 'org_suspended') return orgSuspendedResponse(res);
+          if (state === 'password_change_required') return passwordChangeRequiredResponse(res);
           return res.status(401).json(state === 'revoked'
             ? { error: 'token_revoked', message: 'This session was revoked. Sign in again.' }
             : { error: 'account_deactivated', message: 'This account has been deactivated.' });
@@ -1630,7 +1652,7 @@ async function auditMutation(req: express.Request, action: string, resource: str
             if (left > 0) return sendLocked(res, left);
             return sendMfaChallenge(res, user.id, 'oidc');
           }
-          const session = await sessionWithContexts(await issueSession(user), user);
+          const session = await sessionWithContexts(await issueSession(user, { mustChangePassword: false }), user);
           await logAudit({
             actor_type: 'user', actor_id: user.id, action: 'iam:auth:login', resource: `user:${user.id}`,
             decision: true, context: { org: user.org_id, method: 'oidc', provider: oidcSettings().provider },
@@ -1671,7 +1693,7 @@ async function auditMutation(req: express.Request, action: string, resource: str
       const demoOrg = await getOrgById(user.org_id);
       if (demoOrg && demoOrg.status === 'suspended') return orgSuspendedResponse(res);
       if (isGlobalMfaEnabled() && await mfaEnabled(user.id)) return sendMfaChallenge(res, user.id, 'oidc');
-      const session = await sessionWithContexts(await issueSession(user), user);
+      const session = await sessionWithContexts(await issueSession(user, { mustChangePassword: false }), user);
       noStore(res);
       res.json(session);
     } catch (e: any) {
@@ -1766,11 +1788,18 @@ async function auditMutation(req: express.Request, action: string, resource: str
     const email = String(b.userName || b.emails?.[0]?.value || '').trim().toLowerCase();
     if (!validScimEmail(email)) return scimError(res, 400, 'userName must be an email', 'invalidValue');
     if (await findUserByOrgEmail(token.orgId, email)) return scimError(res, 409, 'user already exists', 'uniqueness');
-    const user = await upsertUser(token.orgId, email, sanitizeName(b.displayName || b.name?.formatted || email), b.externalId ? String(b.externalId).slice(0, 256) : undefined);
-    if (b.externalId) await updateUserProfile(user.id, { externalSub: String(b.externalId).slice(0, 256) });
-    if (b.active === false) await setUserActive(user.id, false);
-    const fresh = await getUserById(user.id);
-    await auditMutation(req, 'iam:scim:user:create', `user:${user.id}`, { org: token.orgId, email, tokenId: token.id });
+    const { user, fresh } = await withTransaction(async () => {
+      const created = await upsertUser(token.orgId, email, sanitizeName(b.displayName || b.name?.formatted || email), b.externalId ? String(b.externalId).slice(0, 256) : undefined);
+      if (!(await setUserMustChangePassword(created.id, true))) {
+        throw Object.assign(new Error('user_not_found'), { status: 404 });
+      }
+      created.must_change_password = true;
+      if (b.externalId) await updateUserProfile(created.id, { externalSub: String(b.externalId).slice(0, 256) });
+      if (b.active === false) await setUserActive(created.id, false);
+      const current = await getUserById(created.id);
+      await auditMutation(req, 'iam:scim:user:create', `user:${created.id}`, { org: token.orgId, email, tokenId: token.id });
+      return { user: created, fresh: current };
+    });
     res.status(201).setHeader('location', `/scim/v2/Users/${user.id}`);
     res.json(await scimUserView(fresh || user, token.orgId));
   });
@@ -2128,7 +2157,7 @@ async function auditMutation(req: express.Request, action: string, resource: str
       if (left > 0) return sendLocked(res, left);
       return sendMfaChallenge(res, user.id, 'dev');
     }
-    const session = await sessionWithContexts(await issueSession(user), user);
+    const session = await sessionWithContexts(await issueSession(user, { mustChangePassword: false }), user);
     noStore(res);
     res.json(session);
   });
@@ -2169,6 +2198,7 @@ async function auditMutation(req: express.Request, action: string, resource: str
     const session = await sessionWithContexts(await issueSession(user, {
       amr: ['pwd', result.method === 'recovery' ? 'recovery' : 'totp'],
       authTime: Math.floor(Date.now() / 1000),
+      ...(['oidc', 'dev'].includes(challenge.amr[0]) ? { mustChangePassword: false } : {}),
     }), user);
     await logAudit({
       actor_type: 'user', actor_id: user.id, action: 'iam:auth:login', resource: `org:${user.org_id}`,
@@ -2323,9 +2353,10 @@ async function auditMutation(req: express.Request, action: string, resource: str
     }
     const user = await bootstrapOrgAdmin(await upsertUser(org.id, email, displayName || email));
     await setUserPassword(user.id, await hashPassword(password));
+    const fresh = (await getUserById(user.id)) || user;
     const verify = newOneTimeToken('verify');
     await storeOneTimeToken(user.id, verify.hash, 'verify', verifyTokenExpiry());
-    const session = await sessionWithContexts(await issueSession(user), user);
+    const session = await sessionWithContexts(await issueSession(fresh), fresh);
     await logAudit({
       actor_type: 'user', actor_id: user.id, action: 'iam:user:register', resource: `org:${org.id}`,
       decision: true, context: { org: org.id, email },
@@ -2333,7 +2364,7 @@ async function auditMutation(req: express.Request, action: string, resource: str
     noStore(res);
     res.status(201).json({
       ...session,
-      user: { ...publicUser(user), email_verified: false },
+      user: { ...publicUser(fresh), email_verified: false },
       ...(exposesLifecycleTokens() ? { emailVerificationToken: verify.value } : {}),
     });
   });
@@ -2362,7 +2393,7 @@ async function auditMutation(req: express.Request, action: string, resource: str
     if (user.password_hash) return res.status(409).json({ error: 'account_exists', message: 'This account already has a password.' });
     const policyErr = passwordPolicyError(parsed.data.password, user.email);
     if (policyErr) return res.status(400).json({ error: 'weak_password', message: policyErr });
-    await setUserPassword(user.id, await hashPassword(parsed.data.password));
+    await setUserPassword(user.id, await hashPassword(parsed.data.password), { mustChangePassword: true });
     if (parsed.data.displayName) await updateUserProfile(user.id, { displayName: sanitizeName(parsed.data.displayName) });
     const fresh = (await getUserById(user.id)) || user;
     const session = await sessionWithContexts(await issueSession(fresh), fresh);
@@ -2399,6 +2430,9 @@ async function auditMutation(req: express.Request, action: string, resource: str
     }
     const policyErr = passwordPolicyError(parsed.data.newPassword, user.email);
     if (policyErr) return res.status(400).json({ error: 'weak_password', message: policyErr });
+    if (parsed.data.newPassword === parsed.data.currentPassword) {
+      return res.status(400).json({ error: 'password_unchanged', message: 'The new password must be different from the current password.' });
+    }
     await setUserPassword(user.id, await hashPassword(parsed.data.newPassword));
     const revoked = await revokeAllRefresh(user.id);
     const revokedKeys = await revokeApiKeysForUser(user.id);
@@ -2407,7 +2441,7 @@ async function auditMutation(req: express.Request, action: string, resource: str
       decision: true, context: { org: user.org_id, revokedSessions: revoked, revokedApiKeys: revokedKeys },
     }).catch(() => undefined);
     noStore(res);
-    res.json({ ok: true, revokedSessions: revoked, revokedApiKeys: revokedKeys });
+    res.json({ ok: true, revokedSessions: revoked, revokedApiKeys: revokedKeys, mustChangePassword: false });
   });
 
   app.post('/v1/auth/password/forgot', async (req, res) => {
@@ -2451,6 +2485,9 @@ async function auditMutation(req: express.Request, action: string, resource: str
     if (!user) return res.status(400).json({ error: 'invalid_reset_token' });
     const policyErr = passwordPolicyError(parsed.data.newPassword, user.email);
     if (policyErr) return res.status(400).json({ error: 'weak_password', message: policyErr });
+    if (user.password_hash && await verifyPassword(parsed.data.newPassword, user.password_hash)) {
+      return res.status(400).json({ error: 'password_unchanged', message: 'The new password must be different from the current password.' });
+    }
     await setUserPassword(user.id, await hashPassword(parsed.data.newPassword));
     const revoked = await revokeAllRefresh(user.id);
     const revokedKeys = await revokeApiKeysForUser(user.id);
@@ -2459,7 +2496,7 @@ async function auditMutation(req: express.Request, action: string, resource: str
       decision: true, context: { org: user.org_id, revokedSessions: revoked, revokedApiKeys: revokedKeys },
     }).catch(() => undefined);
     noStore(res);
-    res.json({ ok: true, revokedSessions: revoked, revokedApiKeys: revokedKeys });
+    res.json({ ok: true, revokedSessions: revoked, revokedApiKeys: revokedKeys, mustChangePassword: false });
   });
 
   app.post('/v1/auth/email/verify', async (req, res) => {
@@ -2642,15 +2679,16 @@ async function auditMutation(req: express.Request, action: string, resource: str
     const org = await getOrgById(user.org_id);
     if (org && org.status === 'suspended') return orgSuspendedResponse(res);
     const rt = newRefreshToken();
-    await storeRefresh(rec.user_id, rt.hash, refreshExpiry());
+    await storeRefresh(rec.user_id, rt.hash, refreshExpiry(), rec.password_change_required);
     const roles = await rolesForUser(user.id).then((rows) => rows.map((r) => r.slug).slice(0, 50)).catch(() => []);
     const { token, expiresIn } = signAccess({
       sub: user.id, email: user.email, org: user.org_id, ver: Number(user.auth_version) || 0,
+      pcr: rec.password_change_required,
       adm: user.is_org_admin === true,
       ...(roles.length ? { roles } : {}),
     });
     noStore(res);
-    res.json({ accessToken: token, expiresIn, refreshToken: rt.value });
+    res.json({ accessToken: token, expiresIn, refreshToken: rt.value, mustChangePassword: rec.password_change_required });
   });
 
   // Logout: thu hồi refresh token.
@@ -2844,6 +2882,9 @@ async function auditMutation(req: express.Request, action: string, resource: str
           const verifyOrg = await getOrgById(user.org_id);
           if (verifyOrg && verifyOrg.status === 'suspended') {
             return res.status(403).json({ valid: false, error: 'org_suspended', message: 'This organization is suspended.' });
+          }
+          if (isUserSessionClaims(decoded) && decoded.pcr === true) {
+            return res.status(403).json({ valid: false, error: 'password_change_required', message: 'Change your initial password before using protected APIs.' });
           }
         } else if (decoded.kind === 'service-account') {
           const sa = await getServiceAccount(String(decoded.sub || ''));
@@ -4376,6 +4417,10 @@ async function auditMutation(req: express.Request, action: string, resource: str
     if (Number(claims.ver || 0) !== Number(user.auth_version || 0)) {
       await auditPlatformDenied(req, user.id, user.org_id, 'platform:session:exchange', 'session_revoked');
       return res.status(401).json({ error: 'token_revoked', message: 'This session was revoked. Sign in again.' });
+    }
+    if (isUserSessionClaims(claims) && claims.pcr === true) {
+      await auditPlatformDenied(req, user.id, user.org_id, 'platform:session:exchange', 'password_change_required');
+      return passwordChangeRequiredResponse(res);
     }
     // Platform privileges are bound to the caller's own user row. A tenant row
     // that merely shares the platform account's email can never exchange into
@@ -5911,13 +5956,14 @@ async function auditMutation(req: express.Request, action: string, resource: str
     const user = await upsertUser(org.id, parsed.data.email, parsed.data.displayName ? sanitizeName(parsed.data.displayName) : undefined);
     if (user.active === false) await setUserActive(user.id, true);
     const admin = await grantPlatformAdmin({ userId: user.id, role: 'owner', grantedBy: user.id, reason: 'initial bootstrap' });
-    const inviteToken = await issueInvite((await getUserById(user.id)) || user);
+    const invited = (await getUserById(user.id)) || user;
+    const inviteToken = await issueInvite(invited);
     await writeAuditStrict({
       actor_type: 'platform-bootstrap', actor_id: 'bootstrap', action: 'platform:bootstrap', resource: 'platform',
       decision: true, org_id: org.id, context: { platformAdmin: true, targetUserId: user.id, email: user.email },
     });
     noStore(res);
-    res.status(201).json({ organization: org, user: publicUser(user), admin, inviteToken });
+    res.status(201).json({ organization: org, user: publicUser(invited), admin, inviteToken });
   });
 
   // Break-glass recovery for a platform administrator who lost their second

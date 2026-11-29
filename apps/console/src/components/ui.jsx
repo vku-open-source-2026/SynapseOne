@@ -219,6 +219,22 @@ const ERROR_COPY = {
     title: 'Phiên đăng nhập không hợp lệ',
     message: 'Token đã hết hạn hoặc không hợp lệ. Đăng nhập lại để tiếp tục.',
   },
+  password_change_required: {
+    title: 'Bắt buộc đổi mật khẩu',
+    message: 'Bạn phải đổi mật khẩu tạm thời trước khi sử dụng các tài nguyên được bảo vệ.',
+  },
+  weak_password: {
+    title: 'Mật khẩu chưa đạt yêu cầu',
+    message: 'Mật khẩu mới phải có ít nhất 12 ký tự và không được trùng với email.',
+  },
+  password_unchanged: {
+    title: 'Mật khẩu mới chưa thay đổi',
+    message: 'Mật khẩu mới phải khác mật khẩu hiện tại.',
+  },
+  invalid_credentials: {
+    title: 'Mật khẩu hiện tại không đúng',
+    message: 'Kiểm tra lại mật khẩu hiện tại rồi thử lại.',
+  },
   forbidden: {
     title: 'Không có quyền truy cập',
     message: 'Tài khoản hiện tại không được phép truy cập tài nguyên này.',

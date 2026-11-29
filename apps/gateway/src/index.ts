@@ -425,7 +425,11 @@ function authMiddleware(mode: RouteRule['auth']) {
           if (validation.rejection) {
             const rejected = validation.rejection;
             (req as any).synapseoneError = rejected.error;
-            return res.status(rejected.status).json({ error: rejected.error, message: rejected.error === 'iam_unavailable' ? 'IAM session check unavailable' : rejected.error === 'org_suspended' ? 'This organization is suspended.' : 'This session was revoked. Sign in again.' });
+            const message = rejected.error === 'iam_unavailable' ? 'IAM session check unavailable'
+              : rejected.error === 'org_suspended' ? 'This organization is suspended.'
+                : rejected.error === 'password_change_required' ? 'Change your password before continuing.'
+                  : 'This session was revoked. Sign in again.';
+            return res.status(rejected.status).json({ error: rejected.error, message });
           }
           (req as any).principal = {
             type: 'jwt',

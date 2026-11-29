@@ -11,7 +11,7 @@ import { api, baseUrl } from '../lib/api.js';
 import { Btn, Err, Field, Input } from '../components/ui.jsx';
 import SiteToggles from '../components/SiteToggles.jsx';
 import { useI18n } from '../lib/i18n-context.js';
-import { landingPath } from '../lib/auth-routing.js';
+import { landingPath, requiresPasswordChange } from '../lib/auth-routing.js';
 
 export default function Login() {
   const location = useLocation();
@@ -51,7 +51,7 @@ export default function Login() {
     return () => { alive = false; };
   }, []);
 
-  if (auth) return <Navigate to={landingPath(auth.currentContext, undefined, auth.preferredContext)} replace />;
+  if (auth) return <Navigate to={requiresPasswordChange(auth, '/login') ? '/change-password' : landingPath(auth.currentContext, undefined, auth.preferredContext)} replace />;
 
   const orgSlug = org.trim().toLowerCase();
   const ssoAvailable = sso ? (sso.ssoAvailable ?? sso.issuerPublic) !== false : null;
@@ -91,7 +91,7 @@ export default function Login() {
         }
         setOrgError('');
         const result = await login(email, orgSlug, password);
-        nav(landingPath(result?.currentContext, location.state?.from, result?.preferredContext), { replace: true });
+        nav(result?.mustChangePassword ? '/change-password' : landingPath(result?.currentContext, location.state?.from, result?.preferredContext), { replace: true });
       }
       else {
         if (!apiKey) throw new Error(t.enterKey);
@@ -116,7 +116,7 @@ export default function Login() {
     try {
       const code = mfaCode.trim();
       const result = await completeMfa(mfa.token, useRecovery ? undefined : code, useRecovery ? code : undefined);
-      nav(landingPath(result?.currentContext, location.state?.from, result?.preferredContext), { replace: true });
+      nav(result?.mustChangePassword ? '/change-password' : landingPath(result?.currentContext, location.state?.from, result?.preferredContext), { replace: true });
     } catch (ex) {
       if (ex?.body?.error === 'invalid_mfa_token') setMfa(null);
       setErr(ex);
@@ -150,6 +150,11 @@ export default function Login() {
           ))}
         </div>
         <Err e={err} />
+        {location.state?.notice && (
+          <div role="status" className="mb-4 rounded-2xl border border-emerald-400/40 bg-emerald-50 p-3 text-sm text-emerald-700">
+            {location.state.notice}
+          </div>
+        )}
         {mfa ? (
           <form onSubmit={submitMfa}>
             <Field label={useRecovery ? t.recoveryCode : t.mfaCode}>

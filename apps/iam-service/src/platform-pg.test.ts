@@ -20,9 +20,13 @@ import {
   revokePlatformAdminGuarded,
   countActivePlatformOwners,
   getOrgBySlug,
+  getUserById,
+  setUserMustChangePassword,
+  setUserPassword,
 } from './db';
+import { hashPassword } from './passwords';
 import { upsertOrgQuota, getEffectiveQuota, listAllQuotas, deleteOrgQuota } from './quotas';
-import { createApiKeyRecord, rotateApiKey, verifyApiKey, findApiKeyById } from './tokens';
+import { createApiKeyRecord, rotateApiKey, verifyApiKey, findApiKeyById, newRefreshToken, storeRefresh, consumeAndRevokeRefresh } from './tokens';
 
 const enabled = process.env.IAM_TEST_DATABASE_URL === '1' && !!process.env.DATABASE_URL;
 const savedQuotaEnv: Record<string, string | undefined> = {};
@@ -66,7 +70,7 @@ describe('platform owner guards on PostgreSQL', { skip: !enabled }, () => {
     `);
     assert.equal(rotatedColumn.rows.length, 1, 'api_keys.rotated_at exists');
     const journal = await db.execute(sql`select count(*)::int as n from drizzle.__drizzle_migrations_iam`);
-    assert.ok(Number(journal.rows[0].n) >= 18, 'IAM migration journal includes org quota windows and API-key rotation marker');
+    assert.ok(Number(journal.rows[0].n) >= 22, 'IAM migration journal includes the first-login password migration');
 
     const suffix = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
     const baseline = await countActivePlatformOwners();
@@ -84,6 +88,49 @@ describe('platform owner guards on PostgreSQL', { skip: !enabled }, () => {
     assert.equal(results.filter((result) => result.ok).length, 1);
     assert.equal(results.find((result) => !result.ok)?.reason, 'last_owner');
     assert.equal(await countActivePlatformOwners(), baseline + 1);
+  });
+
+  it('applies first-login columns with false defaults and preserves the lifecycle flag', async () => {
+    const db = getDb()!;
+    const columns = await db.execute(sql`
+      select table_name, column_name, is_nullable, column_default
+      from information_schema.columns
+      where table_schema = 'public'
+        and column_name in ('must_change_password', 'password_change_required')
+    `);
+    assert.equal(columns.rows.length, 2);
+    for (const row of columns.rows) {
+      assert.equal(row.is_nullable, 'NO', `${row.table_name}.${row.column_name} is NOT NULL`);
+      assert.equal(row.column_default, 'false', `${row.table_name}.${row.column_name} defaults to false`);
+    }
+
+    const org = await createOrganization(`first-login-pg-${Date.now()}`, 'First Login PG QA');
+    const user = await upsertUser(org.id, `first-login-${Date.now()}@example.test`);
+    assert.equal(user.must_change_password, false);
+    assert.equal(await setUserMustChangePassword(user.id, true), true);
+    assert.equal((await getUserById(user.id))?.must_change_password, true);
+    assert.equal((await getUserById(user.id))?.password_updated_at, undefined);
+
+    const initialAt = new Date(Date.now() - 60_000);
+    assert.equal(await setUserPassword(user.id, await hashPassword('InitialPassword!2345'), {
+      mustChangePassword: true,
+      passwordUpdatedAt: initialAt,
+    }), true);
+    const invited = await getUserById(user.id);
+    assert.equal(invited?.must_change_password, true);
+    assert.equal(invited?.password_updated_at, initialAt.toISOString());
+
+    assert.equal(await setUserPassword(user.id, await hashPassword('ChangedPassword!3456')), true);
+    const changed = await getUserById(user.id);
+    assert.equal(changed?.must_change_password, false);
+    assert.ok(Date.parse(changed!.password_updated_at!) > initialAt.getTime());
+
+    const required = newRefreshToken();
+    await storeRefresh(user.id, required.hash, new Date(Date.now() + 60_000), true);
+    assert.equal((await consumeAndRevokeRefresh(required.value))?.password_change_required, true);
+    const ordinary = newRefreshToken();
+    await storeRefresh(user.id, ordinary.hash, new Date(Date.now() + 60_000));
+    assert.equal((await consumeAndRevokeRefresh(ordinary.value))?.password_change_required, false);
   });
 
   it('persists nullable quota windows and paginates filtered overrides correctly', async () => {

@@ -148,6 +148,13 @@
       "when": 1798001000008,
       "tag": "0022_superb_sebastian_shaw",
       "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1798001000009,
+      "tag": "0023_first_login_password_change",
+      "breakpoints": true
     }
   ]
 }

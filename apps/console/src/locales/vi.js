@@ -286,6 +286,20 @@ export const vi = {
     savedCodes: 'Tôi đã lưu lại',
   },
 
+  passwordChange: {
+    title: 'Đổi mật khẩu',
+    requiredSub: 'Để bảo mật, bạn phải đổi mật khẩu tạm thời trước khi tiếp tục.',
+    optionalSub: 'Cập nhật mật khẩu cho tài khoản người dùng của bạn.',
+    current: 'Mật khẩu hiện tại',
+    next: 'Mật khẩu mới',
+    confirm: 'Xác nhận mật khẩu mới',
+    submit: 'Đổi mật khẩu',
+    requirement: 'Sử dụng ít nhất 12 ký tự.',
+    mismatch: 'Mật khẩu xác nhận không khớp.',
+    same: 'Mật khẩu mới phải khác mật khẩu hiện tại.',
+    success: 'Đã đổi mật khẩu. Hãy đăng nhập lại bằng mật khẩu mới.',
+  },
+
   platform: {
     title: 'Siêu quản trị nền tảng',
     openingSub: 'Đang mở phiên quản trị riêng biệt',

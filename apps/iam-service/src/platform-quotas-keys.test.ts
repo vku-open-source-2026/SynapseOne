@@ -14,7 +14,9 @@ import { base32Decode, totp, totpStep } from './mfa';
 import { queryAudit } from './db';
 
 const BOOTSTRAP = 'quotas-keys-bootstrap-secret';
+const OWNER_INITIAL_PASSWORD = 'QuotasOwnerInitial!2345';
 const OWNER_PASSWORD = 'QuotasOwner!2345';
+const TENANT_INITIAL_PASSWORD = 'QuotasTenantInitial!2345';
 const TENANT_PASSWORD = 'QuotasTenant!2345';
 const saved: Record<string, string | undefined> = {};
 
@@ -120,10 +122,15 @@ describe('platform api keys and quotas', () => {
 
             const accept = await call('POST', '/v1/auth/invite/accept', {
               token: bootJson.inviteToken,
-              password: OWNER_PASSWORD,
+              password: OWNER_INITIAL_PASSWORD,
               displayName: 'Quotas Owner',
             });
             assert.equal(accept.status, 201, JSON.stringify(accept.json));
+            const changed = await call('POST', '/v1/auth/password/change', {
+              currentPassword: OWNER_INITIAL_PASSWORD,
+              newPassword: OWNER_PASSWORD,
+            }, accept.json.accessToken);
+            assert.equal(changed.status, 200, JSON.stringify(changed.json));
 
             const login = await call('POST', '/v1/auth/login', {
               email: 'quotas-owner@test.local',
@@ -164,10 +171,15 @@ describe('platform api keys and quotas', () => {
 
             const tenantAccept = await call('POST', '/v1/auth/invite/accept', {
               token: org.json.inviteToken,
-              password: TENANT_PASSWORD,
+              password: TENANT_INITIAL_PASSWORD,
               displayName: 'Quotas Admin',
             });
             assert.equal(tenantAccept.status, 201, JSON.stringify(tenantAccept.json));
+            const tenantChanged = await call('POST', '/v1/auth/password/change', {
+              currentPassword: TENANT_INITIAL_PASSWORD,
+              newPassword: TENANT_PASSWORD,
+            }, tenantAccept.json.accessToken);
+            assert.equal(tenantChanged.status, 200, JSON.stringify(tenantChanged.json));
             const tenantLogin = await call('POST', '/v1/auth/login', {
               email: `quotas-admin-${tenantSlug}@test.local`,
               password: TENANT_PASSWORD,

@@ -172,6 +172,7 @@ fn step_up_claims() -> Value {
 enum VerifyMode {
     Ok,
     Revoked,
+    PasswordChangeRequired,
     Suspended,
     Down,
     Malformed,
@@ -430,6 +431,11 @@ async fn mock_verify(State(state): State<Arc<MockIamState>>) -> Response {
         VerifyMode::Revoked => (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "valid": false, "error": "token_revoked" })),
+        )
+            .into_response(),
+        VerifyMode::PasswordChangeRequired => (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "valid": false, "error": "password_change_required" })),
         )
             .into_response(),
         VerifyMode::Suspended => (
@@ -2457,6 +2463,20 @@ async fn jwt_auth_gate_and_principal_stamping() {
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["error"], "token_revoked");
     assert!(body["message"].as_str().unwrap().contains("revoked"));
+
+    // Mandatory password rotation is preserved as a distinct 403.
+    mock.set_verify(VerifyMode::PasswordChangeRequired);
+    let pending = user_token("tenant-user-pending", "org-1");
+    let response = client
+        .get(format!("{}/v1/orgs", gateway.base))
+        .header("authorization", format!("Bearer {pending}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 403);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"], "password_change_required");
+    assert!(body["message"].as_str().unwrap().contains("Change your password"));
 
     // IAM outage fails closed on protected routes.
     mock.set_verify(VerifyMode::Down);

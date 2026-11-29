@@ -43,7 +43,11 @@ function rotateOnce() {
     if (!rt) return Promise.resolve(null);
     refreshInflight = req('/v1/auth/refresh', { method: 'POST', body: { refreshToken: rt } })
       .then((rotated) => {
-        authStore.set({ token: rotated.accessToken, refreshToken: rotated.refreshToken });
+        authStore.set({
+          token: rotated.accessToken,
+          refreshToken: rotated.refreshToken,
+          ...(typeof rotated.mustChangePassword === 'boolean' ? { mustChangePassword: rotated.mustChangePassword } : {}),
+        });
         return rotated;
       })
       .catch(() => {
@@ -108,6 +112,9 @@ async function req(path, { method = 'GET', body, token, apiKey, _retried } = {})
     data = text ? JSON.parse(text) : null;
   } catch {
     data = text;
+  }
+  if (r.status === 403 && data?.error === 'password_change_required') {
+    authStore.set({ mustChangePassword: true });
   }
   if (!r.ok) throw new SynapseOneError(r.status, path, data);
   return data;
@@ -187,6 +194,7 @@ export const api = {
   logoutServer: (refreshToken) =>
     post('/v1/auth/logout', { refreshToken }).catch(() => ({ ok: false })),
   me: (a) => get('/v1/auth/me', a),
+  changePassword: (currentPassword, newPassword, a) => post('/v1/auth/password/change', { currentPassword, newPassword }, a),
   authContexts: (a) => get('/v1/auth/contexts', a),
   switchContext: (orgId, password, a) => post('/v1/auth/contexts/switch', { orgId, password }, a),
   orgs: (a) => get('/v1/orgs', a),

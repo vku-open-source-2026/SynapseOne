@@ -38,6 +38,7 @@ const ROUTES = [
   '/',
   '/login',
   '/register',
+  '/change-password',
   '/about',
   '/hackathon',
   '/oidc/callback',
@@ -89,6 +90,14 @@ const ROUTES = [
 const SESSIONS = {
   anon: null,
   key: { apiKey: 'synapseone_test' },
+  pendingPassword: {
+    token: 'synapseone_test',
+    refreshToken: 'synapseone_refresh',
+    user: { id: 'user-pending', email: 'pending@example.test' },
+    mustChangePassword: true,
+    contexts: [{ type: 'tenant', id: 'tenant:1', slug: 'tenant' }],
+    currentContext: { type: 'tenant', id: 'tenant:1', slug: 'tenant' },
+  },
 };
 
 const LEGACY_EDGE_REDIRECTS = new Set(['/admin/dns', '/admin/tunnel']);
@@ -120,6 +129,7 @@ const GUARDED = new Set([
   '/authorize',
   '/audit',
   '/security',
+  '/change-password',
   '/dns',
   '/tunnel',
   '/admin/overview',
@@ -154,8 +164,10 @@ for (const [label, session] of Object.entries(SESSIONS)) {
       // Anonymous hits on guarded routes render <Navigate> (empty in SSR) —
       // the client performs the redirect. Same for /login with a live session.
       // Everything else must produce HTML.
+      const pendingPassword = session?.mustChangePassword === true;
       const expectHtml = !LEGACY_EDGE_REDIRECTS.has(path)
         && (session || !GUARDED.has(path))
+        && !(pendingPassword && GUARDED.has(path) && path !== '/change-password')
         && !(session && path === '/login');
       if (expectHtml && (typeof html !== 'string' || html.length === 0)) throw new Error('empty render');
       console.log(`ok [${label}] ${path} (${html.length} chars)`);

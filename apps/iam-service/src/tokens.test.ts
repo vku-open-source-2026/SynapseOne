@@ -21,6 +21,10 @@ describe('access tokens', () => {
     const { token } = signAccess({ sub: 'u1' });
     assert.throws(() => verifyAccess(token + 'x'));
   });
+  it('roundtrips the first-login password-change claim', () => {
+    const { token } = signAccess({ sub: 'u1', pcr: true });
+    assert.equal(verifyAccess(token).pcr, true);
+  });
 });
 
 describe('refresh + api keys (memory)', () => {
@@ -32,6 +36,16 @@ describe('refresh + api keys (memory)', () => {
   });
   it('unknown refresh rejected', async () => {
     assert.equal(await consumeRefresh('synapseone_rt_bogus'), null);
+  });
+  it('stores and consumes the first-login password-change requirement', async () => {
+    const required = newRefreshToken();
+    await storeRefresh('u-pcr-required', required.hash, new Date(Date.now() + 60000), true);
+    assert.equal((await consumeRefresh(required.value))?.password_change_required, true);
+    assert.equal((await consumeAndRevokeRefresh(required.value))?.password_change_required, true);
+
+    const ordinary = newRefreshToken();
+    await storeRefresh('u-pcr-ordinary', ordinary.hash, new Date(Date.now() + 60000));
+    assert.equal((await consumeAndRevokeRefresh(ordinary.value))?.password_change_required, false);
   });
   it('expired refresh rejected', async () => {
     const rt = newRefreshToken();

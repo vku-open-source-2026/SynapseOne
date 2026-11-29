@@ -39,18 +39,20 @@ tenant. Platform calls without a tenant fail with `400 tenant_required`.
 
 ## Auth
 
-- `POST /v1/auth/login {email, password, orgSlug?}` → `{accessToken, refreshToken, user}`
+- `POST /v1/auth/login {email, password, orgSlug?}` → `{accessToken, refreshToken, user, mustChangePassword?}`
   (first-party email+password; works in production). Omitting `password` uses the
   passwordless dev path, which is disabled when `IAM_ALLOW_DEV_LOGIN=false`.
+  Invited/SCIM-provisioned local-password users receive `mustChangePassword: true`;
+  protected APIs return `403 password_change_required` until rotation succeeds.
 - `POST /v1/auth/register {email, password, orgSlug?, displayName?}` → token set (201).
   A brand-new org is self-service; joining an existing org requires an invitation
   (`403 org_membership_required` otherwise). Password policy: 12–128 chars.
-- `POST /v1/auth/invite/accept {token, password, displayName?}` → activate a one-time invited account and return a session
-- `POST /v1/auth/password/change {currentPassword, newPassword}` → `{ok, revokedSessions}`
+- `POST /v1/auth/invite/accept {token, password, displayName?}` → activate a one-time invited account and return a restricted session with `mustChangePassword: true`
+- `POST /v1/auth/password/change {currentPassword, newPassword}` → `{ok, revokedSessions, revokedApiKeys, mustChangePassword: false}`
 - `POST /v1/auth/password/forgot {email, orgSlug?}` → `202 {ok}` (no account enumeration;
   responses include `resetToken` only when the deployment opts in with
   `IAM_EXPOSE_LIFECYCLE_TOKENS=true` outside production)
-- `POST /v1/auth/password/reset {token, newPassword}` → `{ok, revokedSessions}`
+- `POST /v1/auth/password/reset {token, newPassword}` → `{ok, revokedSessions, revokedApiKeys, mustChangePassword: false}`
 - `POST /v1/auth/email/verify {token}` → `{ok, emailVerified}`
 - `POST /v1/auth/email/verify/request` (Bearer) → `{ok, emailVerificationToken?}`
 - `GET /v1/auth/sessions` (Bearer) → refresh-token sessions

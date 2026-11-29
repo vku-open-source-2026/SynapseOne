@@ -17,7 +17,7 @@ export default function Register() {
 
   // Once activation succeeds, the new auth state must not race the explicit
   // redirect. Offer MFA setup only on deployments where MFA is enabled.
-  if (auth && !activating) return <Navigate to="/dashboard" replace />;
+  if (auth && !activating) return <Navigate to={auth.mustChangePassword ? '/change-password' : '/dashboard'} replace />;
 
   const submit = async (e) => {
     e.preventDefault();
@@ -33,8 +33,8 @@ export default function Register() {
     setBusy(true);
     setActivating(true);
     try {
-      await acceptInvite(form.token.trim(), form.password, form.displayName.trim() || undefined);
-      nav(mfaEnabled() ? '/security' : '/dashboard', { replace: true });
+      const result = await acceptInvite(form.token.trim(), form.password, form.displayName.trim() || undefined);
+      nav(result?.mustChangePassword ? '/change-password' : mfaEnabled() ? '/security' : '/dashboard', { replace: true });
     } catch (ex) {
       setActivating(false);
       setErr(ex);

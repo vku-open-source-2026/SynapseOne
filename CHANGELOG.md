@@ -8,6 +8,13 @@ Format based on Keep a Changelog; versioning follows SemVer.
 ## [Unreleased]
 
 ### Added
+- **Mandatory first-login password rotation:** invited and SCIM-provisioned users
+  receive a restricted session until they replace the initial password. IAM and the
+  gateway enforce `403 password_change_required`; Console redirects to a dedicated
+  change-password page. OIDC and machine credentials remain exempt.
+- **Console theme synchronization:** light mode is now the default. Theme choice is
+  persisted in localStorage and bridged across same-origin tabs and the
+  `synapseone.space` / `cloud.synapseone.space` production origins.
 - **Inference quota controls:** global inference defaults are now 10 requests/minute,
   100 requests/5 hours and 200 requests/day. Platform admins can explicitly mark an
   organization/service override as unlimited; the gateway and workflow MCP bypass request, token and

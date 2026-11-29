@@ -14,8 +14,9 @@ import { generateKeyPairSync, createPublicKey, createHmac, createHash, randomByt
 import jwt from 'jsonwebtoken';
 import { createApp } from './index';
 import { __clearOidcCache, assertOidcConfig, isPublicHttpsUrl } from './oidc';
-import { getJwtSecret } from './tokens';
-import { createOrganization, upsertUser, ensureTables } from './db';
+import { getJwtSecret, verifyAccess } from './tokens';
+import { createOrganization, upsertUser, ensureTables, getUserById, setUserPassword } from './db';
+import { hashPassword } from './passwords';
 import { beginTotpEnrolment, enableTotp } from './mfa';
 
 let base = '';
@@ -214,6 +215,40 @@ describe('oidc authorization code flow (stub IdP)', () => {
         headers: { Authorization: `Bearer ${cb.data.accessToken}` },
       });
       assert.equal(me.status, 200);
+    } finally {
+      await stub.close();
+    }
+  });
+
+  it('keeps OIDC sessions exempt for a pending local-password user', async () => {
+    const slug = `sso-pending-${Date.now()}`;
+    const email = `pending-${Date.now()}@example.com`;
+    const org = await createOrganization(slug, 'Pending SSO User');
+    const user = await upsertUser(org.id, email, 'Pending SSO User');
+    await setUserPassword(user.id, await hashPassword('InitialPassword!2345'), { mustChangePassword: true });
+    const stub = await startStubIdp('RS256', { email });
+    try {
+      setIdp(stub.url);
+      const start = await begin(stub, slug);
+      const cb = await call('POST', '/v1/auth/oidc/callback', { code: 'opaque-code', state: start.data.state }, start.cookie);
+      assert.equal(cb.status, 200, JSON.stringify(cb.data));
+      assert.equal(cb.data.mustChangePassword, false);
+      assert.equal(verifyAccess(cb.data.accessToken).pcr, false);
+      assert.equal((await getUserById(user.id))?.must_change_password, true, 'OIDC must not clear the pending local-password flag');
+
+      const me = await fetch(`${base}/v1/orgs`, {
+        headers: { Authorization: `Bearer ${cb.data.accessToken}` },
+      });
+      assert.equal(me.status, 200);
+      const refreshed = await fetch(`${base}/v1/auth/refresh`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refreshToken: cb.data.refreshToken }),
+      });
+      assert.equal(refreshed.status, 200);
+      const refreshedBody: any = await refreshed.json();
+      assert.equal(refreshedBody.mustChangePassword, false);
+      assert.equal(verifyAccess(refreshedBody.accessToken).pcr, false);
     } finally {
       await stub.close();
     }

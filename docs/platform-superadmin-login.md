@@ -123,15 +123,16 @@ token is missing or invalid, the API returns
 
 ## Password rotation
 
-First-login forced password change is not implemented in this IAM version.
-Rotate the initial password immediately after the first sign-in.
+Invited and SCIM-provisioned users must change their initial password before
+using protected APIs. Login/activation returns `mustChangePassword: true`, the
+Console redirects to `/change-password`, and protected API calls return
+`403 password_change_required` until rotation succeeds. OIDC sessions and
+machine credentials are exempt.
 
-### Option A — API (recommended for this stack)
+### API
 
 ```bash
-# 1. Sign in (password + MFA) and keep the user access token.
-#    The token is returned by POST /v1/auth/mfa/verify.
-# 2. Change the password.
+# Sign in and keep the restricted user access token, then rotate the password.
 curl -sX POST http://127.0.0.1:48082/v1/auth/password/change \
   -H "Authorization: Bearer $USER_ACCESS_TOKEN" \
   -H 'Content-Type: application/json' \
@@ -139,10 +140,12 @@ curl -sX POST http://127.0.0.1:48082/v1/auth/password/change \
 ```
 
 Password policy: at least 12 characters, not equal to the email, and not one of
-the common password prefixes. Changing the password revokes all refresh
-sessions; the current access token remains valid until its short TTL expires.
+the common password prefixes. A successful change clears the requirement,
+revokes all refresh sessions and user-bound API keys, and invalidates the
+current access token through the user's auth-version bump. Sign in again with
+the new password.
 
-### Option B — password reset token
+### Password reset token
 
 ```bash
 curl -sX POST http://127.0.0.1:48082/v1/auth/password/forgot \

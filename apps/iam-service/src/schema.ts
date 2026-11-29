@@ -67,6 +67,8 @@ export const users = pgTable(
     displayName: text('display_name'),
     /** scrypt hash, null for OIDC-only / passwordless users. */
     passwordHash: text('password_hash'),
+    /** Newly invited/SCIM-provisioned users must replace their initial password. */
+    mustChangePassword: boolean('must_change_password').notNull().default(false),
     emailVerified: boolean('email_verified').notNull().default(false),
     active: boolean('active').notNull().default(true),
     /** Incremented on every session/credential revocation; access JWTs carry it. */
@@ -294,6 +296,8 @@ export const refreshTokens = pgTable(
     tokenHash: text('token_hash').notNull(),
     expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
     revokedAt: timestamp('revoked_at', { withTimezone: true }),
+    /** Snapshot the session's first-login requirement so refresh cannot clear it. */
+    passwordChangeRequired: boolean('password_change_required').notNull().default(false),
     /** Set only when rotation consumed the token. Explicit logout revocation
      *  leaves this null, so reuse detection can distinguish theft from a
      *  deliberately revoked session. */

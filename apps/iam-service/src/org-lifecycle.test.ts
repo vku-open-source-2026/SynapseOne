@@ -14,7 +14,9 @@ import { base32Decode, totp } from './mfa';
 import { queryAudit, createOrganization, createAccount } from './db';
 
 const BOOTSTRAP = 'lifecycle-bootstrap-secret';
+const OWNER_INITIAL_PASSWORD = 'LifecycleOwnerInitial!2345';
 const OWNER_PASSWORD = 'LifecycleOwner!2345';
+const TENANT_INITIAL_PASSWORD = 'LifecycleTenantInitial!2345';
 const TENANT_PASSWORD = 'LifecycleTenant!2345';
 const saved: Record<string, string | undefined> = {};
 
@@ -101,10 +103,15 @@ describe('platform organization lifecycle', () => {
 
             const accept = await call('POST', '/v1/auth/invite/accept', {
               token: bootJson.inviteToken,
-              password: OWNER_PASSWORD,
+              password: OWNER_INITIAL_PASSWORD,
               displayName: 'Lifecycle Owner',
             });
             assert.equal(accept.status, 201, JSON.stringify(accept.json));
+            const changed = await call('POST', '/v1/auth/password/change', {
+              currentPassword: OWNER_INITIAL_PASSWORD,
+              newPassword: OWNER_PASSWORD,
+            }, accept.json.accessToken);
+            assert.equal(changed.status, 200, JSON.stringify(changed.json));
 
             const login = await call('POST', '/v1/auth/login', {
               email: 'lifecycle-owner@test.local',
@@ -143,10 +150,15 @@ describe('platform organization lifecycle', () => {
 
             const tenantAccept = await call('POST', '/v1/auth/invite/accept', {
               token: org.json.inviteToken,
-              password: TENANT_PASSWORD,
+              password: TENANT_INITIAL_PASSWORD,
               displayName: 'Lifecycle Admin',
             });
             assert.equal(tenantAccept.status, 201, JSON.stringify(tenantAccept.json));
+            const tenantChanged = await call('POST', '/v1/auth/password/change', {
+              currentPassword: TENANT_INITIAL_PASSWORD,
+              newPassword: TENANT_PASSWORD,
+            }, tenantAccept.json.accessToken);
+            assert.equal(tenantChanged.status, 200, JSON.stringify(tenantChanged.json));
             const tenantLogin = await call('POST', '/v1/auth/login', {
               email: `lifecycle-admin-${tenantSlug}@test.local`,
               password: TENANT_PASSWORD,

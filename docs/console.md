@@ -14,6 +14,15 @@ MFA is disabled by default in the current Compose/K8s configuration
 and no TOTP/step-up prompt is shown. Set the switch to `true` on both IAM and
 Console to re-enable it.
 
+## Theme
+
+Light mode is the default for fresh visitors. The selected `light`, `dark`, or
+`system` choice is persisted in localStorage under `synapseone.theme` and mirrored
+to a same-name cookie. Console and public routes share the same provider; the
+parent-domain cookie also keeps `synapseone.space` and `cloud.synapseone.space`
+in sync. Same-origin tabs update through the `storage` event and re-read the
+bridge when focused.
+
 ## Run
 
 ```bash
