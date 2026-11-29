@@ -33,6 +33,13 @@
 | :---: | :---: |
 | ![SynapseOne Landing](docs/screenshots/landing-light.png) | ![SynapseOne API Docs](docs/screenshots/api-docs-light.png) |
 
+### Demo
+
+![SynapseOne API key + Faststore flow](docs/demos/synapseone.gif)
+
+Short screen recording with real clicks (English captions): Admin Console → create an `demo-video-*` API key (secret redacted) → Faststore Set Key with TTL → open the key and verify its value → key revoked and demo data deleted afterwards.
+Full-quality video: [synapseone.mp4](docs/demos/synapseone.mp4). Recorded 2026-11-30 against the live demo.
+
 ## Key Capabilities
 
 | Layer | Service | Description |
