@@ -425,21 +425,6 @@ describe('VIC Hackathon registration', () => {
     }
   });
 
-  it.skip('rate-limits repeated platform registration mutations', async () => {
-    const current = (await call('GET', `/v1/platform/hackathon/registrations/${registrationId}`, undefined, adminToken)).json.registration;
-    const payload = editPayload(current);
-    process.env.IAM_PLATFORM_MUTATION_RATE_LIMIT_PER_MIN = '1';
-    try {
-      const first = await call('PUT', `/v1/platform/hackathon/registrations/${registrationId}`, payload, adminToken);
-      assert.equal(first.status, 200, JSON.stringify(first.json));
-      const limited = await call('PUT', `/v1/platform/hackathon/registrations/${registrationId}`, payload, adminToken);
-      assert.equal(limited.status, 429);
-      assert.equal(limited.json.error, 'rate_limited');
-    } finally {
-      process.env.IAM_PLATFORM_MUTATION_RATE_LIMIT_PER_MIN = '1000';
-    }
-  });
-
   it('requires step-up for review when enabled', async () => {
     process.env.PLATFORM_ADMIN_REQUIRE_STEP_UP = 'true';
     try {

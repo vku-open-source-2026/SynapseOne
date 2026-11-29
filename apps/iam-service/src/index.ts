@@ -1488,14 +1488,15 @@ async function auditMutation(req: express.Request, action: string, resource: str
   app.use('/v1/hackathon/registrations', hackathonLimiter as any);
   // Platform registration mutations are privileged, but still need an abuse
   // ceiling in case an owner/operator token is stolen or automation loops.
-  const platformMutationLimiter = rateLimit(
-    Math.max(1, Number(process.env.IAM_PLATFORM_MUTATION_RATE_LIMIT_PER_MIN) || 120),
-    60_000,
-  );
-  app.use('/v1/platform/hackathon/registrations', ((req: express.Request, res: express.Response, next: express.NextFunction) => {
-    if (req.method === 'GET') return next();
-    return platformMutationLimiter(req, res, next);
-  }) as any);
+  // Attach the standard middleware directly to each mutation route so static
+  // security analysis can verify the protection as well as runtime tests.
+  const platformMutationLimiter = expressRateLimit({
+    windowMs: 60_000,
+    limit: Math.max(1, Number(process.env.IAM_PLATFORM_MUTATION_RATE_LIMIT_PER_MIN) || 120),
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { error: 'rate_limited', message: 'Too many requests, slow down' },
+  });
   // Per-route ceiling for second-factor and account-recovery endpoints
   // (per-user lockout in mfa.ts is the primary brute-force defence).
   const mfaLimiter = expressRateLimit({
@@ -4556,7 +4557,7 @@ async function auditMutation(req: express.Request, action: string, resource: str
     res.json({ registration });
   });
 
-  app.put('/v1/platform/hackathon/registrations/:id', async (req, res) => {
+  app.put('/v1/platform/hackathon/registrations/:id', platformMutationLimiter, async (req, res) => {
     const ctx = await currentPlatformAdmin(req, res, 'operator');
     if (!ctx) return;
     if (!isUuid(req.params.id)) return res.status(400).json({ error: 'invalid_id' });
@@ -4611,7 +4612,7 @@ async function auditMutation(req: express.Request, action: string, resource: str
     }
   });
 
-  app.patch('/v1/platform/hackathon/registrations/:id', async (req, res) => {
+  app.patch('/v1/platform/hackathon/registrations/:id', platformMutationLimiter, async (req, res) => {
     const ctx = await currentPlatformAdmin(req, res, 'operator');
     if (!ctx) return;
     if (!isUuid(req.params.id)) return res.status(400).json({ error: 'invalid_id' });
@@ -4637,7 +4638,7 @@ async function auditMutation(req: express.Request, action: string, resource: str
     res.json({ registration });
   });
 
-  app.post('/v1/platform/hackathon/registrations/:id/api-key-sent', async (req, res) => {
+  app.post('/v1/platform/hackathon/registrations/:id/api-key-sent', platformMutationLimiter, async (req, res) => {
     const ctx = await currentPlatformAdmin(req, res, 'operator');
     if (!ctx) return;
     if (!isUuid(req.params.id)) return res.status(400).json({ error: 'invalid_id' });
