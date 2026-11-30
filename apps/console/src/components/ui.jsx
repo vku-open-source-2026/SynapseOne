@@ -117,13 +117,14 @@ export function Badge({ tone, variant, children }) {
   );
 }
 
-export function Empty({ text = 'No data yet', title, sub, icon, action }) {
+export function Empty({ text = 'No data yet', title, sub, desc, icon, action }) {
   const heading = title || text;
+  const detail = sub || desc;
   return (
     <div className="py-6 text-center">
       {icon && <div className="flex justify-center mb-2">{React.isValidElement(icon) ? icon : <FontAwesomeIcon icon={icon} className="text-2xl text-main-blue" />}</div>}
       <p className="text-main-text text-sm font-medium">{heading}</p>
-      {sub && <p className="text-normal-text text-xs mt-1 max-w-xl mx-auto">{sub}</p>}
+      {detail && <p className="text-normal-text text-xs mt-1 max-w-xl mx-auto">{detail}</p>}
       {action && <div className="mt-3 flex justify-center">{action}</div>}
     </div>
   );
@@ -218,6 +219,22 @@ const ERROR_COPY = {
   invalid_token: {
     title: 'Phiên đăng nhập không hợp lệ',
     message: 'Token đã hết hạn hoặc không hợp lệ. Đăng nhập lại để tiếp tục.',
+  },
+  password_change_required: {
+    title: 'Bắt buộc đổi mật khẩu',
+    message: 'Bạn phải đổi mật khẩu tạm thời trước khi sử dụng các tài nguyên được bảo vệ.',
+  },
+  weak_password: {
+    title: 'Mật khẩu chưa đạt yêu cầu',
+    message: 'Mật khẩu mới phải có ít nhất 12 ký tự và không được trùng với email.',
+  },
+  password_unchanged: {
+    title: 'Mật khẩu mới chưa thay đổi',
+    message: 'Mật khẩu mới phải khác mật khẩu hiện tại.',
+  },
+  invalid_credentials: {
+    title: 'Mật khẩu hiện tại không đúng',
+    message: 'Kiểm tra lại mật khẩu hiện tại rồi thử lại.',
   },
   forbidden: {
     title: 'Không có quyền truy cập',
@@ -381,6 +398,11 @@ export function Err({ e }) {
     ? (ERROR_COPY_EN[code] || { title: 'Request failed', message: full.length > LIMIT ? `${full.slice(0, LIMIT)}…` : full })
     : (ERROR_COPY[code] || defaultErrorCopy(e, code));
   const long = full.length > LIMIT;
+  const canExpand = long || !!code;
+  const techLabel = lang === 'en'
+    ? (show ? 'Hide technical details' : 'Technical details')
+    : (show ? 'Ẩn chi tiết' : 'Chi tiết kỹ thuật');
+  const copyLabel = lang === 'en' ? (copied ? 'Copied' : 'Copy error') : (copied ? 'Đã copy' : 'Copy lỗi');
   const copyTextNow = async () => {
     await copyText(full);
     setCopied(true);
@@ -391,22 +413,27 @@ export function Err({ e }) {
       <p className="font-medium">{copy.title}</p>
       <p className="text-xs mt-1 text-red-600/90">{copy.message}</p>
       <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
-        {code && <span className="font-mono opacity-70">{code}</span>}
-        {long && (
-          <button onClick={() => setShow((v) => !v)} className="underline underline-offset-2 hover:opacity-80">
-            {show ? 'Ẩn chi tiết' : 'Chi tiết kỹ thuật'}
+        {canExpand && (
+          <button type="button" onClick={() => setShow((v) => !v)} className="underline underline-offset-2 hover:opacity-80">
+            {techLabel}
           </button>
         )}
-        <button onClick={copyTextNow} className="underline underline-offset-2 hover:opacity-80">
-          {copied ? 'Đã copy' : 'Copy lỗi'}
+        <button type="button" onClick={copyTextNow} className="underline underline-offset-2 hover:opacity-80">
+          {copyLabel}
         </button>
       </div>
-      {show && <p className="mt-2 break-all text-[11px] font-mono opacity-80">{full}</p>}
+      {show && (
+        <div className="mt-2 space-y-1">
+          {code && <p className="font-mono text-[11px] opacity-80">{code}</p>}
+          <p className="break-all text-[11px] font-mono opacity-80">{full}</p>
+        </div>
+      )}
     </div>
   );
 }
 
 export function Modal({ title, onClose, children, open }) {
+  const titleId = React.useId();
   React.useEffect(() => {
     if (open === false) return;
     const onKey = (e) => {
@@ -422,6 +449,7 @@ export function Modal({ title, onClose, children, open }) {
     <div
       role="dialog"
       aria-modal="true"
+      aria-labelledby={titleId}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4"
       onClick={onClose}
     >
@@ -430,8 +458,8 @@ export function Modal({ title, onClose, children, open }) {
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between mb-4">
-          <h3 className="text-lg font-semibold text-main-text">{title}</h3>
-          <button onClick={onClose} className="text-normal-text text-xl leading-none">
+          <h3 id={titleId} className="text-lg font-semibold text-main-text">{title}</h3>
+          <button type="button" onClick={onClose} aria-label="Close dialog" className="text-normal-text text-xl leading-none">
             ×
           </button>
         </div>

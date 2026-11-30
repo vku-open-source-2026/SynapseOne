@@ -39,6 +39,10 @@ export default function Orgs() {
   const [formErr, setFormErr] = useState(null);
   const [slug, setSlug] = useState('');
   const [name, setName] = useState('');
+  const [renaming, setRenaming] = useState(null);
+  const [renameValue, setRenameValue] = useState('');
+  const [renameFormErr, setRenameFormErr] = useState(null);
+  const [renameValidation, setRenameValidation] = useState('');
   const [q, setQ] = useState('');
   const [offset, setOffset] = useState(0);
   const [total, setTotal] = useState(0);
@@ -76,27 +80,56 @@ export default function Orgs() {
     }
   };
 
-  const rename = async (o) => {
-    const name = window.prompt('Organization display name', o.display_name || o.slug);
-    if (name === null) return;
+  const openRename = (org) => {
+    setRenaming(org);
+    setRenameValue(org.display_name || org.slug || '');
+    setRenameFormErr(null);
+    setRenameValidation('');
+  };
+
+  const closeRename = () => {
+    if (busy) return;
+    setRenaming(null);
+    setRenameFormErr(null);
+    setRenameValidation('');
+  };
+
+  const saveRename = async (e) => {
+    e.preventDefault();
+    if (busy || !renaming) return;
+    const value = renameValue.trim();
+    if (!value) {
+      setRenameValidation('Organization display name is required.');
+      return;
+    }
+    if (value.length < 2) {
+      setRenameValidation('Organization display name must be at least 2 characters.');
+      return;
+    }
+    setBusy(true);
+    setRenameFormErr(null);
+    setRenameValidation('');
     try {
-      await api.updateOrg(o.id, name, headers);
+      await api.updateOrg(renaming.id, value, headers);
+      setRenaming(null);
       load();
     } catch (ex) {
-      setErr(ex);
+      setRenameFormErr(ex);
+    } finally {
+      setBusy(false);
     }
   };
 
   return (
     <>
-      <PageTitle title="Organizations" sub="Root tenants, like AWS Organizations" right={canAdmin ? <Btn onClick={() => { setFormErr(null); setOpen(true); }}>+ New</Btn> : undefined} />
+      <PageTitle title="Organizations" sub="Top-level tenants and their accounts" right={canAdmin ? <Btn onClick={() => { setFormErr(null); setOpen(true); }}>+ New</Btn> : undefined} />
       <Err e={err} />
       <SearchBox value={q} onChange={setQ} placeholder="Search organizations by slug or name…" />
       <Card>
         {!loaded ? (
           <TableSkeleton rows={4} cols={3} />
         ) : orgs.length ? (
-          <OrganizationTable orgs={orgs} canAdmin={canAdmin} onRename={rename} />
+          <OrganizationTable orgs={orgs} canAdmin={canAdmin} onRename={openRename} />
         ) : (
           <Empty />
         )}
@@ -105,6 +138,36 @@ export default function Orgs() {
       <p className="mt-3 text-xs text-normal-text">
         <Badge>Tip</Badge> Pick an org on the Accounts page to see its accounts.
       </p>
+      {renaming && (
+        <Modal title="Rename organization" onClose={closeRename}>
+          <form onSubmit={saveRename} noValidate>
+            {(renameValidation || renameFormErr) && (
+              <div id={`org-rename-${renaming.id}-error`} className="mb-3">
+                {renameValidation ? (
+                  <p role="alert" className="rounded-2xl bg-red-500/10 px-4 py-3 text-sm text-red-700">{renameValidation}</p>
+                ) : <Err e={renameFormErr} />}
+              </div>
+            )}
+            <Field label="Display name" desc={`Organization slug: ${renaming.slug}`}>
+              <Input
+                value={renameValue}
+                onChange={(e) => { setRenameValue(e.target.value); setRenameValidation(''); setRenameFormErr(null); }}
+                required
+                minLength={2}
+                maxLength={200}
+                autoFocus
+                disabled={busy}
+                aria-invalid={renameValidation || renameFormErr ? true : undefined}
+                aria-describedby={renameValidation || renameFormErr ? `org-rename-${renaming.id}-error` : undefined}
+              />
+            </Field>
+            <div className="flex justify-end gap-2">
+              <Btn kind="secondary" onClick={closeRename} disabled={busy}>Cancel</Btn>
+              <Btn type="submit" loading={busy}>Save name</Btn>
+            </div>
+          </form>
+        </Modal>
+      )}
       {open && (
         <Modal title="New organization" onClose={() => { setOpen(false); setFormErr(null); }}>
           <form onSubmit={create}><Err e={formErr} />

@@ -18,7 +18,6 @@ import {
   faListCheck,
   faUsers,
   faKey,
-  faRobot,
   faLink,
   faFilter,
   faArrowsRotate,
@@ -55,7 +54,6 @@ const SERVICE_DEFS = [
   { key: 'gateway', label: 'Gateway', hint: 'Single entry point · auth + rate-limit + telemetry' },
   { key: 'iam', label: 'IAM', hint: 'Orgs · users · roles · policies · keys · usage' },
   { key: 'workflow', label: 'Workflow', hint: 'Templates · runs · webhooks + cron' },
-  { key: 'ai', label: 'AI', hint: 'Docs chatbot + agent endpoint' },
   { key: 'lds', label: 'Linked Data', hint: 'NGSI-LD datasources & licensed entities' },
   { key: 'base', label: 'SynapseBase', hint: 'Document collections & query engine' },
   { key: 'faststore', label: 'Faststore', hint: 'Low-latency key-value & tenant cache' },
@@ -67,7 +65,6 @@ const FEATURE_META = {
   all: { label: 'All Features', icon: faLayerGroup, color: 'text-main-blue' },
   iam: { label: 'IAM & Security', icon: faUsers, hint: 'Orgs, accounts, users, roles, policies, keys' },
   workflows: { label: 'SynapseFlow', icon: faBolt, hint: 'Autonomous agents, decision routing, templates, graph runs' },
-  ai: { label: 'AI Assistant', icon: faRobot, hint: 'Documentation chatbot & automated agent' },
   lds: { label: 'SynapseLDS', icon: faLink, hint: 'Linked Data datasources, NGSI-LD & licenses' },
   base: { label: 'SynapseBase', icon: faBoxes, hint: 'Document collections, queries & change feed' },
   faststore: { label: 'Faststore', icon: faBolt, hint: 'Low-latency key-value cache & distributed locks' },
@@ -562,7 +559,6 @@ export default function Dashboard() {
                       <option value="all">All Features</option>
                       <option value="iam">IAM & Security</option>
                       <option value="workflows">SynapseFlow</option>
-                      <option value="ai">AI Assistant</option>
                       <option value="lds">SynapseLDS</option>
                       <option value="base">SynapseBase</option>
                       <option value="faststore">Faststore</option>
@@ -634,8 +630,7 @@ export default function Dashboard() {
                 <p className="mt-3 pt-3 border-t border-slate-100 text-[11px] text-normal-text flex items-start gap-1.5">
                   <FontAwesomeIcon icon={faLayerGroup} className="text-main-blue mt-0.5" />
                   <span>
-                    Usage is aggregated across all accounts in this organization, the account picker
-                    above does not filter request telemetry.
+                    Usage covers the whole organization, regardless of account selection.
                   </span>
                 </p>
               </Card>
@@ -1452,7 +1447,7 @@ export default function Dashboard() {
                   {curOrg?.slug || '–'} <span className="text-normal-text font-normal">/ {curAcc?.slug || '–'}</span>
                 </p>
                 <p className="text-xs text-normal-text mt-1">
-                  Changing the picker above re-filters telemetry, security policies, and inventory in real-time.
+                  Changing the picker updates policies and inventory. Usage stays organization-wide.
                 </p>
               </Card>
 

@@ -9,15 +9,43 @@ import { ThemeContext } from './theme-context.js';
 
 export const THEME_KEY = 'synapseone.theme';
 const ORDER = ['light', 'dark', 'system'];
+const VALID = new Set(ORDER);
+
+function validChoice(value) {
+  return VALID.has(value);
+}
+
+function readCookie() {
+  if (typeof document === 'undefined') return null;
+  const parts = document.cookie ? document.cookie.split(';') : [];
+  for (const part of parts) {
+    const pair = part.trim();
+    if (!pair.startsWith(`${THEME_KEY}=`)) continue;
+    try { return decodeURIComponent(pair.slice(THEME_KEY.length + 1)); } catch { return null; }
+  }
+  return null;
+}
+
+function persistChoice(choice) {
+  try { localStorage.setItem(THEME_KEY, choice); } catch { /* storage blocked */ }
+  if (typeof document === 'undefined' || typeof window === 'undefined') return;
+  const host = window.location.hostname || '';
+  const domain = host === 'synapseone.space' || host.endsWith('.synapseone.space')
+    ? '; Domain=.synapseone.space'
+    : '';
+  const secure = window.location.protocol === 'https:' ? '; Secure' : '';
+  document.cookie = `${THEME_KEY}=${encodeURIComponent(choice)}; Path=/; Max-Age=31536000; SameSite=Lax${domain}${secure}`;
+}
 
 function readChoice() {
-  try {
-    const saved = localStorage.getItem(THEME_KEY);
-    if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
-  } catch {
-    /* storage blocked: fall back to the OS preference */
-  }
-  return 'system';
+  let bridged = null;
+  let saved = null;
+  try { bridged = readCookie(); } catch { /* cookies blocked */ }
+  try { saved = localStorage.getItem(THEME_KEY); } catch { /* storage blocked */ }
+  // The parent-domain cookie wins when present so apex/cloud stay in sync.
+  if (validChoice(bridged)) return bridged;
+  if (validChoice(saved)) return saved;
+  return 'light';
 }
 
 function systemPrefersDark() {
@@ -38,6 +66,25 @@ export function ThemeProvider({ children }) {
 
   useEffect(() => {
     apply(choice);
+    const sync = (next) => {
+      if (!validChoice(next)) return;
+      setChoiceState(next);
+      apply(next);
+      persistChoice(next);
+    };
+    const onStorage = (event) => {
+      if (event.key === THEME_KEY) sync(event.newValue);
+    };
+    const onFocus = () => sync(readChoice());
+    window.addEventListener('storage', onStorage);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [choice]);
+
+  useEffect(() => {
     if (choice !== 'system' || !window.matchMedia) return undefined;
     const media = window.matchMedia('(prefers-color-scheme: dark)');
     const onChange = () => apply('system');
@@ -46,12 +93,10 @@ export function ThemeProvider({ children }) {
   }, [choice]);
 
   const setChoice = useCallback((next) => {
+    if (!validChoice(next)) return;
     setChoiceState(next);
-    try {
-      localStorage.setItem(THEME_KEY, next);
-    } catch {
-      /* ignore */
-    }
+    apply(next);
+    persistChoice(next);
   }, []);
 
   const cycle = useCallback(() => {

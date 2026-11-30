@@ -9,6 +9,8 @@ import { useAuth } from '../lib/auth.jsx';
 import { api } from '../lib/api.js';
 import { Badge, Btn, Card, Code, Empty, Err, Field, Input, Modal, PageTitle, Pager, SearchBox, Table, TableSkeleton } from '../components/ui.jsx';
 import { ScopeBar, useScope } from '../components/Scope.jsx';
+import TenantKeyScopePicker, { TenantKeyScopeBadges } from '../components/TenantKeyScopePicker.jsx';
+import { TENANT_KEY_SCOPE_OPTIONS } from '../lib/api-key-scopes.js';
 
 const when = (v) => (v ? new Date(v).toLocaleString() : '–');
 
@@ -30,11 +32,14 @@ export default function Keys() {
   const [busy, setBusy] = useState(false);
   const [formErr, setFormErr] = useState(null);
   const [name, setName] = useState('console');
-  const [scopes, setScopes] = useState('*:read');
+  const [scopes, setScopes] = useState(['*:read']);
   const [bindToMe, setBindToMe] = useState(true);
   const [created, setCreated] = useState(null);
   const [revoking, setRevoking] = useState(null);
   const [rotating, setRotating] = useState(null);
+  const [rotateTarget, setRotateTarget] = useState(null);
+  const [grace, setGrace] = useState('300');
+  const [rotateErr, setRotateErr] = useState(null);
   const [sessions, setSessions] = useState(null);
   const [q, setQ] = useState('');
   const [status, setStatus] = useState('');
@@ -88,13 +93,23 @@ export default function Keys() {
       setErr(new Error('Pick an account before creating a key'));
       return;
     }
+    if (!name.trim()) {
+      setFormErr(new Error('Enter a name for the key'));
+      return;
+    }
+    if (!scopes.length) {
+      setFormErr(new Error('Select at least one permission for the key'));
+      return;
+    }
     setBusy(true);
     setErr(null);
+    setFormErr(null);
     try {
-      const list = scopes.split(',').map((s) => s.trim()).filter(Boolean);
-      const k = await api.createKey(scope.accountId, name, headers, { scopes: list, userId: bindToMe ? me : null });
+      const k = await api.createKey(scope.accountId, name.trim(), headers, { scopes, userId: bindToMe ? me : null });
       setCreated({ ...k, title: 'New API key (save it now!)' });
       setOpen(false);
+      setName('console');
+      setScopes(['*:read']);
       load();
     } catch (ex) {
       setFormErr(ex);
@@ -118,22 +133,31 @@ export default function Keys() {
     }
   };
 
-  const rotate = async (id) => {
+  const openRotate = (id) => {
     if (rotating) return;
-    const raw = window.prompt('Keep the old key valid for how many seconds? (0 = revoke it now, max 604800)', '300');
-    if (raw === null) return;
-    const grace = Number(raw);
-    if (!Number.isInteger(grace) || grace < 0 || grace > 604800) {
-      setErr(new Error('Grace period must be an integer between 0 and 604800 seconds'));
+    setRotateTarget(id);
+    setGrace('300');
+    setRotateErr(null);
+  };
+
+  const rotate = async (e) => {
+    e.preventDefault();
+    if (rotating || !rotateTarget) return;
+    const raw = grace.trim();
+    const seconds = Number(raw);
+    if (!raw || !Number.isInteger(seconds) || seconds < 0 || seconds > 604800) {
+      setRotateErr(new Error('Choose a valid grace period'));
       return;
     }
-    setRotating(id);
+    setRotating(rotateTarget);
+    setRotateErr(null);
     try {
-      const k = await api.rotateKey(id, grace, headers);
+      const k = await api.rotateKey(rotateTarget, seconds, headers);
       setCreated({ ...k, title: 'Rotated API key (save the new secret now!)' });
+      setRotateTarget(null);
       load();
-    } catch (e) {
-      setErr(e);
+    } catch (ex) {
+      setRotateErr(ex);
     } finally {
       setRotating(null);
     }
@@ -170,15 +194,15 @@ export default function Keys() {
       <Card>
         <p className="text-sm text-normal-text mb-3">
           Keys belong to account <b className="text-main-text">{scope.accounts.find((a) => a.id === scope.accountId)?.slug || '–'}</b>.
-          A key's <b className="text-main-text">scopes</b> cap what it may do (e.g. <code>storage:*</code>); a key bound to a user also
+          A key's <b className="text-main-text">permissions</b> cap what it may do (e.g. <code>storage:*</code>); a key bound to a user also
           inherits, and can never exceed, that user's policies.
         </p>
         {!loaded ? (
-          <TableSkeleton rows={4} cols={6} />
+          <TableSkeleton rows={4} cols={8} />
         ) : !scope.accountId ? (
           <Empty text="Pick an account first" />
         ) : rows.length ? (
-          <Table head={['Name', 'Prefix', 'Scopes', 'Owner', 'Last used', 'Expires', 'Status', '']}>
+          <Table head={['Name', 'Prefix', 'Permissions', 'Owner', 'Last used', 'Expires', 'Status', '']}>
             {rows.map((k) => {
               const st = keyStatus(k);
               const live = st.label === 'live' || st.label === 'expiring';
@@ -186,7 +210,7 @@ export default function Keys() {
                 <tr key={k.id} className="border-t border-slate-100">
                   <td className="py-2 pr-4 font-medium text-main-text">{k.name}</td>
                   <td className="py-2 pr-4 text-xs text-normal-text font-mono">{k.prefix}…</td>
-                  <td className="py-2 pr-4 text-xs font-mono text-normal-text">{(k.scopes || []).join(', ') || '–'}</td>
+                  <td className="py-2 pr-4 text-xs text-normal-text"><TenantKeyScopeBadges scopes={k.scopes} /></td>
                   <td className="py-2 pr-4 text-xs text-normal-text">
                     {k.user_id ? (k.user_id === me ? 'you' : <span className="font-mono">{k.user_id.slice(0, 8)}…</span>) : 'account'}
                   </td>
@@ -200,7 +224,7 @@ export default function Keys() {
                   <td className="py-2 text-right whitespace-nowrap">
                     {live && (
                       <>
-                        <button onClick={() => rotate(k.id)} disabled={rotating === k.id} className="text-xs text-blue-600 disabled:opacity-50 mr-3">
+                        <button onClick={() => openRotate(k.id)} disabled={rotating === k.id} className="text-xs text-blue-600 disabled:opacity-50 mr-3">
                           {rotating === k.id ? 'Rotating…' : 'Rotate'}
                         </button>
                         <button onClick={() => revoke(k.id)} disabled={revoking === k.id} className="text-xs text-red-500 disabled:opacity-50 inline-flex items-center gap-1.5">
@@ -216,6 +240,9 @@ export default function Keys() {
           </Table>
         ) : (
           <Empty text="No keys yet" />
+        )}
+        {loaded && scope.accountId && (rows.length > 0 || offset > 0) && (
+          <Pager total={total} limit={limit} offset={offset} onChange={setOffset} />
         )}
       </Card>
 
@@ -244,27 +271,65 @@ export default function Keys() {
         </Card>
       </div>
 
+      {rotateTarget && (
+        <Modal title="Rotate API key" onClose={() => { if (!rotating) setRotateTarget(null); }}>
+          <form onSubmit={rotate}>
+            <Err e={rotateErr} />
+            <p className="text-sm text-normal-text mb-3">
+              Issue a replacement secret. The old key stays valid during the grace period, then stops working.
+            </p>
+            <Field label="Keep the old key working for" desc="The old key stops working when this period ends.">
+              <select
+                value={grace}
+                onChange={(e) => setGrace(e.target.value)}
+                autoFocus
+                className="w-full px-3 py-2 rounded-2xl border border-slate-200 text-sm bg-white outline-none focus:border-main-blue"
+              >
+                <option value="0">Immediately</option>
+                <option value="300">5 minutes</option>
+                <option value="3600">1 hour</option>
+                <option value="86400">1 day</option>
+                <option value="604800">7 days</option>
+              </select>
+            </Field>
+            <div className="flex justify-end gap-2">
+              <Btn kind="secondary" onClick={() => setRotateTarget(null)} disabled={!!rotating}>Cancel</Btn>
+              <Btn type="submit" loading={!!rotating}>Rotate key</Btn>
+            </div>
+          </form>
+        </Modal>
+      )}
       {created && (
         <Modal title={created.title} onClose={() => setCreated(null)}>
-          <Code data={{ id: created.id, prefix: created.prefix, apiKey: created.apiKey, ...(created.rotatedFrom ? { rotatedFrom: created.rotatedFrom, oldKeyExpiresAt: created.oldKeyExpiresAt } : {}) }} />
+          <p className="text-xs text-normal-text mb-2">API key</p>
+          <Code data={created.apiKey} wrap />
+          <details className="mt-3">
+            <summary className="cursor-pointer text-xs text-main-blue">Key details</summary>
+            <div className="mt-2">
+              <Code data={{ id: created.id, prefix: created.prefix, ...(created.rotatedFrom ? { rotatedFrom: created.rotatedFrom, oldKeyExpiresAt: created.oldKeyExpiresAt } : {}) }} />
+            </div>
+          </details>
         </Modal>
       )}
       {open && (
         <Modal title="New API key" onClose={() => { setOpen(false); setFormErr(null); }}>
           <form onSubmit={create}><Err e={formErr} />
             <Field label="Key name">
-              <Input value={name} onChange={(e) => setName(e.target.value)} />
+              <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="console" required maxLength={100} />
             </Field>
-            <Field label="Scopes (comma-separated action patterns, e.g. storage:*, base:Read)">
-              <Input value={scopes} onChange={(e) => setScopes(e.target.value)} />
-            </Field>
+            <TenantKeyScopePicker
+              options={TENANT_KEY_SCOPE_OPTIONS}
+              selected={scopes}
+              onChange={setScopes}
+              disabled={busy}
+            />
             {me && (
               <label className="flex items-center gap-2 text-sm text-normal-text mb-4">
                 <input type="checkbox" checked={bindToMe} onChange={(e) => setBindToMe(e.target.checked)} />
                 Bind to me, the key inherits my permissions (recommended)
               </label>
             )}
-            <Btn type="submit" loading={busy}>Create</Btn>
+            <Btn type="submit" loading={busy} disabled={!scope.accountId || !name.trim() || !scopes.length}>Create key</Btn>
           </form>
         </Modal>
       )}

@@ -3,18 +3,20 @@
 /*
  * Super admin API-key issuance + rate-limit/quota management.
  * Covers: platform key creation (tenant-scoped, step-up, audit),
- * per-org AI/Inference/Workflow quotas, validation, reset and the
+ * per-org AI/Inference/Workflow/Base/OCS/Faststore quotas, validation, reset and the
  * internal gateway lookup.
  */
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
 import { createApp } from './index';
-import { base32Decode, totp } from './mfa';
+import { base32Decode, totp, totpStep } from './mfa';
 import { queryAudit } from './db';
 
 const BOOTSTRAP = 'quotas-keys-bootstrap-secret';
+const OWNER_INITIAL_PASSWORD = 'QuotasOwnerInitial!2345';
 const OWNER_PASSWORD = 'QuotasOwner!2345';
+const TENANT_INITIAL_PASSWORD = 'QuotasTenantInitial!2345';
 const TENANT_PASSWORD = 'QuotasTenant!2345';
 const saved: Record<string, string | undefined> = {};
 
@@ -28,7 +30,9 @@ describe('platform api keys and quotas', () => {
   let tenantSlug = '';
   let accountId = '';
   let recoveryCodes: string[] = [];
+  let totpSecret: Buffer = Buffer.alloc(0);
   let stepIndex = 0;
+  let lastTotpStep = -1;
 
   const headers = (token?: string, extra: Record<string, string> = {}) => ({
     'Content-Type': 'application/json',
@@ -50,8 +54,18 @@ describe('platform api keys and quotas', () => {
 
   async function stepUp(action: string) {
     const recoveryCode = recoveryCodes[stepIndex++];
-    assert.ok(recoveryCode, `no recovery code left for ${action}`);
-    const r = await call('POST', '/v1/platform/step-up', { recoveryCode, action }, platformToken);
+    if (recoveryCode) {
+      const r = await call('POST', '/v1/platform/step-up', { recoveryCode, action }, platformToken);
+      assert.equal(r.status, 200, JSON.stringify(r.json));
+      return r.json.stepUpToken as string;
+    }
+    let step = totpStep();
+    if (step === lastTotpStep) {
+      await new Promise((resolve) => setTimeout(resolve, ((step + 1) * 30_000) - Date.now() + 10));
+      step = totpStep();
+    }
+    lastTotpStep = step;
+    const r = await call('POST', '/v1/platform/step-up', { code: totp(totpSecret), action }, platformToken);
     assert.equal(r.status, 200, JSON.stringify(r.json));
     return r.json.stepUpToken as string;
   }
@@ -63,7 +77,13 @@ describe('platform api keys and quotas', () => {
           'PLATFORM_ADMIN_ENABLED', 'PLATFORM_ADMIN_REQUIRE_MFA', 'PLATFORM_ADMIN_REQUIRE_STEP_UP',
           'PLATFORM_BOOTSTRAP_SECRET', 'PLATFORM_ORG_SLUG', 'IAM_SENSITIVE_MUTATION_MODE', 'IAM_EXPOSE_LIFECYCLE_TOKENS',
           'VALKEY_URL', 'REDIS_URL', 'IAM_QUOTA_VALKEY_URL', 'AI_QUOTA_REQUESTS_PER_MIN',
-          'AI_QUOTA_REQUESTS_PER_5H', 'AI_QUOTA_REQUESTS_PER_DAY', 'WORKFLOW_QUOTA_EXECUTIONS_PER_HOUR', 'SYNAPSEONE_MFA_ENABLED']) {
+          'AI_QUOTA_REQUESTS_PER_5H', 'AI_QUOTA_REQUESTS_PER_DAY',
+          'INFERENCE_QUOTA_REQUESTS_PER_MIN', 'INFERENCE_QUOTA_REQUESTS_PER_5H', 'INFERENCE_QUOTA_REQUESTS_PER_DAY',
+          'INFERENCE_RATE_LIMIT_PER_MIN', 'WORKFLOW_QUOTA_EXECUTIONS_PER_HOUR', 'SYNAPSEONE_MFA_ENABLED',
+          'BASE_QUOTA_REQUESTS_PER_MIN', 'BASE_QUOTA_REQUESTS_PER_5H', 'BASE_QUOTA_REQUESTS_PER_DAY',
+          'OCS_QUOTA_REQUESTS_PER_MIN', 'OCS_QUOTA_REQUESTS_PER_5H', 'OCS_QUOTA_REQUESTS_PER_DAY',
+          'FASTSTORE_QUOTA_REQUESTS_PER_MIN', 'FASTSTORE_QUOTA_REQUESTS_PER_5H', 'FASTSTORE_QUOTA_REQUESTS_PER_DAY',
+          'STORAGE_TENANT_QUOTA_BYTES']) {
           saved[k] = process.env[k];
         }
         delete process.env.NODE_ENV;
@@ -83,8 +103,16 @@ describe('platform api keys and quotas', () => {
         delete process.env.IAM_QUOTA_VALKEY_URL;
         process.env.AI_QUOTA_REQUESTS_PER_MIN = '7';
         delete process.env.AI_QUOTA_REQUESTS_PER_5H;
+        delete process.env.INFERENCE_QUOTA_REQUESTS_PER_MIN;
+        delete process.env.INFERENCE_QUOTA_REQUESTS_PER_5H;
+        delete process.env.INFERENCE_QUOTA_REQUESTS_PER_DAY;
+        delete process.env.INFERENCE_RATE_LIMIT_PER_MIN;
         delete process.env.AI_QUOTA_REQUESTS_PER_DAY;
         process.env.WORKFLOW_QUOTA_EXECUTIONS_PER_HOUR = '5000000';
+        for (const key of ['BASE_QUOTA_REQUESTS_PER_MIN', 'BASE_QUOTA_REQUESTS_PER_5H', 'BASE_QUOTA_REQUESTS_PER_DAY',
+          'OCS_QUOTA_REQUESTS_PER_MIN', 'OCS_QUOTA_REQUESTS_PER_5H', 'OCS_QUOTA_REQUESTS_PER_DAY',
+          'FASTSTORE_QUOTA_REQUESTS_PER_MIN', 'FASTSTORE_QUOTA_REQUESTS_PER_5H', 'FASTSTORE_QUOTA_REQUESTS_PER_DAY',
+          'STORAGE_TENANT_QUOTA_BYTES']) delete process.env[key];
         const app = createApp();
         server = app.listen(0, '127.0.0.1', async () => {
           try {
@@ -102,10 +130,15 @@ describe('platform api keys and quotas', () => {
 
             const accept = await call('POST', '/v1/auth/invite/accept', {
               token: bootJson.inviteToken,
-              password: OWNER_PASSWORD,
+              password: OWNER_INITIAL_PASSWORD,
               displayName: 'Quotas Owner',
             });
             assert.equal(accept.status, 201, JSON.stringify(accept.json));
+            const changed = await call('POST', '/v1/auth/password/change', {
+              currentPassword: OWNER_INITIAL_PASSWORD,
+              newPassword: OWNER_PASSWORD,
+            }, accept.json.accessToken);
+            assert.equal(changed.status, 200, JSON.stringify(changed.json));
 
             const login = await call('POST', '/v1/auth/login', {
               email: 'quotas-owner@test.local',
@@ -117,10 +150,12 @@ describe('platform api keys and quotas', () => {
 
             const setup = await call('POST', '/v1/auth/mfa/totp/setup', {}, ownerToken);
             assert.equal(setup.status, 200, JSON.stringify(setup.json));
+            totpSecret = base32Decode(setup.json.secret);
             const enable = await call('POST', '/v1/auth/mfa/totp/enable', {
-              code: totp(base32Decode(setup.json.secret)),
+              code: totp(totpSecret),
             }, ownerToken);
             assert.equal(enable.status, 200, JSON.stringify(enable.json));
+            lastTotpStep = totpStep();
             recoveryCodes = enable.json.recoveryCodes;
             assert.equal(recoveryCodes.length, 10);
 
@@ -144,10 +179,15 @@ describe('platform api keys and quotas', () => {
 
             const tenantAccept = await call('POST', '/v1/auth/invite/accept', {
               token: org.json.inviteToken,
-              password: TENANT_PASSWORD,
+              password: TENANT_INITIAL_PASSWORD,
               displayName: 'Quotas Admin',
             });
             assert.equal(tenantAccept.status, 201, JSON.stringify(tenantAccept.json));
+            const tenantChanged = await call('POST', '/v1/auth/password/change', {
+              currentPassword: TENANT_INITIAL_PASSWORD,
+              newPassword: TENANT_PASSWORD,
+            }, tenantAccept.json.accessToken);
+            assert.equal(tenantChanged.status, 200, JSON.stringify(tenantChanged.json));
             const tenantLogin = await call('POST', '/v1/auth/login', {
               email: `quotas-admin-${tenantSlug}@test.local`,
               password: TENANT_PASSWORD,
@@ -263,7 +303,7 @@ describe('platform api keys and quotas', () => {
     assert.equal(verifyAfter.status, 401);
   });
 
-  it('manages per-org ai/inference/workflow quotas with validation and reset', async () => {
+  it('manages per-org service quotas with validation, sparse updates and reset', async () => {
     const defaults = await call('GET', '/v1/platform/quotas/defaults', undefined, platformToken);
     assert.equal(defaults.status, 200, JSON.stringify(defaults.json));
     assert.ok(defaults.json.defaults.ai.requestsPerMin >= 1);
@@ -272,8 +312,22 @@ describe('platform api keys and quotas', () => {
     assert.equal(defaults.json.defaults.ai.requestsPerDay, 10080);
     assert.equal(defaults.json.defaults.workflow.concurrentExecutions, 10);
     assert.equal(defaults.json.defaults.workflow.executionsPerHour, 1_000_000);
-    assert.ok(defaults.json.defaults.inference.requestsPerMin >= 1);
+    assert.equal(defaults.json.defaults.inference.requestsPerMin, 10);
+    assert.equal(defaults.json.defaults.inference.requestsPer5h, 100);
+    assert.equal(defaults.json.defaults.inference.requestsPerDay, 200);
+    assert.equal(defaults.json.defaults.inference.unlimited, false);
     assert.ok(defaults.json.defaults.workflow.requestsPerMin >= 1);
+    for (const service of ['base', 'ocs', 'faststore']) {
+      assert.equal(defaults.json.defaults[service].requestsPerMin, 120);
+      assert.equal(defaults.json.defaults[service].requestsPer5h, 36_000);
+      assert.equal(defaults.json.defaults[service].requestsPerDay, 172_800);
+      assert.equal(defaults.json.defaults[service].tokensPerDay, null);
+      assert.equal(defaults.json.defaults[service].executionsPerHour, null);
+      assert.equal(defaults.json.defaults[service].concurrentExecutions, null);
+    }
+    assert.equal(defaults.json.defaults.ocs.storageQuotaBytes, 5 * 1024 ** 3);
+    assert.equal(defaults.json.defaults.base.storageQuotaBytes, null);
+    assert.equal(defaults.json.defaults.faststore.storageQuotaBytes, null);
 
     const before = await call('GET', `/v1/platform/orgs/${tenantOrgId}/quotas`, undefined, platformToken);
     assert.equal(before.status, 200, JSON.stringify(before.json));
@@ -299,9 +353,25 @@ describe('platform api keys and quotas', () => {
 
     // Service/field matrix is enforced (validation runs before step-up).
     const badService = await call('PUT', `/v1/platform/orgs/${tenantOrgId}/quotas`, {
-      service: 'ocs', requestsPerMin: 10,
+      service: 'queue', requestsPerMin: 10,
     }, platformToken);
     assert.equal(badService.status, 400);
+    const badStorageService = await call('PUT', `/v1/platform/orgs/${tenantOrgId}/quotas`, {
+      service: 'base', storageQuotaBytes: null,
+    }, platformToken);
+    assert.equal(badStorageService.status, 400);
+    const badStorageRange = await call('PUT', `/v1/platform/orgs/${tenantOrgId}/quotas`, {
+      service: 'ocs', storageQuotaBytes: 1023,
+    }, platformToken);
+    assert.equal(badStorageRange.status, 400);
+    const badStorageMax = await call('PUT', `/v1/platform/orgs/${tenantOrgId}/quotas`, {
+      service: 'ocs', storageQuotaBytes: 1024 ** 4 + 1,
+    }, platformToken);
+    assert.equal(badStorageMax.status, 400);
+    const badTokenService = await call('PUT', `/v1/platform/orgs/${tenantOrgId}/quotas`, {
+      service: 'faststore', tokensPerDay: 10,
+    }, platformToken);
+    assert.equal(badTokenService.status, 400);
     const badField = await call('PUT', `/v1/platform/orgs/${tenantOrgId}/quotas`, {
       service: 'ai', executionsPerHour: 10,
     }, platformToken);
@@ -325,11 +395,83 @@ describe('platform api keys and quotas', () => {
     assert.equal(flow.status, 200, JSON.stringify(flow.json));
     assert.equal(flow.json.effective.executionsPerHour, 500);
 
+    const ocs = await call('PUT', `/v1/platform/orgs/${tenantOrgId}/quotas`, {
+      service: 'ocs', requestsPerMin: 130, requestsPer5h: 39_000, requestsPerDay: 187_200,
+      storageQuotaBytes: 1024 ** 4,
+    }, platformToken, { 'x-platform-step-up': await stepUp('org:quota:update') });
+    assert.equal(ocs.status, 200, JSON.stringify(ocs.json));
+    assert.equal(ocs.json.quota.storage_quota_bytes, 1024 ** 4);
+    assert.equal(ocs.json.effective.storageQuotaBytes, 1024 ** 4);
+    assert.equal(ocs.json.effective.overrides.storageQuotaBytes, true);
+
+    const ocsUnlimited = await call('PUT', `/v1/platform/orgs/${tenantOrgId}/quotas`, {
+      service: 'ocs', unlimited: true,
+    }, platformToken, { 'x-platform-step-up': await stepUp('org:quota:update') });
+    assert.equal(ocsUnlimited.status, 200, JSON.stringify(ocsUnlimited.json));
+    assert.equal(ocsUnlimited.json.effective.unlimited, true);
+    assert.equal(ocsUnlimited.json.effective.requestsPerMin, 130, 'sparse unlimited update preserves request overrides');
+    assert.equal(ocsUnlimited.json.effective.storageQuotaBytes, 1024 ** 4, 'sparse unlimited update preserves byte overrides');
+
+    const ocsInternal = await call('GET', `/internal/quotas?orgId=${tenantOrgId}&service=ocs`);
+    assert.equal(ocsInternal.status, 200, JSON.stringify(ocsInternal.json));
+    assert.equal(ocsInternal.json.storageQuotaBytes, 1024 ** 4);
+    assert.equal(ocsInternal.json.unlimited, true);
+    const ocsList = await call('GET', '/v1/platform/quotas?service=ocs', undefined, platformToken);
+    assert.equal(ocsList.status, 200, JSON.stringify(ocsList.json));
+    assert.equal(ocsList.json.items[0].storage_quota_bytes, 1024 ** 4);
+
+    const ocsInherited = await call('PUT', `/v1/platform/orgs/${tenantOrgId}/quotas`, {
+      service: 'ocs', unlimited: false, storageQuotaBytes: null,
+    }, platformToken, { 'x-platform-step-up': await stepUp('org:quota:update') });
+    assert.equal(ocsInherited.status, 200, JSON.stringify(ocsInherited.json));
+    assert.equal(ocsInherited.json.quota.storage_quota_bytes, null);
+    assert.equal(ocsInherited.json.effective.storageQuotaBytes, 5 * 1024 ** 3);
+    assert.equal(ocsInherited.json.effective.overrides.storageQuotaBytes, false);
+    assert.equal(ocsInherited.json.effective.requestsPerMin, 130, 'clearing bytes preserves request overrides');
+    const storageNullOnly = await call('PUT', `/v1/platform/orgs/${tenantOrgId}/quotas`, {
+      service: 'ocs', storageQuotaBytes: null,
+    }, platformToken, { 'x-platform-step-up': await stepUp('org:quota:update') });
+    assert.equal(storageNullOnly.status, 200, JSON.stringify(storageNullOnly.json));
+    assert.equal(storageNullOnly.json.effective.storageQuotaBytes, 5 * 1024 ** 3);
+    assert.equal(storageNullOnly.json.effective.requestsPerMin, 130);
+
+    for (const [service, rpm] of [['base', 77], ['faststore', 88]] as const) {
+      const saved = await call('PUT', `/v1/platform/orgs/${tenantOrgId}/quotas`, {
+        service, requestsPerMin: rpm,
+      }, platformToken, { 'x-platform-step-up': await stepUp('org:quota:update') });
+      assert.equal(saved.status, 200, JSON.stringify(saved.json));
+      assert.equal(saved.json.effective.requestsPerMin, rpm);
+      assert.equal(saved.json.effective.requestsPer5h, 36_000);
+      assert.equal(saved.json.effective.requestsPerDay, 172_800);
+      assert.equal(saved.json.effective.storageQuotaBytes, null);
+      const internal = await call('GET', `/internal/quotas?orgId=${tenantOrgId}&service=${service}`);
+      assert.equal(internal.status, 200, JSON.stringify(internal.json));
+      assert.equal(internal.json.requestsPerMin, rpm);
+    }
+
+    const unlimited = await call('PUT', `/v1/platform/orgs/${tenantOrgId}/quotas`, {
+      service: 'inference', unlimited: true, reason: 'unlimited inference smoke',
+    }, platformToken, { 'x-platform-step-up': await stepUp('org:quota:update') });
+    assert.equal(unlimited.status, 200, JSON.stringify(unlimited.json));
+    assert.equal(unlimited.json.effective.unlimited, true);
+    assert.equal(unlimited.json.quota.unlimited, true);
+
     const after = await call('GET', `/v1/platform/orgs/${tenantOrgId}/quotas`, undefined, platformToken);
     assert.equal(after.status, 200, JSON.stringify(after.json));
     assert.equal(after.json.quotas.ai.overridden, true);
     assert.equal(after.json.quotas.workflow.overridden, true);
-    assert.equal(after.json.quotas.inference.overridden, false);
+    assert.equal(after.json.quotas.inference.overridden, true);
+    assert.equal(after.json.quotas.inference.unlimited, true);
+    assert.equal(after.json.quotas.ocs.overridden, true);
+    assert.equal(after.json.quotas.ocs.unlimited, false);
+    assert.equal(after.json.overrides.find((row: any) => row.service === 'inference').unlimited, true);
+
+    const numericWhileUnlimited = await call('PUT', `/v1/platform/orgs/${tenantOrgId}/quotas`, {
+      service: 'inference', requestsPerMin: 42,
+    }, platformToken, { 'x-platform-step-up': await stepUp('org:quota:update') });
+    assert.equal(numericWhileUnlimited.status, 200, JSON.stringify(numericWhileUnlimited.json));
+    assert.equal(numericWhileUnlimited.json.effective.unlimited, true);
+    assert.equal(numericWhileUnlimited.json.quota.requests_per_min, 42);
 
     const all = await call('GET', '/v1/platform/quotas?service=ai', undefined, platformToken);
     assert.equal(all.status, 200, JSON.stringify(all.json));
@@ -340,6 +482,17 @@ describe('platform api keys and quotas', () => {
     assert.equal(internal.status, 200, JSON.stringify(internal.json));
     assert.equal(internal.json.requestsPerMin, 120);
     assert.equal(internal.json.requestsPer5h, 50000);
+    const unlimitedInternal = await call('GET', `/internal/quotas?orgId=${tenantOrgId}&service=inference`);
+    assert.equal(unlimitedInternal.status, 200, JSON.stringify(unlimitedInternal.json));
+    assert.equal(unlimitedInternal.json.unlimited, true);
+    assert.equal(unlimitedInternal.json.requestsPerMin, 42);
+
+    const limitedAgain = await call('PUT', `/v1/platform/orgs/${tenantOrgId}/quotas`, {
+      service: 'inference', unlimited: false, requestsPerMin: null,
+    }, platformToken, { 'x-platform-step-up': await stepUp('org:quota:update') });
+    assert.equal(limitedAgain.status, 200, JSON.stringify(limitedAgain.json));
+    assert.equal(limitedAgain.json.effective.unlimited, false);
+    assert.equal(limitedAgain.json.effective.requestsPerMin, 10);
 
     const invalidCheck = await call('POST', '/internal/quota/check', {
       subject: 'org:test', service: 'ai', limits: { minute: 1, fiveHour: 0, day: 10 },
@@ -379,6 +532,9 @@ describe('platform api keys and quotas', () => {
     assert.equal(quotas.json.quotas.ai.requestsPer5h, 2100);
     assert.equal(quotas.json.quotas.workflow.concurrentExecutions, 5);
     assert.equal(quotas.json.quotas.workflow.overridden, true);
+    assert.equal(quotas.json.quotas.base.requestsPerMin, 77);
+    assert.equal(quotas.json.quotas.ocs.storageQuotaBytes, 5 * 1024 ** 3);
+    assert.equal(quotas.json.quotas.faststore.requestsPerDay, 172_800);
     assert.ok(Array.isArray(quotas.json.overrides));
 
     const crossOrg = await call('GET', `/v1/orgs/${platformOrgId}`, undefined, tenantToken);

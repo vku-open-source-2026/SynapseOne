@@ -67,6 +67,12 @@ function parseColumns(text) {
     .filter((c) => c.name);
 }
 
+function validateWarehouseName(name, label) {
+  if (!name) return `${label} is required.`;
+  if (name.length > 120) return `${label} must be at most 120 characters.`;
+  return '';
+}
+
 export default function SynapseWarehouse() {
   const { headers } = useAuth();
   const [tab, setTab] = useState('datasets');
@@ -99,6 +105,12 @@ export default function SynapseWarehouse() {
   const [createErr, setCreateErr] = useState(null);
   const [creating, setCreating] = useState(false);
 
+  const [renamingDataset, setRenamingDataset] = useState(null);
+  const [datasetRenameName, setDatasetRenameName] = useState('');
+  const [datasetRenameErr, setDatasetRenameErr] = useState(null);
+  const [datasetRenameValidation, setDatasetRenameValidation] = useState('');
+  const [datasetRenameBusy, setDatasetRenameBusy] = useState(false);
+
   const [jobOpen, setJobOpen] = useState(false);
   const [jobName, setJobName] = useState('');
   const [jobMode, setJobMode] = useState('batch');
@@ -118,6 +130,12 @@ export default function SynapseWarehouse() {
   const [ocsPreviewBusy, setOcsPreviewBusy] = useState(false);
   const [jobErr, setJobErr] = useState(null);
   const [jobSaving, setJobSaving] = useState(false);
+
+  const [renamingJob, setRenamingJob] = useState(null);
+  const [jobRenameName, setJobRenameName] = useState('');
+  const [jobRenameErr, setJobRenameErr] = useState(null);
+  const [jobRenameValidation, setJobRenameValidation] = useState('');
+  const [jobRenameBusy, setJobRenameBusy] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -197,14 +215,43 @@ export default function SynapseWarehouse() {
     }
   };
 
-  const renameDataset = async (d) => {
-    const name = window.prompt('Dataset display name', d.name || d.id);
-    if (name === null) return;
+  const openRenameDataset = (d) => {
+    setRenamingDataset(d);
+    setDatasetRenameName(d.name || d.id);
+    setDatasetRenameErr(null);
+    setDatasetRenameValidation('');
+  };
+
+  const closeRenameDataset = () => {
+    if (datasetRenameBusy) return;
+    setRenamingDataset(null);
+  };
+
+  const saveRenameDataset = async (e) => {
+    e.preventDefault();
+    if (!renamingDataset || datasetRenameBusy) return;
+    const name = datasetRenameName.trim();
+    const validation = validateWarehouseName(name, 'Dataset display name');
+    if (validation) {
+      setDatasetRenameValidation(validation);
+      setDatasetRenameErr(null);
+      return;
+    }
+    if (name === (renamingDataset.name || renamingDataset.id).trim()) {
+      setDatasetRenameValidation('Dataset display name is unchanged.');
+      return;
+    }
+    setDatasetRenameBusy(true);
+    setDatasetRenameErr(null);
+    setDatasetRenameValidation('');
     try {
-      await api.warehouseUpdateDataset(d.id, { name }, headers);
+      await api.warehouseUpdateDataset(renamingDataset.id, { name }, headers);
       await load();
+      setRenamingDataset(null);
     } catch (e) {
-      setErr(e);
+      setDatasetRenameErr(e);
+    } finally {
+      setDatasetRenameBusy(false);
     }
   };
 
@@ -348,14 +395,43 @@ export default function SynapseWarehouse() {
     }
   };
 
-  const renameJob = async (job) => {
-    const name = window.prompt('ETL job name', job.name || job.id);
-    if (name === null) return;
+  const openRenameJob = (job) => {
+    setRenamingJob(job);
+    setJobRenameName(job.name || job.id);
+    setJobRenameErr(null);
+    setJobRenameValidation('');
+  };
+
+  const closeRenameJob = () => {
+    if (jobRenameBusy) return;
+    setRenamingJob(null);
+  };
+
+  const saveRenameJob = async (e) => {
+    e.preventDefault();
+    if (!renamingJob || jobRenameBusy) return;
+    const name = jobRenameName.trim();
+    const validation = validateWarehouseName(name, 'ETL job name');
+    if (validation) {
+      setJobRenameValidation(validation);
+      setJobRenameErr(null);
+      return;
+    }
+    if (name === (renamingJob.name || renamingJob.id).trim()) {
+      setJobRenameValidation('ETL job name is unchanged.');
+      return;
+    }
+    setJobRenameBusy(true);
+    setJobRenameErr(null);
+    setJobRenameValidation('');
     try {
-      await api.warehouseUpdateJob(job.id, { name }, headers);
+      await api.warehouseUpdateJob(renamingJob.id, { name }, headers);
       await load();
+      setRenamingJob(null);
     } catch (e) {
-      setErr(e);
+      setJobRenameErr(e);
+    } finally {
+      setJobRenameBusy(false);
     }
   };
 
@@ -445,12 +521,17 @@ export default function SynapseWarehouse() {
                   </td>
                   <td className="py-2 pr-4 tabular-nums">{fmtNumber(d.rowCount)}</td>
                   <td className="py-2 pr-4 text-xs text-normal-text">
-                    {(d.columns || []).map((c) => `${c.name}:${c.type}`).join(', ') || '–'}
+                    {d.columns?.length ? (
+                      <details>
+                        <summary className="cursor-pointer text-main-blue">{d.columns.length} columns</summary>
+                        <p className="mt-1 max-w-xs font-mono text-[11px]">{d.columns.map((c) => `${c.name}:${c.type}`).join(', ')}</p>
+                      </details>
+                    ) : '–'}
                   </td>
                   <td className="py-2 pr-4 text-xs text-normal-text whitespace-nowrap">{fmtTime(d.createdAt)}</td>
                   <td className="py-2 pr-4 whitespace-nowrap">
                     <button type="button" className="text-xs text-main-blue hover:underline mr-3" onClick={() => useDataset(d.id)}>Query</button>
-                    <button type="button" className="text-xs text-main-blue hover:underline mr-3" onClick={() => renameDataset(d)}>Rename</button>
+                    <button type="button" className="text-xs text-main-blue hover:underline mr-3" onClick={() => openRenameDataset(d)}>Rename</button>
                     <button type="button" className="text-xs text-red-500 hover:underline" onClick={() => deleteDataset(d.id)}>Delete</button>
                   </td>
                 </tr>
@@ -552,7 +633,7 @@ export default function SynapseWarehouse() {
                         </button>
                       ) : null}
                       {(j.mode !== 'stream' || j.status !== 'running') && (
-                        <button type="button" className="text-xs text-main-blue hover:underline mr-3" onClick={() => renameJob(j)}>Rename</button>
+                        <button type="button" className="text-xs text-main-blue hover:underline mr-3" onClick={() => openRenameJob(j)}>Rename</button>
                       )}
                       <button type="button" className="text-xs text-red-500 hover:underline" onClick={() => deleteJob(j.id)}>
                         <FontAwesomeIcon icon={faTrash} className="mr-1" />Delete
@@ -640,12 +721,12 @@ export default function SynapseWarehouse() {
         <Field label="Job name"><Input value={jobName} onChange={(e) => setJobName(e.target.value)} placeholder="Daily incident rollup" /></Field>
         <Field label="Mode">
           <select value={jobMode} onChange={(e) => setJobMode(e.target.value)} className="w-full px-3 py-2 rounded-2xl border border-slate-200 text-sm">
-            <option value="batch">batch SQL</option>
-            <option value="stream">stream (continuous)</option>
-            <option value="base">base snapshot → warehouse (Path A)</option>
-            <option value="lakehouse">base → lakehouse change log (Path B)</option>
-            <option value="lakehouse-c">lakehouse → warehouse (Path C)</option>
-            <option value="ocs">ocs file (csv / jsonl / parquet)</option>
+            <option value="batch">SQL query</option>
+            <option value="stream">Continuous stream</option>
+            <option value="base">Import Base collection</option>
+            <option value="lakehouse">Sync Base changes to Lakehouse</option>
+            <option value="lakehouse-c">Import Lakehouse table</option>
+            <option value="ocs">Import object storage file</option>
           </select>
         </Field>
         {jobMode !== 'lakehouse' && (
@@ -745,6 +826,78 @@ export default function SynapseWarehouse() {
           <Btn kind="ghost" onClick={() => setJobOpen(false)}>Cancel</Btn>
         </div>
       </Modal>
+
+      {renamingDataset && (
+        <Modal title="Rename dataset" onClose={closeRenameDataset}>
+          <form onSubmit={saveRenameDataset} className="space-y-4" noValidate>
+            {(datasetRenameValidation || datasetRenameErr) && (
+              <div id="warehouse-dataset-rename-error" className="mb-3">
+                {datasetRenameValidation ? (
+                  <p role="alert" className="rounded-2xl bg-red-500/10 px-4 py-3 text-sm text-red-700">
+                    {datasetRenameValidation}
+                  </p>
+                ) : <Err e={datasetRenameErr} />}
+              </div>
+            )}
+            <Field label="Dataset display name" desc={`Dataset id: ${renamingDataset.id}`}>
+              <Input
+                value={datasetRenameName}
+                onChange={(e) => {
+                  setDatasetRenameName(e.target.value);
+                  setDatasetRenameValidation('');
+                  setDatasetRenameErr(null);
+                }}
+                required
+                maxLength={120}
+                autoFocus
+                disabled={datasetRenameBusy}
+                aria-invalid={datasetRenameValidation || datasetRenameErr ? true : undefined}
+                aria-describedby={datasetRenameValidation || datasetRenameErr ? 'warehouse-dataset-rename-error' : undefined}
+              />
+            </Field>
+            <div className="flex justify-end gap-2 pt-2">
+              <Btn kind="secondary" onClick={closeRenameDataset} disabled={datasetRenameBusy}>Cancel</Btn>
+              <Btn kind="primary" type="submit" loading={datasetRenameBusy}>Save name</Btn>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {renamingJob && (
+        <Modal title="Rename ETL job" onClose={closeRenameJob}>
+          <form onSubmit={saveRenameJob} className="space-y-4" noValidate>
+            {(jobRenameValidation || jobRenameErr) && (
+              <div id="warehouse-job-rename-error" className="mb-3">
+                {jobRenameValidation ? (
+                  <p role="alert" className="rounded-2xl bg-red-500/10 px-4 py-3 text-sm text-red-700">
+                    {jobRenameValidation}
+                  </p>
+                ) : <Err e={jobRenameErr} />}
+              </div>
+            )}
+            <Field label="ETL job name" desc={`Job id: ${renamingJob.id}`}>
+              <Input
+                value={jobRenameName}
+                onChange={(e) => {
+                  setJobRenameName(e.target.value);
+                  setJobRenameValidation('');
+                  setJobRenameErr(null);
+                }}
+                required
+                maxLength={120}
+                autoFocus
+                disabled={jobRenameBusy}
+                aria-invalid={jobRenameValidation || jobRenameErr ? true : undefined}
+                aria-describedby={jobRenameValidation || jobRenameErr ? 'warehouse-job-rename-error' : undefined}
+              />
+            </Field>
+            <div className="flex justify-end gap-2 pt-2">
+              <Btn kind="secondary" onClick={closeRenameJob} disabled={jobRenameBusy}>Cancel</Btn>
+              <Btn kind="primary" type="submit" loading={jobRenameBusy}>Save name</Btn>
+            </div>
+          </form>
+        </Modal>
+      )}
     </div>
   );
 }

@@ -12,6 +12,7 @@ pub mod backend;
 pub mod config;
 pub mod ocs;
 pub mod ocs_api;
+pub mod quota;
 pub mod s3;
 pub mod util;
 
@@ -23,7 +24,11 @@ pub use config::Config;
 pub struct AppState {
     pub backend: Backend,
     pub config: Config,
+    pub quotas: crate::quota::OrgQuotaResolver,
 }
 
 #[derive(Clone, Debug)]
 pub struct Tenant(pub String);
+
+#[derive(Clone, Debug)]
+pub struct QuotaOrg(pub Option<String>);

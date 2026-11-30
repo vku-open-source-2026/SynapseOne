@@ -63,6 +63,16 @@ const SAMPLE_DOC = JSON.stringify(
   2,
 );
 
+const DATABASE_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+
+function validateDatabaseName(name) {
+  if (!name) return 'Database name is required.';
+  if (!DATABASE_NAME_PATTERN.test(name)) {
+    return 'Use 1–64 letters, numbers, _ or -; start with a letter.';
+  }
+  return '';
+}
+
 export default function SynapseBase() {
   const { headers } = useAuth();
   const [collections, setCollections] = useState([]);
@@ -83,6 +93,19 @@ export default function SynapseBase() {
   const [docSearch, setDocSearch] = useState('');
 
   // Modals
+  const [createDbOpen, setCreateDbOpen] = useState(false);
+  const [newDbName, setNewDbName] = useState('');
+  const [creatingDb, setCreatingDb] = useState(false);
+  const [createDbErr, setCreateDbErr] = useState(null);
+  const [createDbValidation, setCreateDbValidation] = useState('');
+
+  const [renameDbOpen, setRenameDbOpen] = useState(false);
+  const [renameDbSource, setRenameDbSource] = useState('');
+  const [renameDbName, setRenameDbName] = useState('');
+  const [renamingDb, setRenamingDb] = useState(false);
+  const [renameDbErr, setRenameDbErr] = useState(null);
+  const [renameDbValidation, setRenameDbValidation] = useState('');
+
   const [createColOpen, setCreateColOpen] = useState(false);
   const [newColName, setNewColName] = useState('');
   const [newColDesc, setNewColDesc] = useState('');
@@ -402,30 +425,86 @@ export default function SynapseBase() {
     }
   };
 
-  const handleCreateDatabase = async () => {
-    const name = window.prompt('New database name (letters, numbers, _ or -):');
-    if (!name || !name.trim()) return;
+  const openCreateDatabase = () => {
+    setNewDbName('');
+    setCreateDbErr(null);
+    setCreateDbValidation('');
+    setCreateDbOpen(true);
+  };
+
+  const closeCreateDatabase = () => {
+    if (creatingDb) return;
+    setCreateDbOpen(false);
+  };
+
+  const handleCreateDatabase = async (e) => {
+    e.preventDefault();
+    if (creatingDb) return;
+    const name = newDbName.trim();
+    const validation = validateDatabaseName(name);
+    if (validation) {
+      setCreateDbValidation(validation);
+      return;
+    }
+    setCreatingDb(true);
+    setCreateDbErr(null);
+    setCreateDbValidation('');
     try {
-      await api.baseCreateDatabase({ name: name.trim() }, headers);
+      await api.baseCreateDatabase({ name }, headers);
       await loadDatabases();
       setSelectedCol(null);
-      setSelectedDb(name.trim());
+      setSelectedDb(name);
+      setCreateDbOpen(false);
+      setNewDbName('');
     } catch (e) {
-      setErr(e);
+      setCreateDbErr(e);
+    } finally {
+      setCreatingDb(false);
     }
   };
 
-  const handleRenameDatabase = async () => {
+  const openRenameDatabase = () => {
     if (!selectedDb) return;
-    const nextName = window.prompt('Database name', selectedDb);
-    if (!nextName || !nextName.trim() || nextName.trim() === selectedDb) return;
+    setRenameDbSource(selectedDb);
+    setRenameDbName(selectedDb);
+    setRenameDbErr(null);
+    setRenameDbValidation('');
+    setRenameDbOpen(true);
+  };
+
+  const closeRenameDatabase = () => {
+    if (renamingDb) return;
+    setRenameDbOpen(false);
+    setRenameDbSource('');
+  };
+
+  const handleRenameDatabase = async (e) => {
+    e.preventDefault();
+    if (!renameDbSource || renamingDb) return;
+    const nextName = renameDbName.trim();
+    const validation = validateDatabaseName(nextName);
+    if (validation) {
+      setRenameDbValidation(validation);
+      return;
+    }
+    if (nextName === renameDbSource) {
+      setRenameDbValidation('Database name is unchanged.');
+      return;
+    }
+    setRenamingDb(true);
+    setRenameDbErr(null);
+    setRenameDbValidation('');
     try {
-      await api.baseUpdateDatabase(selectedDb, { name: nextName.trim() }, headers);
+      await api.baseUpdateDatabase(renameDbSource, { name: nextName }, headers);
       await loadDatabases();
-      setSelectedDb(nextName.trim());
-      await loadCollections();
+      setSelectedCol(null);
+      setSelectedDb(nextName);
+      setRenameDbOpen(false);
+      setRenameDbSource('');
     } catch (e) {
-      setErr(e);
+      setRenameDbErr(e);
+    } finally {
+      setRenamingDb(false);
     }
   };
 
@@ -501,14 +580,16 @@ export default function SynapseBase() {
                 ))}
               </select>
               <button
-                onClick={handleCreateDatabase}
+                type="button"
+                onClick={openCreateDatabase}
                 title="New database"
                 className="px-2 py-1.5 rounded-xl border border-slate-200 text-xs text-main-blue hover:bg-main-blue/10"
               >
                 <FontAwesomeIcon icon={faPlus} />
               </button>
               <button
-                onClick={handleRenameDatabase}
+                type="button"
+                onClick={openRenameDatabase}
                 disabled={!selectedDb}
                 title="Rename database"
                 className="px-2 py-1.5 rounded-xl border border-slate-200 text-xs text-main-blue hover:bg-main-blue/10 disabled:opacity-40 disabled:cursor-not-allowed"
@@ -917,15 +998,90 @@ export default function SynapseBase() {
         </div>
       </div>
 
+      {/* Modal: Create Database */}
+      {createDbOpen && (
+        <Modal title="New database" onClose={closeCreateDatabase}>
+          <form onSubmit={handleCreateDatabase} className="space-y-4" noValidate>
+            {(createDbValidation || createDbErr) && (
+              <div id="base-database-create-error" className="mb-3">
+                {createDbValidation ? (
+                  <p role="alert" className="rounded-2xl bg-red-500/10 px-4 py-3 text-sm text-red-700">
+                    {createDbValidation}
+                  </p>
+                ) : <Err e={createDbErr} />}
+              </div>
+            )}
+            <Field label="Database name">
+              <Input
+                value={newDbName}
+                onChange={(e) => {
+                  setNewDbName(e.target.value);
+                  setCreateDbValidation('');
+                  setCreateDbErr(null);
+                }}
+                placeholder="e.g. customer_data"
+                required
+                maxLength={64}
+                autoFocus
+                disabled={creatingDb}
+                aria-invalid={createDbValidation || createDbErr ? true : undefined}
+                aria-describedby={createDbValidation || createDbErr ? 'base-database-create-error' : undefined}
+              />
+            </Field>
+            <div className="flex justify-end gap-2 pt-2">
+              <Btn kind="secondary" onClick={closeCreateDatabase} disabled={creatingDb}>Cancel</Btn>
+              <Btn kind="primary" type="submit" loading={creatingDb}>Create database</Btn>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {/* Modal: Rename Database */}
+      {renameDbOpen && (
+        <Modal title="Rename database" onClose={closeRenameDatabase}>
+          <form onSubmit={handleRenameDatabase} className="space-y-4" noValidate>
+            {(renameDbValidation || renameDbErr) && (
+              <div id="base-database-rename-error" className="mb-3">
+                {renameDbValidation ? (
+                  <p role="alert" className="rounded-2xl bg-red-500/10 px-4 py-3 text-sm text-red-700">
+                    {renameDbValidation}
+                  </p>
+                ) : <Err e={renameDbErr} />}
+              </div>
+            )}
+            <Field label="Database name">
+              <Input
+                value={renameDbName}
+                onChange={(e) => {
+                  setRenameDbName(e.target.value);
+                  setRenameDbValidation('');
+                  setRenameDbErr(null);
+                }}
+                required
+                maxLength={64}
+                autoFocus
+                disabled={renamingDb}
+                aria-invalid={renameDbValidation || renameDbErr ? true : undefined}
+                aria-describedby={renameDbValidation || renameDbErr ? 'base-database-rename-error' : undefined}
+              />
+            </Field>
+            <div className="flex justify-end gap-2 pt-2">
+              <Btn kind="secondary" onClick={closeRenameDatabase} disabled={renamingDb}>Cancel</Btn>
+              <Btn kind="primary" type="submit" loading={renamingDb}>Save name</Btn>
+            </div>
+          </form>
+        </Modal>
+      )}
+
       {/* Modal: Quarantined outbox events */}
       {outboxOpen && (
         <Modal title="SynapseBase Outbox" onClose={() => setOutboxOpen(false)}>
           <div className="space-y-3">
-            <p className="text-xs text-normal-text">
-              Events that exhausted retries or hit a permanent payload error. An operator can replay
-              them from the internal outbox endpoint after fixing the cause; event ids are preserved
-              for downstream deduplication.
-            </p>
+            <p className="text-xs text-normal-text">Failed events waiting for replay. Event IDs are preserved for deduplication.</p>
+            <details className="text-xs text-normal-text">
+              <summary className="cursor-pointer text-main-blue">How replay works</summary>
+              <p className="mt-1">Fix the cause, then replay from the internal outbox endpoint.</p>
+            </details>
             <div className="flex justify-end">
               <Btn kind="secondary" onClick={loadOutbox} loading={outboxLoading}>
                 <FontAwesomeIcon icon={faRotateRight} className="mr-1.5" /> Refresh

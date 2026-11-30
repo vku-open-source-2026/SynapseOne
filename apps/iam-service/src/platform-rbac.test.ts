@@ -85,15 +85,24 @@ describe('platform RBAC matrix', () => {
           password: 'RbacOwnerTest!2345',
         });
         assert.equal(accepted.status, 201, JSON.stringify(accepted.json));
-        const setup = await call('POST', '/v1/auth/mfa/totp/setup', {}, accepted.json.accessToken);
+        const changed = await call('POST', '/v1/auth/password/change', {
+          currentPassword: 'RbacOwnerTest!2345',
+          newPassword: 'RbacOwnerChanged!2345',
+        }, accepted.json.accessToken);
+        assert.equal(changed.status, 200, JSON.stringify(changed.json));
+        const login = await call('POST', '/v1/auth/login', {
+          email: 'rbac-owner@test.local', password: 'RbacOwnerChanged!2345', orgSlug: 'synapseone-platform',
+        });
+        assert.equal(login.status, 200, JSON.stringify(login.json));
+        const setup = await call('POST', '/v1/auth/mfa/totp/setup', {}, login.json.accessToken);
         assert.equal(setup.status, 200);
         const enable = await call('POST', '/v1/auth/mfa/totp/enable', {
           code: totp(base32Decode(setup.json.secret)),
-        }, accepted.json.accessToken);
+        }, login.json.accessToken);
         assert.equal(enable.status, 200);
         const session = await call('POST', '/v1/platform/session', {
           recoveryCode: enable.json.recoveryCodes[0],
-        }, accepted.json.accessToken);
+        }, login.json.accessToken);
         assert.equal(session.status, 200, JSON.stringify(session.json));
         ownerToken = session.json.accessToken;
 

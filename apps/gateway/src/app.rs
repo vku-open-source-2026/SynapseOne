@@ -1124,6 +1124,9 @@ async fn admit_service_quota(
         },
     };
     let quota = lookup.quota;
+    if quota.unlimited {
+        return Ok(None);
+    }
     let execution = service == QuotaService::Workflow && consumes_workflow_execution(method, path);
 
     // One atomic IAM admission is shared by normal execute/test-run/inference-job
@@ -1192,12 +1195,15 @@ async fn admit_service_quota(
     };
 
     if service != QuotaService::Workflow {
-        if let (Some(org), Some(limit)) = (org_id.as_deref(), quota.tokens_per_day) {
+        if let (Some(_), Some(limit)) = (org_id.as_deref(), quota.tokens_per_day) {
             let meter = state.quotas.meter(bucket.as_str()).await;
             let used = match service {
                 QuotaService::Ai => meter.tokens_today_ai,
                 QuotaService::Inference => meter.tokens_today_inference,
-                QuotaService::Workflow => 0,
+                QuotaService::Workflow
+                | QuotaService::Base
+                | QuotaService::Ocs
+                | QuotaService::Faststore => 0,
             };
             if used >= limit {
                 update_meta(meta, |meta| meta.error = Some("quota_exceeded".into()));

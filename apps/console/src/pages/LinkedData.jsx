@@ -343,7 +343,7 @@ export default function LinkedData() {
             <Card>
               <h3 className="text-sm font-semibold text-main-text mb-1">Attribute schema (registry)</h3>
               <p className="text-xs text-normal-text mb-3">
-                Default deny: fields not listed here are stored but never exported. Reserved names (id, type, @context, internalId, tenantId, …) are rejected.
+                Only listed fields are exported. Reserved names are rejected.
               </p>
               <Table head={['Attribute', 'NGSI-LD type', 'Visibility', 'Source field', 'Description', '']}>
                 {attrDraft.map((a, i) => (
@@ -376,10 +376,15 @@ export default function LinkedData() {
 
             <Card>
               <h3 className="text-sm font-semibold text-main-text mb-1">Ingest records</h3>
-              <p className="text-xs text-normal-text mb-3">
-                Paste one record or an array. <code className="font-mono">id</code> becomes the source id (kept in <code className="font-mono">_core</code>);
-                the public NGSI-LD entity id is <code className="font-mono">urn:ngsi-ld:{detail.entityType}:&lt;id&gt;</code> unless you pass <code className="font-mono">ngsiLdId</code> as an IRI.
-              </p>
+              <p className="text-xs text-normal-text mb-2">Paste one record or an array.</p>
+              <details className="mb-3 text-[11px] text-normal-text">
+                <summary className="cursor-pointer text-main-blue">How IDs are assigned</summary>
+                <p className="mt-1">
+                  <code className="font-mono">id</code> is kept as the source id. The public entity id becomes
+                  {' '}<code className="font-mono">urn:ngsi-ld:{detail.entityType}:&lt;id&gt;</code> unless you supply an IRI in
+                  {' '}<code className="font-mono">ngsiLdId</code>.
+                </p>
+              </details>
               <textarea
                 value={ingestText}
                 onChange={(e) => setIngestText(e.target.value)}

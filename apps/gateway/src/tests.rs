@@ -36,7 +36,9 @@ use crate::config::{
 use crate::headers::{propagate_principal, request_id, sanitize_request_id};
 use crate::metrics::Metrics;
 use crate::quotas::{consumes_workflow_execution, quota_service_for_route, QuotaService};
-use crate::quotas::{QuotaDefaults, ServiceDefaults};
+use crate::quotas::{
+    QuotaDefaults, ServiceDefaults, DEFAULT_STORAGE_QUOTA_BYTES, MAX_STORAGE_QUOTA_BYTES,
+};
 use crate::rate_limit::{LimitResult, RateLimiter};
 use crate::routes::{
     compile_route_path, expand_env, find_route, load_routes, parse_routes_yaml, AuthMode, RouteRule,
@@ -172,6 +174,7 @@ fn step_up_claims() -> Value {
 enum VerifyMode {
     Ok,
     Revoked,
+    PasswordChangeRequired,
     Suspended,
     Down,
     Malformed,
@@ -404,6 +407,9 @@ impl MockIam {
     fn execution_body(&self) -> Option<Value> {
         self.state.execution_body.lock().unwrap().clone()
     }
+    fn set_meter(&self, body: Value) {
+        *self.state.meter.lock().unwrap() = body;
+    }
 }
 
 fn header_value(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -427,6 +433,11 @@ async fn mock_verify(State(state): State<Arc<MockIamState>>) -> Response {
         VerifyMode::Revoked => (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "valid": false, "error": "token_revoked" })),
+        )
+            .into_response(),
+        VerifyMode::PasswordChangeRequired => (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "valid": false, "error": "password_change_required" })),
         )
             .into_response(),
         VerifyMode::Suspended => (
@@ -531,10 +542,13 @@ async fn mock_quotas(
     {
         return Json(body.clone()).into_response();
     }
-    let (rpm, tpd, eph, concurrent) = match service.as_str() {
-        "ai" => (30, Some(1_000_000), None, None),
-        "inference" => (60, Some(1_000_000), None, None),
-        "workflow" => (120, None, Some(1_000), Some(10)),
+    let (rpm, tpd, eph, concurrent, storage) = match service.as_str() {
+        "ai" => (30, Some(1_000_000), None, None, None),
+        "inference" => (10, Some(1_000_000), None, None, None),
+        "workflow" => (120, None, Some(1_000), Some(10), None),
+        "base" => (120, None, None, None, None),
+        "ocs" => (120, None, None, None, Some(DEFAULT_STORAGE_QUOTA_BYTES)),
+        "faststore" => (120, None, None, None, None),
         _ => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -547,11 +561,13 @@ async fn mock_quotas(
         "service": service,
         "orgId": org,
         "requestsPerMin": rpm,
-        "requestsPer5h": rpm * 300,
-        "requestsPerDay": rpm * 1440,
+        "requestsPer5h": if service == "inference" { 100 } else { rpm * 300 },
+        "requestsPerDay": if service == "inference" { 200 } else { rpm * 1440 },
         "tokensPerDay": tpd,
         "executionsPerHour": eph,
         "concurrentExecutions": concurrent,
+        "storageQuotaBytes": storage,
+        "unlimited": false,
         "overridden": false,
     }))
     .into_response()
@@ -580,12 +596,17 @@ async fn mock_quota_check(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let service = parsed
+        .get("service")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let limit = parsed
         .pointer("/limits/minute")
         .and_then(Value::as_u64)
         .unwrap_or(100_000);
     let mut counts = state.check_counts.lock().unwrap();
-    let count = counts.entry(subject).or_insert(0);
+    let count = counts.entry(format!("{service}:{subject}")).or_insert(0);
     *count += 1;
     let allowed = *count <= limit;
     Json(json!({
@@ -827,11 +848,31 @@ fn test_quota_defaults() -> QuotaDefaults {
         tpd,
         eph,
         concurrent,
+        storage_quota_bytes: None,
     };
     QuotaDefaults {
         ai: service(30, Some(1_000_000), None, None),
-        inference: service(60, Some(1_000_000), None, None),
+        inference: ServiceDefaults {
+            rpm: 10,
+            rp5h: 100,
+            rpd: 200,
+            tpd: Some(1_000_000),
+            eph: None,
+            concurrent: None,
+            storage_quota_bytes: None,
+        },
         workflow: service(120, None, Some(1_000), Some(10)),
+        base: service(120, None, None, None),
+        ocs: ServiceDefaults {
+            rpm: 120,
+            rp5h: 36_000,
+            rpd: 172_800,
+            tpd: None,
+            eph: None,
+            concurrent: None,
+            storage_quota_bytes: Some(DEFAULT_STORAGE_QUOTA_BYTES),
+        },
+        faststore: service(120, None, None, None),
     }
 }
 
@@ -2447,6 +2488,20 @@ async fn jwt_auth_gate_and_principal_stamping() {
     assert_eq!(body["error"], "token_revoked");
     assert!(body["message"].as_str().unwrap().contains("revoked"));
 
+    // Mandatory password rotation is preserved as a distinct 403.
+    mock.set_verify(VerifyMode::PasswordChangeRequired);
+    let pending = user_token("tenant-user-pending", "org-1");
+    let response = client
+        .get(format!("{}/v1/orgs", gateway.base))
+        .header("authorization", format!("Bearer {pending}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 403);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"], "password_change_required");
+    assert!(body["message"].as_str().unwrap().contains("Change your password"));
+
     // IAM outage fails closed on protected routes.
     mock.set_verify(VerifyMode::Down);
     let down = user_token("tenant-user-3", "org-1");
@@ -2950,6 +3005,7 @@ async fn inference_quota_per_tenant() {
             json!({
                 "requestsPerMin": 2, "requestsPer5h": 600, "requestsPerDay": 2880,
                 "tokensPerDay": null, "executionsPerHour": null, "concurrentExecutions": null,
+                "unlimited": false,
             }),
         ),
     );
@@ -2991,6 +3047,132 @@ async fn inference_quota_per_tenant() {
     assert!(body["retryAfter"].as_u64().unwrap() >= 1);
 }
 
+#[tokio::test]
+async fn unlimited_inference_quota_bypasses_shared_and_local_limits() {
+    let (iam, mock) = MockIam::spawn().await;
+    let upstream = Upstream::spawn().await;
+    mock.set_key(KeyMode::Valid {
+        account: "a1",
+        org: "o1",
+        scopes: vec!["*"],
+        owner: None,
+    });
+    mock.set_quota_override(
+        "o1",
+        "inference",
+        quota_override(
+            "o1",
+            "inference",
+            json!({
+                "requestsPerMin": 1, "requestsPer5h": 1, "requestsPerDay": 1,
+                "tokensPerDay": 1, "executionsPerHour": null, "concurrentExecutions": null,
+                "unlimited": true,
+            }),
+        ),
+    );
+    mock.set_meter(json!({
+        "orgId": "o1",
+        "tokensToday": { "ai": 0, "inference": 1_000_000 },
+        "workflowExecutionsLastHour": 0,
+    }));
+    let mut config = test_config(&iam.base);
+    config.quota_defaults.inference.rpm = 1;
+    let routes = vec![with_actions(
+        with_service(
+            route("/v1/inference", upstream.base(), AuthMode::Either),
+            "inference",
+        ),
+        vec![("/v1/inference/*", Some("POST"), "inference:Invoke")],
+    )];
+    let gateway = spawn_gateway(config, routes).await;
+    let client = http();
+    for _ in 0..3 {
+        let response = client
+            .post(format!("{}/v1/inference/chat/completions", gateway.base))
+            .header("x-api-key", "k")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+    }
+    assert_eq!(upstream.hits(), 3);
+    assert_eq!(mock.check_hits(), 0, "unlimited quota must not consume shared request windows");
+}
+
+#[tokio::test]
+async fn unlimited_workflow_quota_bypasses_execution_admission() {
+    let (iam, mock) = MockIam::spawn().await;
+    let upstream = Upstream::spawn().await;
+    mock.set_key(KeyMode::Valid {
+        account: "a1",
+        org: "o1",
+        scopes: vec!["*"],
+        owner: None,
+    });
+    mock.set_quota_override(
+        "o1",
+        "workflow",
+        quota_override(
+            "o1",
+            "workflow",
+            json!({
+                "requestsPerMin": 1, "requestsPer5h": 1, "requestsPerDay": 1,
+                "tokensPerDay": null, "executionsPerHour": 1, "concurrentExecutions": 1,
+                "unlimited": true,
+            }),
+        ),
+    );
+    let routes = vec![with_actions(
+        with_service(
+            route("/v1/workflows", upstream.base(), AuthMode::Either),
+            "workflow",
+        ),
+        vec![("/v1/workflows/*", Some("POST"), "workflow:Execute")],
+    )];
+    let gateway = spawn_gateway(test_config(&iam.base), routes).await;
+    let client = http();
+    for _ in 0..3 {
+        let response = client
+            .post(format!("{}/v1/workflows/w1/execute", gateway.base))
+            .header("x-api-key", "k")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+    }
+    assert_eq!(upstream.hits(), 3);
+    assert_eq!(mock.execution_hits(), 0, "unlimited workflow quota must bypass execution admission");
+    assert_eq!(mock.check_hits(), 0, "unlimited workflow quota must bypass request admission");
+}
+
+#[tokio::test]
+async fn unavailable_quota_lookup_is_singleflight_and_negatively_cached() {
+    let (iam, mock) = MockIam::spawn().await;
+    let upstream = Upstream::spawn().await;
+    mock.set_key(KeyMode::Valid {
+        account: "a1", org: "o1", scopes: vec!["*"], owner: None,
+    });
+    mock.set_quota_unavailable(true);
+    let routes = vec![with_service(
+        route("/v1/base", upstream.base(), AuthMode::Either),
+        "base",
+    )];
+    let gateway = spawn_gateway(test_config(&iam.base), routes).await;
+    let hit = || {
+        http().get(format!("{}/v1/base/collections", gateway.base))
+            .header("x-api-key", "k")
+            .send()
+    };
+    let (a, b, c, d, e) = tokio::join!(hit(), hit(), hit(), hit(), hit());
+    for response in [a, b, c, d, e] {
+        assert_eq!(response.unwrap().status(), 200);
+    }
+    assert_eq!(mock.quota_hits(), 1, "concurrent outage lookups share one IAM request");
+    assert_eq!(upstream.hits(), 5);
+}
+
 #[test]
 fn quota_service_routing_matches_typescript_reference() {
     assert_eq!(
@@ -3010,7 +3192,23 @@ fn quota_service_routing_matches_typescript_reference() {
         Some(QuotaService::Workflow)
     );
     assert!(!consumes_workflow_execution("POST", "/mcp"));
-    assert_eq!(quota_service_for_route("/v1/base/collections"), None);
+    assert_eq!(
+        quota_service_for_route("/v1/base/collections"),
+        Some(QuotaService::Base)
+    );
+    assert_eq!(
+        quota_service_for_route("/v1/search"),
+        Some(QuotaService::Base)
+    );
+    assert_eq!(quota_service_for_route("/v1/ocs/signed"), None);
+    assert_eq!(
+        quota_service_for_route("/v1/storage"),
+        Some(QuotaService::Ocs)
+    );
+    assert_eq!(
+        quota_service_for_route("/v1/faststore/keys"),
+        Some(QuotaService::Faststore)
+    );
     assert!(consumes_workflow_execution(
         "POST",
         "/v1/workflows/w1/execute"
@@ -3102,6 +3300,145 @@ async fn ai_quota_override_uses_shared_minute_admission() {
 }
 
 #[tokio::test]
+async fn data_service_routes_use_independent_shared_request_quotas() {
+    let (iam, mock) = MockIam::spawn().await;
+    let upstream = Upstream::spawn().await;
+    mock.set_key(KeyMode::Valid {
+        account: "a1",
+        org: "o1",
+        scopes: vec!["*"],
+        owner: None,
+    });
+    for service in ["base", "ocs", "faststore"] {
+        mock.set_quota_override(
+            "o1",
+            service,
+            quota_override(
+                "o1",
+                service,
+                json!({
+                    "requestsPerMin": if service == "base" { 2 } else { 1 },
+                    "requestsPer5h": 600,
+                    "requestsPerDay": 2_880,
+                    "tokensPerDay": null,
+                    "executionsPerHour": null,
+                    "concurrentExecutions": null,
+                    "storageQuotaBytes": if service == "ocs" { json!(MAX_STORAGE_QUOTA_BYTES) } else { Value::Null },
+                    "unlimited": false,
+                }),
+            ),
+        );
+    }
+    let routes = vec![
+        with_service(route("/v1/base", upstream.base(), AuthMode::Either), "base"),
+        with_service(
+            route("/v1/search", upstream.base(), AuthMode::Either),
+            "base",
+        ),
+        with_service(route("/v1/ocs", upstream.base(), AuthMode::Either), "ocs"),
+        with_service(
+            route("/v1/ocs/signed", upstream.base(), AuthMode::Either),
+            "ocs",
+        ),
+        with_service(
+            route("/v1/storage", upstream.base(), AuthMode::Either),
+            "ocs",
+        ),
+        with_service(
+            route("/v1/faststore", upstream.base(), AuthMode::Either),
+            "faststore",
+        ),
+    ];
+    let gateway = spawn_gateway(test_config(&iam.base), routes).await;
+    let hit = |path: &str| {
+        http()
+            .get(format!("{}{path}", gateway.base))
+            .header("x-api-key", "k")
+            .send()
+    };
+    assert_eq!(hit("/v1/base/collections").await.unwrap().status(), 200);
+    assert_eq!(hit("/v1/search").await.unwrap().status(), 200);
+    let base_limited = hit("/v1/base/collections").await.unwrap();
+    assert_eq!(base_limited.status(), 429);
+    let base_body: Value = base_limited.json().await.unwrap();
+    assert_eq!(base_body["service"], "base");
+
+    assert_eq!(hit("/v1/ocs/buckets").await.unwrap().status(), 200);
+    for path in ["/v1/ocs/buckets", "/v1/storage/objects"] {
+        let limited = hit(path).await.unwrap();
+        assert_eq!(limited.status(), 429, "shared OCS quota: {path}");
+        let body: Value = limited.json().await.unwrap();
+        assert_eq!(body["service"], "ocs");
+    }
+    assert_eq!(hit("/v1/ocs/signed").await.unwrap().status(), 200, "signed URLs use OCS byte quota, not unrelated gateway principal quota");
+    assert_eq!(hit("/v1/faststore/keys").await.unwrap().status(), 200);
+    let faststore_limited = hit("/v1/faststore/keys").await.unwrap();
+    assert_eq!(faststore_limited.status(), 429);
+    let faststore_body: Value = faststore_limited.json().await.unwrap();
+    assert_eq!(faststore_body["service"], "faststore");
+    assert_eq!(upstream.hits(), 5);
+    assert_eq!(mock.check_hits(), 8);
+    assert_eq!(
+        mock.quota_hits(),
+        3,
+        "one cached effective quota per service"
+    );
+}
+
+#[tokio::test]
+async fn unlimited_ocs_quota_with_storage_override_bypasses_request_admission() {
+    let (iam, mock) = MockIam::spawn().await;
+    let upstream = Upstream::spawn().await;
+    mock.set_key(KeyMode::Valid {
+        account: "a1",
+        org: "o1",
+        scopes: vec!["*"],
+        owner: None,
+    });
+    mock.set_quota_override(
+        "o1",
+        "ocs",
+        quota_override(
+            "o1",
+            "ocs",
+            json!({
+                "requestsPerMin": 1,
+                "requestsPer5h": 1,
+                "requestsPerDay": 1,
+                "tokensPerDay": null,
+                "executionsPerHour": null,
+                "concurrentExecutions": null,
+                "storageQuotaBytes": MAX_STORAGE_QUOTA_BYTES,
+                "unlimited": true,
+            }),
+        ),
+    );
+    let gateway = spawn_gateway(
+        test_config(&iam.base),
+        vec![with_service(
+            route("/v1/ocs", upstream.base(), AuthMode::Either),
+            "ocs",
+        )],
+    )
+    .await;
+    for _ in 0..3 {
+        let response = http()
+            .get(format!("{}/v1/ocs/buckets", gateway.base))
+            .header("x-api-key", "k")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+    }
+    assert_eq!(upstream.hits(), 3);
+    assert_eq!(
+        mock.check_hits(),
+        0,
+        "unlimited OCS quota must not consume request windows"
+    );
+}
+
+#[tokio::test]
 async fn five_hour_and_day_denials_return_binding_window_and_retry_after() {
     let (iam, mock) = MockIam::spawn().await;
     let upstream = Upstream::spawn().await;
@@ -3164,6 +3501,7 @@ async fn iam_and_valkey_outages_fall_back_to_local_minute_limiter() {
             mock.set_quota_override("o6", "ai", quota_override("o6", "ai", json!({
                 "requestsPerMin": 2, "requestsPer5h": 600, "requestsPerDay": 2880,
                 "tokensPerDay": null, "executionsPerHour": null, "concurrentExecutions": null,
+                "unlimited": false,
             })));
             mock.set_check_unavailable(true);
         } else {

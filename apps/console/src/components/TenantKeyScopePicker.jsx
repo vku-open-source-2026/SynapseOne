@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 VKU.VIC
 import React, { useMemo, useState } from 'react';
 import {
+  availableTenantKeyScopes,
   groupTenantKeyScopes,
   normalizeTenantKeyScopes,
   selectAllTenantKeyScopes,
@@ -9,9 +10,27 @@ import {
   toggleTenantKeyScope,
 } from '../lib/api-key-scopes.js';
 
+export function TenantKeyScopeBadges({ scopes }) {
+  const permissions = normalizeTenantKeyScopes(scopes);
+  if (!permissions.length) return <span className="text-normal-text">–</span>;
+  return (
+    <div className="flex flex-wrap gap-1">
+      {permissions.map((permission) => (
+        <span
+          key={permission}
+          title={tenantKeyScopeDescription(permission)}
+          className="rounded-lg bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-main-text"
+        >
+          {permission}
+        </span>
+      ))}
+    </div>
+  );
+}
+
 export default function TenantKeyScopePicker({ options, selected = [], onChange, disabled = false }) {
   const [query, setQuery] = useState('');
-  const available = useMemo(() => normalizeTenantKeyScopes(options), [options]);
+  const available = useMemo(() => availableTenantKeyScopes(options), [options]);
   const selectedScopes = useMemo(
     () => available.filter((scope) => selected.includes(scope)),
     [available, selected],
@@ -21,6 +40,7 @@ export default function TenantKeyScopePicker({ options, selected = [], onChange,
     return groupTenantKeyScopes(available)
       .map((group) => ({
         ...group,
+        allScopes: group.scopes,
         scopes: term
           ? group.scopes.filter((scope) => scope.toLowerCase().includes(term)
             || tenantKeyScopeDescription(scope).toLowerCase().includes(term))
@@ -43,10 +63,8 @@ export default function TenantKeyScopePicker({ options, selected = [], onChange,
 
   return (
     <fieldset disabled={disabled} className="mb-3 min-w-0">
-      <legend className="block text-xs font-medium text-normal-text mb-1">Scopes</legend>
-      <p className="text-[11px] text-normal-text/80 mb-2">
-        Choose tenant permissions for this account. Platform administration scopes are never included.
-      </p>
+      <legend className="block text-xs font-medium text-normal-text mb-1">Permissions</legend>
+      <p className="text-[11px] text-normal-text/80 mb-2">Grant only the access this key needs.</p>
       <input
         type="search"
         value={query}
@@ -84,35 +102,42 @@ export default function TenantKeyScopePicker({ options, selected = [], onChange,
         ) : !groups.length ? (
           <p className="p-3 text-xs text-normal-text">No permissions match “{query}”.</p>
         ) : groups.map((group) => {
-          const groupSelected = group.scopes.every((scope) => selected.includes(scope));
+          const groupSelected = group.allScopes.every((scope) => selected.includes(scope));
+          const groupPartial = !groupSelected && group.allScopes.some((scope) => selected.includes(scope));
           return (
             <div key={group.prefix} className="p-3">
               <label className="flex items-center gap-2 text-xs font-semibold text-main-text mb-2">
                 <input
                   type="checkbox"
                   checked={groupSelected}
-                  onChange={() => toggleGroup(group.scopes)}
+                  ref={(node) => { if (node) node.indeterminate = groupPartial; }}
+                  onChange={() => toggleGroup(group.allScopes)}
                   className="h-4 w-4 rounded border-slate-300 text-main-blue"
-                  aria-label={`Select all ${group.label} scopes`}
+                  aria-label={`Select all ${group.label} permissions`}
+                  aria-checked={groupPartial ? 'mixed' : groupSelected}
                 />
                 {group.label}
               </label>
               <div className="space-y-1.5">
-                {group.scopes.map((scope) => (
-                  <label key={scope} className="flex items-start gap-2 rounded-xl px-2 py-1.5 hover:bg-slate-50">
-                    <input
-                      type="checkbox"
-                      checked={selected.includes(scope)}
-                      onChange={() => onChange(toggleTenantKeyScope(selected, scope, available))}
-                      data-scope-option={scope}
-                      className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300 text-main-blue"
-                    />
-                    <span className="min-w-0">
-                      <span className="block font-mono text-xs text-main-text">{scope}</span>
-                      <span className="block text-[11px] text-normal-text">{tenantKeyScopeDescription(scope)}</span>
-                    </span>
-                  </label>
-                ))}
+                {group.scopes.map((scope) => {
+                  const description = tenantKeyScopeDescription(scope);
+                  const showDescription = !['Read-only access', 'Read and write access', 'Full service access', 'Tenant service permission'].includes(description);
+                  return (
+                    <label key={scope} title={description} className="flex items-start gap-2 rounded-xl px-2 py-1.5 hover:bg-slate-50">
+                      <input
+                        type="checkbox"
+                        checked={selected.includes(scope)}
+                        onChange={() => onChange(toggleTenantKeyScope(selected, scope, available))}
+                        data-scope-option={scope}
+                        className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-300 text-main-blue"
+                      />
+                      <span className="min-w-0">
+                        <span className="block font-mono text-xs text-main-text">{scope}</span>
+                        {showDescription && <span className="block text-[11px] text-normal-text">{description}</span>}
+                      </span>
+                    </label>
+                  );
+                })}
               </div>
             </div>
           );

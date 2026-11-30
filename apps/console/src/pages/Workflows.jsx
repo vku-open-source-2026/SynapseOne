@@ -33,6 +33,10 @@ export default function Workflows() {
   const [execDetail, setExecDetail] = useState(null);
   const [tasks, setTasks] = useState([]);
   const [taskBusy, setTaskBusy] = useState(false);
+  const [rejectTask, setRejectTask] = useState(null);
+  const [rejectNote, setRejectNote] = useState('');
+  const [rejectErr, setRejectErr] = useState(null);
+  const [rejectRequestErr, setRejectRequestErr] = useState(null);
   const [execMore, setExecMore] = useState(false);
   const [execBusy, setExecBusy] = useState(false);
   const [execStatus, setExecStatus] = useState('');
@@ -427,17 +431,59 @@ export default function Workflows() {
 
   const decideTask = async (task, approve) => {
     if (!sel || taskBusy) return;
-    const note = approve ? '' : window.prompt('Rejection note (required)');
-    if (!approve && (!note || note.trim().length < 3)) return;
+    if (!approve) {
+      setRejectTask(task);
+      setRejectNote('');
+      setRejectErr(null);
+      setRejectRequestErr(null);
+      return;
+    }
     setTaskBusy(true);
     setDetailErr(null);
     try {
-      if (approve) await api.completeHumanTask(task.id, { approved: true }, note, headers);
-      else await api.rejectHumanTask(task.id, note.trim(), headers);
+      await api.completeHumanTask(task.id, { approved: true }, '', headers);
       await Promise.all([reloadExecs(sel), reloadTasks(sel)]);
-      setActionOut({ label: approve ? 'Approval recorded' : 'Rejection recorded', body: { task: task.id } });
+      setActionOut({ label: 'Approval recorded', body: { task: task.id } });
     } catch (ex) {
       setDetailErr(ex);
+    } finally {
+      setTaskBusy(false);
+    }
+  };
+
+  const closeRejection = () => {
+    if (taskBusy) return;
+    setRejectTask(null);
+    setRejectNote('');
+    setRejectErr(null);
+    setRejectRequestErr(null);
+  };
+
+  const submitRejection = async (e) => {
+    e.preventDefault();
+    if (!rejectTask || !sel || taskBusy) return;
+    const note = rejectNote.trim();
+    if (note.length < 3) {
+      setRejectErr('Rejection note must be at least 3 characters.');
+      return;
+    }
+    const workflowId = sel;
+    const task = rejectTask;
+    setTaskBusy(true);
+    setRejectErr(null);
+    setRejectRequestErr(null);
+    setDetailErr(null);
+    try {
+      await api.rejectHumanTask(task.id, note, headers);
+      await Promise.all([reloadExecs(workflowId), reloadTasks(workflowId)]);
+      if (selRef.current === workflowId) {
+        setActionOut({ label: 'Rejection recorded', body: { task: task.id } });
+      }
+      setRejectTask(null);
+      setRejectNote('');
+    } catch (ex) {
+      setRejectRequestErr(ex);
+      if (selRef.current === workflowId) setDetailErr(ex);
     } finally {
       setTaskBusy(false);
     }
@@ -630,7 +676,7 @@ export default function Workflows() {
                 {actionBusy && <Spinner size="xs" className="sdx-spinner-on-dark" />}
                 {actionBusy ? 'Running…' : 'Execute'}
               </button>
-              <p className="text-[11px] text-normal-text mb-3">Execute queues a run with this input (any trigger type, active or not) and waits up to 60s; slower runs stay queued/running in history. Activate only gates cron + public webhooks.</p>
+              <p className="text-[11px] text-normal-text mb-3">Runs now with this input, even when the workflow is inactive. Waits up to 60s.</p>
               {actionOut && (
                 <div className="mb-3">
                   <Badge tone="blue">{actionOut.label}</Badge>
@@ -755,6 +801,33 @@ export default function Workflows() {
             </>
           )}
         </Card>
+      )}
+      {rejectTask && (
+        <Modal title="Reject task" onClose={closeRejection}>
+          <form onSubmit={submitRejection} noValidate>
+            <p className="mb-3 text-sm text-normal-text">{rejectTask.title || rejectTask.id}</p>
+            <Err e={rejectRequestErr} />
+            <Field label="Rejection note" desc="Explain why this task is being rejected.">
+              <textarea
+                autoFocus
+                required
+                value={rejectNote}
+                onChange={(e) => {
+                  setRejectNote(e.target.value);
+                  if (rejectErr) setRejectErr(null);
+                }}
+                rows={4}
+                aria-invalid={!!rejectErr}
+                className="w-full px-3 py-2 rounded-2xl border border-slate-200 text-sm outline-none focus:border-main-blue"
+              />
+            </Field>
+            {rejectErr && <p role="alert" className="mb-3 text-xs text-red-600">{rejectErr}</p>}
+            <div className="flex justify-end gap-2">
+              <Btn kind="secondary" disabled={taskBusy} onClick={closeRejection}>Cancel</Btn>
+              <Btn variant="danger" type="submit" loading={taskBusy}>Reject</Btn>
+            </div>
+          </form>
+        </Modal>
       )}
       {visualOpen && detail && (
         <WorkflowEditor

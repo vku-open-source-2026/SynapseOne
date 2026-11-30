@@ -250,7 +250,15 @@ describe('account lifecycle', () => {
     const memberPassword = 'MemberRetire!2345';
     const accept = await call('POST', '/v1/auth/invite/accept', { token: invite.json.inviteToken, password: memberPassword });
     assert.equal(accept.status, 201, JSON.stringify(accept.json));
-    const memberToken = accept.json.accessToken;
+    const changed = await call('POST', '/v1/auth/password/change', {
+      currentPassword: memberPassword, newPassword: 'MemberRetireChanged!2345',
+    }, { Authorization: `Bearer ${accept.json.accessToken}` });
+    assert.equal(changed.status, 200, JSON.stringify(changed.json));
+    const memberLogin = await call('POST', '/v1/auth/login', {
+      email: `member-${suffix}@example.test`, password: 'MemberRetireChanged!2345', orgSlug: `acct-owner-${suffix}`,
+    });
+    assert.equal(memberLogin.status, 200, JSON.stringify(memberLogin.json));
+    const memberToken = memberLogin.json.accessToken;
     const denied = await call('POST', `/v1/accounts/${account.json.id}/retire`, { reason: 'not allowed' }, { Authorization: `Bearer ${memberToken}` });
     assert.equal(denied.status, 403, JSON.stringify(denied.json));
     assert.equal(denied.json.error, 'org_admin_required');

@@ -9,6 +9,16 @@ của từng bản phát hành nằm trong `CHANGELOG.md` tiếng Anh.
 
 ### Thêm
 
+- **Quota tổ chức cho dịch vụ dữ liệu:** SynapseBase, SynapseOCS/storage và
+  SynapseFaststore dùng quota request minute/5h/ngày từ control plane IAM. OCS
+  enforce `storageQuotaBytes`/`unlimited` theo org bằng reservation byte nguyên tử
+  trên IAM/Valkey, cộng dồn namespace org/account. Console hiển thị usage và % tiến
+  độ từng hạng mục.
+- **Bắt buộc đổi mật khẩu lần đầu:** user mời/SCIM nhận phiên hạn chế đến khi đổi
+  mật khẩu; IAM/gateway trả `403 password_change_required`, Console chuyển sang
+  trang đổi mật khẩu. OIDC và machine credential được miễn trừ.
+- **Đồng bộ theme Console:** mặc định light, lưu localStorage và cầu cookie giữa
+  `synapseone.space` với `cloud.synapseone.space`.
 - **Kênh phát hành CLI 0.12.0:** tag `cli-v<version>` kiểm thử và publish CLI cài
   một lần độc lập với bản phát hành toàn bộ image nền tảng. Bổ sung luồng
   ngrok (`synapseone tunnel http <port|url> [--subdomain S] [-d]`), chạy ngầm

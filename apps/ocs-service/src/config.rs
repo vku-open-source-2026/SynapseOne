@@ -15,6 +15,9 @@ pub const DEFAULT_TENANT_QUOTA_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 pub const MAX_TENANT_QUOTA_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
 pub const DEFAULT_PRESIGN_SECRET: &str = "ocs-dev-presign-secret";
 pub const DEFAULT_PUBLIC_BASE_URL: &str = "https://api.synapseone.space";
+pub const DEFAULT_IAM_SERVICE_URL: &str = "http://iam:4001";
+pub const DEFAULT_QUOTA_CACHE_MS: u64 = 30_000;
+pub const MAX_QUOTA_CACHE_MS: u64 = 300_000;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -24,6 +27,8 @@ pub struct Config {
     pub cors_origins: Vec<String>,
     pub max_object_bytes: usize,
     pub tenant_quota_bytes: u64,
+    pub iam_service_url: String,
+    pub quota_cache_ms: u64,
     pub allowed_types: Vec<String>,
     pub presign_secret: String,
     pub public_base_url: String,
@@ -133,6 +138,18 @@ impl Config {
             1024,
             MAX_TENANT_QUOTA_BYTES,
         );
+        let iam_service_url = match env_value(env, "IAM_SERVICE_URL") {
+            value if !value.is_empty() => value,
+            _ => DEFAULT_IAM_SERVICE_URL.into(),
+        }
+        .trim_end_matches('/')
+        .to_string();
+        let quota_cache_ms = clamp_number(
+            &env_value(env, "OCS_QUOTA_CACHE_MS"),
+            DEFAULT_QUOTA_CACHE_MS,
+            0,
+            MAX_QUOTA_CACHE_MS,
+        );
         let public_base_url = match env_value(env, "OCS_PUBLIC_BASE_URL") {
             base if !base.is_empty() => base,
             _ => DEFAULT_PUBLIC_BASE_URL.into(),
@@ -146,6 +163,8 @@ impl Config {
             cors_origins: csv_list(&env_value(env, "CORS_ORIGIN")),
             max_object_bytes,
             tenant_quota_bytes,
+            iam_service_url,
+            quota_cache_ms,
             allowed_types: csv_list(&env_value(env, "STORAGE_ALLOWED_CONTENT_TYPES")),
             presign_secret,
             public_base_url,
@@ -164,6 +183,8 @@ impl Config {
             cors_origins: Vec::new(),
             max_object_bytes: DEFAULT_MAX_OBJECT_BYTES as usize,
             tenant_quota_bytes: DEFAULT_TENANT_QUOTA_BYTES,
+            iam_service_url: String::new(),
+            quota_cache_ms: 0,
             allowed_types: Vec::new(),
             presign_secret: DEFAULT_PRESIGN_SECRET.into(),
             public_base_url: DEFAULT_PUBLIC_BASE_URL.into(),

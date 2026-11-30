@@ -228,6 +228,9 @@ impl AuthService {
                                 let message = match rejected.error.as_str() {
                                     "iam_unavailable" => "IAM session check unavailable",
                                     "org_suspended" => "This organization is suspended.",
+                                    "password_change_required" => {
+                                        "Change your password before continuing."
+                                    }
                                     "service_account_revoked" => {
                                         "This service account was revoked."
                                     }

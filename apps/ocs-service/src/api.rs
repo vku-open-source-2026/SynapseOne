@@ -23,10 +23,10 @@ use crate::ocs::{
 };
 use crate::util::{
     backend_error, content_length_exceeds, encode_uri_component, error_response, header,
-    is_integer, js_number, js_string, media_type_or_default, parse_js_number, read_body_limited,
-    read_json, resolve_tenant, verify_internal, QueryParams,
+    header_opt, is_integer, js_number, js_string, media_type_or_default, parse_js_number,
+    read_body_limited, read_json, resolve_tenant, verify_internal, QueryParams,
 };
-use crate::{AppState, Tenant};
+use crate::{AppState, QuotaOrg, Tenant};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -36,6 +36,20 @@ fn build_version() -> String {
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty() && value.len() <= 128)
         .unwrap_or_else(|| VERSION.to_string())
+}
+
+fn legacy_api_error(error: crate::util::ApiError) -> Response {
+    if error.code == "quota_exceeded" {
+        let mut body = Map::new();
+        body.insert("error".into(), Value::String(error.code));
+        body.insert("message".into(), Value::String(error.message));
+        if let Some(details) = error.details {
+            if let Some(used) = details.get("usedBytes") { body.insert("usedBytes".into(), used.clone()); }
+            if let Some(quota) = details.get("quotaBytes") { body.insert("quotaBytes".into(), quota.clone()); }
+        }
+        return (error.status, Json(Value::Object(body))).into_response();
+    }
+    error.into_response()
 }
 
 fn legacy_meta_headers(meta: &ObjectMeta) -> Vec<(String, String)> {
@@ -116,6 +130,7 @@ async fn metrics(State(state): State<AppState>) -> Response {
 async fn put_object(
     State(state): State<AppState>,
     Extension(Tenant(tenant)): Extension<Tenant>,
+    Extension(QuotaOrg(quota_org)): Extension<QuotaOrg>,
     Path(key): Path<String>,
     headers: HeaderMap,
     body: Body,
@@ -191,32 +206,25 @@ async fn put_object(
             fields,
         );
     }
+    let _mutation = match state.quotas.acquire_key_mutation(&tenant, quota_org.as_deref(), &key).await {
+        Ok(guard) => guard,
+        Err(error) => return legacy_api_error(error),
+    };
     let existing = match state.backend.head(&tenant, &key).await {
         Ok(existing) => existing,
         Err(error) => return backend_error(error),
     };
     let existing_size = existing.as_ref().map(|meta| meta.size).unwrap_or(0);
-    let (_, used_bytes) = match state.backend.usage(&tenant).await {
-        Ok(usage) => usage,
-        Err(error) => return backend_error(error),
+    let admission = match state.quotas.admit_write(
+        &state,
+        &tenant,
+        quota_org.as_deref(),
+        existing_size,
+        bytes.len() as u64,
+    ).await {
+        Ok(admission) => admission,
+        Err(error) => return legacy_api_error(error),
     };
-    let next_bytes = used_bytes
-        .saturating_sub(existing_size)
-        .saturating_add(bytes.len() as u64);
-    if next_bytes > state.config.tenant_quota_bytes {
-        let mut body = Map::new();
-        body.insert("error".into(), Value::String("quota_exceeded".into()));
-        body.insert(
-            "message".into(),
-            Value::String(format!(
-                "tenant quota is {} bytes",
-                state.config.tenant_quota_bytes
-            )),
-        );
-        body.insert("usedBytes".into(), json!(used_bytes));
-        body.insert("quotaBytes".into(), json!(state.config.tenant_quota_bytes));
-        return (StatusCode::PAYLOAD_TOO_LARGE, Json(Value::Object(body))).into_response();
-    }
     match state
         .backend
         .put(&tenant, &key, &bytes, &content_type, Some(&actual))
@@ -232,7 +240,10 @@ async fn put_object(
             set_header(&mut response, "etag", &format!("\"{}\"", meta.etag));
             response
         }
-        Err(error) => backend_error(error),
+        Err(error) => {
+            state.quotas.compensate_write(&admission).await;
+            backend_error(error)
+        }
     }
 }
 
@@ -347,21 +358,41 @@ async fn head_object(
 async fn delete_object(
     State(state): State<AppState>,
     Extension(Tenant(tenant)): Extension<Tenant>,
+    Extension(QuotaOrg(quota_org)): Extension<QuotaOrg>,
     Path(key): Path<String>,
 ) -> Response {
     if let Some(error) = crate::ocs::validate_ocs_key(&key) {
         return error_response(StatusCode::BAD_REQUEST, "invalid_key", Some(error), None);
     }
+    let _mutation = match state.quotas.acquire_key_mutation(&tenant, quota_org.as_deref(), &key).await {
+        Ok(guard) => guard,
+        Err(error) => return legacy_api_error(error),
+    };
+    let size = match state.backend.head(&tenant, &key).await {
+        Ok(Some(meta)) => meta.size,
+        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found", None, None),
+        Err(error) => return backend_error(error),
+    };
+    if let Err(error) = state.quotas.release_write(&state, &tenant, quota_org.as_deref(), size).await {
+        return legacy_api_error(error);
+    }
     match state.backend.delete(&tenant, &key).await {
         Ok(true) => Json(json!({ "ok": true, "key": key })).into_response(),
-        Ok(false) => error_response(StatusCode::NOT_FOUND, "not_found", None, None),
-        Err(error) => backend_error(error),
+        Ok(false) => {
+            state.quotas.compensate_release(&tenant, quota_org.as_deref(), size).await;
+            error_response(StatusCode::NOT_FOUND, "not_found", None, None)
+        }
+        Err(error) => {
+            state.quotas.compensate_release(&tenant, quota_org.as_deref(), size).await;
+            backend_error(error)
+        }
     }
 }
 
 async fn presign(
     State(state): State<AppState>,
     Extension(Tenant(tenant)): Extension<Tenant>,
+    Extension(QuotaOrg(quota_org)): Extension<QuotaOrg>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
@@ -422,6 +453,7 @@ async fn presign(
     // presigned operation through the OCS HMAC-signed endpoint, including
     // PUT, so `signed_put` applies the same policy as a normal upload.
     let payload = PresignPayload {
+        quota_org: quota_org.or_else(|| tenant.strip_prefix("org:").map(str::to_string)),
         tenant,
         bucket: DEFAULT_BUCKET.into(),
         key: key.clone(),
@@ -558,6 +590,7 @@ async fn upload_part(
 async fn complete_multipart(
     State(state): State<AppState>,
     Extension(Tenant(tenant)): Extension<Tenant>,
+    Extension(QuotaOrg(quota_org)): Extension<QuotaOrg>,
     Path(upload_id): Path<String>,
     headers: HeaderMap,
     body: Body,
@@ -612,48 +645,42 @@ async fn complete_multipart(
         };
         final_size = final_size.saturating_add(*size);
     }
+    let _mutation = match state.quotas.acquire_key_mutation(&tenant, quota_org.as_deref(), &key).await {
+        Ok(guard) => guard,
+        Err(error) => return legacy_api_error(error),
+    };
     let existing = match state.backend.head(&tenant, &key).await {
         Ok(existing) => existing,
         Err(error) => return backend_error(error),
     };
     let existing_size = existing.as_ref().map(|meta| meta.size).unwrap_or(0);
-    let (_, used_bytes) = match state.backend.usage(&tenant).await {
-        Ok(usage) => usage,
-        Err(error) => return backend_error(error),
-    };
-    let next_bytes = used_bytes
-        .saturating_sub(existing_size)
-        .saturating_add(final_size);
-    if next_bytes > state.config.tenant_quota_bytes {
-        // Abort the rejected upload so its parts do not keep occupying
-        // storage; the error still reports the quota envelope.
-        if let Err(error) = state
-            .backend
-            .abort_multipart(&tenant, &upload_id, &key)
-            .await
-        {
-            tracing::warn!("[storage] abort of quota-exceeding upload {upload_id} failed: {error}");
+    let admission = match state.quotas.admit_write(
+        &state,
+        &tenant,
+        quota_org.as_deref(),
+        existing_size,
+        final_size,
+    ).await {
+        Ok(admission) => admission,
+        Err(error) => {
+            if error.code == "quota_exceeded" {
+                if let Err(abort_error) = state.backend.abort_multipart(&tenant, &upload_id, &key).await {
+                    tracing::warn!("[storage] abort of quota-exceeding upload {upload_id} failed: {abort_error}");
+                }
+            }
+            return legacy_api_error(error);
         }
-        let mut body = Map::new();
-        body.insert("error".into(), Value::String("quota_exceeded".into()));
-        body.insert(
-            "message".into(),
-            Value::String(format!(
-                "tenant quota is {} bytes",
-                state.config.tenant_quota_bytes
-            )),
-        );
-        body.insert("usedBytes".into(), json!(used_bytes));
-        body.insert("quotaBytes".into(), json!(state.config.tenant_quota_bytes));
-        return (StatusCode::PAYLOAD_TOO_LARGE, Json(Value::Object(body))).into_response();
-    }
+    };
     match state
         .backend
         .complete_multipart(&tenant, &upload_id, &key, &clean)
         .await
     {
         Ok(meta) => (StatusCode::CREATED, Json(json!({ "object": meta }))).into_response(),
-        Err(error) => backend_error(error),
+        Err(error) => {
+            state.quotas.compensate_write(&admission).await;
+            backend_error(error)
+        }
     }
 }
 
@@ -720,7 +747,11 @@ async fn tenant_guard(State(state): State<AppState>, mut request: Request, next:
             None,
         );
     };
+    let quota_org = header_opt(request.headers(), "x-synapseone-quota-org")
+        .or_else(|| header_opt(request.headers(), "x-synapseone-owner-org"))
+        .or_else(|| header_opt(request.headers(), "x-synapseone-org"));
     request.extensions_mut().insert(Tenant(tenant));
+    request.extensions_mut().insert(QuotaOrg(quota_org));
     next.run(request).await
 }
 
@@ -836,7 +867,8 @@ pub fn build_app(backend: crate::backend::Backend, config: crate::config::Config
             "[storage] CORS_ORIGIN must be set in production."
         );
     }
-    let state = AppState { backend, config };
+    let quotas = crate::quota::OrgQuotaResolver::from_config(&config);
+    let state = AppState { backend, config, quotas };
     let methods = AllowMethods::list([
         Method::GET,
         Method::HEAD,

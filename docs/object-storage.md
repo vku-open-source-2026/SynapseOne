@@ -64,8 +64,16 @@ curl "https://api.synapseone.space/v1/ocs/buckets/city-assets/objects/2026/10/ph
 * Checksums are verified when `x-object-checksum-sha256` is supplied.
 * `Range` and `If-Match`/`If-None-Match` are supported (single range).
 * Size limits: `STORAGE_MAX_OBJECT_BYTES` (25 MiB default) and
-  `STORAGE_TENANT_QUOTA_BYTES` (5 GiB default); buckets may set a smaller
-  `quotaBytes`.
+  `STORAGE_TENANT_QUOTA_BYTES` (5 GiB fallback). For `org:` tenants, OCS reads
+  IAM's effective `storageQuotaBytes`/`unlimited` override (30 s cache via
+  `OCS_QUOTA_CACHE_MS`); IAM outages use the cached value or global fallback.
+  Org usage aggregates the `org:` namespace and every account namespace
+  (including retired accounts that still hold data). Writes reserve bytes
+  atomically through IAM/Valkey before commit and release reservations before
+  delete, with compensation on failed deletes. Per-key Valkey locks serialize
+  PUT/DELETE across OCS replicas. Quota or lock-store outages fail closed. Buckets
+  may set a smaller `quotaBytes`; org-level `unlimited` bypasses both tenant and
+  bucket byte caps while still tracking usage.
 * List responses include `objects`, `commonPrefixes` (when `delimiter` is
   supplied) and an opaque `nextCursor`.
 * The `@ocs/` prefix is reserved for internal bucket metadata. User keys may

@@ -8,16 +8,18 @@ import { validateJwtSession, validateJwtSessionDetailed, clearSessionCache } fro
 let server: http.Server;
 let base = '';
 let calls = 0;
-let mode: 'ok' | 'revoked' | 'down' = 'ok';
+let mode: 'ok' | 'revoked' | 'password' | 'down' = 'ok';
 
 before(async () => {
   server = http.createServer((req, res) => {
     calls++;
     if (req.url !== '/v1/auth/verify') { res.writeHead(404); return res.end(); }
     if (mode === 'down') { res.writeHead(503); return res.end('down'); }
-    res.writeHead(mode === 'ok' ? 200 : 401, { 'Content-Type': 'application/json' });
+    const status = mode === 'ok' ? 200 : mode === 'password' ? 403 : 401;
+    res.writeHead(status, { 'Content-Type': 'application/json' });
     const token = String(req.headers.authorization || '').replace('Bearer ', '');
-    res.end(JSON.stringify(mode === 'ok' ? { valid: true, ...(token.startsWith('tok-sa') ? { org_id: 'org-sa' } : {}) } : { valid: false, error: 'token_revoked' }));
+    res.end(JSON.stringify(mode === 'ok' ? { valid: true, ...(token.startsWith('tok-sa') ? { org_id: 'org-sa' } : {}) }
+      : { valid: false, error: mode === 'password' ? 'password_change_required' : 'token_revoked' }));
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
   const a = server.address();
@@ -37,6 +39,12 @@ describe('gateway JWT session revocation check', () => {
     mode = 'revoked';
     const r = await validateJwtSession('tok-revoked', { kind: 'user', sub: 'u1' }, base);
     assert.deepEqual(r, { status: 401, error: 'token_revoked' });
+  });
+
+  it('preserves the mandatory password-change rejection from IAM', async () => {
+    mode = 'password';
+    const r = await validateJwtSession('tok-pending', { kind: 'user', sub: 'u1' }, base);
+    assert.deepEqual(r, { status: 403, error: 'password_change_required' });
   });
 
   it('fails closed when IAM is unavailable', async () => {

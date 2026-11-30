@@ -286,6 +286,20 @@ export const en = {
     savedCodes: 'I saved them',
   },
 
+  passwordChange: {
+    title: 'Change your password',
+    requiredSub: 'For security, change the temporary password before continuing.',
+    optionalSub: 'Update the password for your user account.',
+    current: 'Current password',
+    next: 'New password',
+    confirm: 'Confirm new password',
+    submit: 'Change password',
+    requirement: 'Use at least 12 characters.',
+    mismatch: 'Passwords do not match.',
+    same: 'The new password must be different from the current password.',
+    success: 'Password changed. Sign in again with the new password.',
+  },
+
   platform: {
     title: 'Platform Super Admin',
     openingSub: 'Opening your isolated administrator session',

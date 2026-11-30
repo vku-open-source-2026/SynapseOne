@@ -7,6 +7,7 @@
  */
 import { sql } from 'drizzle-orm';
 import {
+  bigint,
   boolean,
   index,
   integer,
@@ -67,6 +68,8 @@ export const users = pgTable(
     displayName: text('display_name'),
     /** scrypt hash, null for OIDC-only / passwordless users. */
     passwordHash: text('password_hash'),
+    /** Newly invited/SCIM-provisioned users must replace their initial password. */
+    mustChangePassword: boolean('must_change_password').notNull().default(false),
     emailVerified: boolean('email_verified').notNull().default(false),
     active: boolean('active').notNull().default(true),
     /** Incremented on every session/credential revocation; access JWTs carry it. */
@@ -294,6 +297,8 @@ export const refreshTokens = pgTable(
     tokenHash: text('token_hash').notNull(),
     expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
     revokedAt: timestamp('revoked_at', { withTimezone: true }),
+    /** Snapshot the session's first-login requirement so refresh cannot clear it. */
+    passwordChangeRequired: boolean('password_change_required').notNull().default(false),
     /** Set only when rotation consumed the token. Explicit logout revocation
      *  leaves this null, so reuse detection can distinguish theft from a
      *  deliberately revoked session. */
@@ -419,7 +424,7 @@ export const scimGroups = pgTable(
 
 /** Per-organization service quotas managed by platform (super) admins.
  *  One row per (org, service). NULL = inherit the global default from env.
- *  Services: 'ai' | 'inference' | 'workflow'. */
+ *  Services: 'ai' | 'inference' | 'workflow' | 'base' | 'ocs' | 'faststore'. */
 export const orgQuotas = pgTable(
   'org_quotas',
   {
@@ -432,6 +437,8 @@ export const orgQuotas = pgTable(
     tokensPerDay: integer('tokens_per_day'),
     executionsPerHour: integer('executions_per_hour'),
     concurrentExecutions: integer('concurrent_executions'),
+    storageQuotaBytes: bigint('storage_quota_bytes', { mode: 'number' }),
+    unlimited: boolean('unlimited').notNull().default(false),
     updatedBy: text('updated_by'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),

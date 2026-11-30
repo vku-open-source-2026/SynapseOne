@@ -166,13 +166,20 @@ export default function AdminUserDetail() {
         <Card>
           <h3 className="font-semibold text-main-text mb-3">Policy documents</h3>
           {data.policies?.length ? (
-            <div className="space-y-3">
-              {data.policies.map((p) => (
-                <div key={p.index}>
-                  <p className="text-xs font-medium text-main-text mb-1">Policy {p.index + 1}</p>
-                  <Code data={p.document || {}} />
-                </div>
-              ))}
+            <div className="space-y-2">
+              {data.policies.map((p) => {
+                const statements = Array.isArray(p.document?.Statement) ? p.document.Statement.length : 0;
+                return (
+                  <details key={p.index} className="rounded-2xl border border-slate-200">
+                    <summary className="cursor-pointer px-3 py-2 text-xs font-medium text-main-text">
+                      Policy {p.index + 1} · {statements} statement{statements === 1 ? '' : 's'}
+                    </summary>
+                    <div className="border-t border-slate-100 p-2">
+                      <Code data={p.document || {}} />
+                    </div>
+                  </details>
+                );
+              })}
             </div>
           ) : <Empty text="No policies via roles" />}
         </Card>

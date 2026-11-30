@@ -354,6 +354,11 @@ describe('per-route scope enforcement (#23)', () => {
     assert.equal(scopeAllows(['faststore:write'], '/v1/faststore/keys/a', 'POST'), true);
     assert.equal(scopeAllows(['base:read'], '/v1/faststore/keys/a', 'GET'), false);
     assert.equal(scopeAllows(['workflow:execute'], '/v1/workflows/w1/execute', 'POST'), true);
+    assert.equal(scopeAllows(['workflow:Execute'], '/v1/workflows/w1/execute', 'POST', { service: 'workflow', action: 'workflow:Execute' }), true);
+    assert.equal(scopeAllows(['inference:Invoke'], '/v1/inference/embed', 'POST', { service: 'inference', action: 'inference:Invoke' }), true);
+    assert.equal(scopeAllows(['ai:Invoke'], '/v1/ai/chat', 'POST', { service: 'ai', action: 'ai:Invoke' }), true);
+    assert.equal(scopeAllows(['search:*'], '/v1/search', 'POST', { service: 'base', action: 'base:Read' }), false);
+    assert.equal(scopeAllows(['ocs:*'], '/v1/ocs/buckets', 'GET', { service: 'storage' }), false);
     assert.equal(scopeAllows(['iam:write'], '/v1/orgs/o1/accounts', 'POST'), true);
     assert.equal(scopeAllows(['iam:read'], '/v1/orgs/o1/accounts', 'POST'), false);
     assert.equal(scopeAllows(['tunnel:write'], '/v1/tunnel/routes', 'DELETE', { service: 'tunnel', action: 'tunnel:Write' }), true);
@@ -490,7 +495,176 @@ describe('API-key owner propagation (real upstream)', () => {
   });
 });
 
+describe('data service quotas', () => {
+  it('meters Base/Search and Faststore independently while unlimited OCS bypasses requests', async () => {
+    const http = await import('node:http');
+    const counts = new Map<string, number>();
+    let checkHits = 0;
+    const iam = http.createServer((req, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/v1/keys/verify') {
+        res.end(JSON.stringify({ valid: true, account_id: 'a1', org_id: 'o1', scopes: ['*'] }));
+        return;
+      }
+      if (req.url?.startsWith('/internal/quotas?')) {
+        const service = new URL(req.url, 'http://localhost').searchParams.get('service') || '';
+        res.end(JSON.stringify({
+          service, orgId: 'o1', overridden: true,
+          requestsPerMin: service === 'base' ? 2 : 1,
+          requestsPer5h: 10, requestsPerDay: 100,
+          tokensPerDay: null, executionsPerHour: null, concurrentExecutions: null,
+          storageQuotaBytes: service === 'ocs' ? 1024 ** 4 : null,
+          unlimited: service === 'ocs',
+        }));
+        return;
+      }
+      if (req.url === '/internal/quota/check') {
+        let body = '';
+        req.on('data', (chunk) => { body += chunk; });
+        req.on('end', () => {
+          checkHits++;
+          const input = JSON.parse(body);
+          const count = (counts.get(input.service) || 0) + 1;
+          counts.set(input.service, count);
+          res.end(JSON.stringify({
+            allowed: count <= input.limits.minute, window: 'minute', count,
+            limit: input.limits.minute, retryAfterSeconds: count <= input.limits.minute ? 0 : 60,
+          }));
+        });
+        return;
+      }
+      res.statusCode = 500;
+      res.end(JSON.stringify({ error: 'unexpected_iam_call' }));
+    });
+    const upstream = http.createServer((_req, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise<void>((resolve) => iam.listen(0, '127.0.0.1', resolve));
+    await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+    const port = (s: any) => (typeof s.address() === 'object' ? s.address().port : 0);
+    const prev = {
+      IAM_SERVICE_URL: process.env.IAM_SERVICE_URL,
+      BASE_SERVICE_URL: process.env.BASE_SERVICE_URL,
+      OCS_SERVICE_URL: process.env.OCS_SERVICE_URL,
+      STORAGE_SERVICE_URL: process.env.STORAGE_SERVICE_URL,
+      FASTSTORE_SERVICE_URL: process.env.FASTSTORE_SERVICE_URL,
+    };
+    process.env.IAM_SERVICE_URL = `http://127.0.0.1:${port(iam)}`;
+    process.env.BASE_SERVICE_URL = `http://127.0.0.1:${port(upstream)}`;
+    process.env.OCS_SERVICE_URL = `http://127.0.0.1:${port(upstream)}`;
+    process.env.STORAGE_SERVICE_URL = `http://127.0.0.1:${port(upstream)}`;
+    process.env.FASTSTORE_SERVICE_URL = `http://127.0.0.1:${port(upstream)}`;
+    const app = createApp();
+    const gw = await new Promise<Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const base = `http://127.0.0.1:${port(gw)}`;
+    const hit = (path: string) => fetch(`${base}${path}`, { headers: { 'X-API-Key': 'k' } });
+    try {
+      assert.equal((await hit('/v1/base/collections')).status, 200);
+      assert.equal((await hit('/v1/search')).status, 200);
+      const baseLimited = await hit('/v1/base/collections');
+      assert.equal(baseLimited.status, 429);
+      assert.equal((await baseLimited.json()).service, 'base');
+
+      for (const path of ['/v1/ocs/buckets', '/v1/ocs/buckets', '/v1/storage/objects']) {
+        assert.equal((await hit(path)).status, 200, `unlimited OCS request: ${path}`);
+      }
+      assert.equal(counts.has('ocs'), false, 'unlimited OCS must not consume shared request windows');
+
+      assert.equal((await hit('/v1/faststore/keys')).status, 200);
+      const faststoreLimited = await hit('/v1/faststore/keys');
+      assert.equal(faststoreLimited.status, 429);
+      assert.equal((await faststoreLimited.json()).service, 'faststore');
+      assert.ok(checkHits >= 5);
+    } finally {
+      await new Promise<void>((resolve) => gw.close(() => resolve()));
+      await new Promise<void>((resolve) => iam.close(() => resolve()));
+      await new Promise<void>((resolve) => upstream.close(() => resolve()));
+      for (const [k, v] of Object.entries(prev)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+});
+
 describe('inference quota (#26)', () => {
+  it('bypasses request and token budgets for an unlimited IAM override', async () => {
+    const http = await import('node:http');
+    const seenIam: string[] = [];
+    const iam = http.createServer((req, res) => {
+      seenIam.push(String(req.url));
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/v1/keys/verify') {
+        res.end(JSON.stringify({ valid: true, account_id: 'a1', org_id: 'o1', scopes: ['*'] }));
+        return;
+      }
+      if (req.url?.startsWith('/internal/quotas?')) {
+        res.end(JSON.stringify({
+          service: 'inference', orgId: 'o1', overridden: true, unlimited: true,
+          requestsPerMin: 1, requestsPer5h: 1, requestsPerDay: 1,
+          tokensPerDay: 1, executionsPerHour: null, concurrentExecutions: null,
+        }));
+        return;
+      }
+      if (req.url === '/internal/usage/meter') {
+        res.end(JSON.stringify({ tokensToday: { ai: 0, inference: 1_000_000 } }));
+        return;
+      }
+      res.statusCode = 500;
+      res.end(JSON.stringify({ error: 'quota_check_must_not_run' }));
+    });
+    const upstream = http.createServer((_req, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise<void>((resolve) => iam.listen(0, '127.0.0.1', resolve));
+    await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+    const port = (s: any) => (typeof s.address() === 'object' ? s.address().port : 0);
+    const prev = {
+      IAM_SERVICE_URL: process.env.IAM_SERVICE_URL,
+      INFERENCE_SERVICE_URL: process.env.INFERENCE_SERVICE_URL,
+      INFERENCE_QUOTA_REQUESTS_PER_MIN: process.env.INFERENCE_QUOTA_REQUESTS_PER_MIN,
+      INFERENCE_QUOTA_REQUESTS_PER_5H: process.env.INFERENCE_QUOTA_REQUESTS_PER_5H,
+      INFERENCE_QUOTA_REQUESTS_PER_DAY: process.env.INFERENCE_QUOTA_REQUESTS_PER_DAY,
+      INFERENCE_RATE_LIMIT_PER_MIN: process.env.INFERENCE_RATE_LIMIT_PER_MIN,
+    };
+    process.env.IAM_SERVICE_URL = `http://127.0.0.1:${port(iam)}`;
+    process.env.INFERENCE_SERVICE_URL = `http://127.0.0.1:${port(upstream)}`;
+    process.env.INFERENCE_QUOTA_REQUESTS_PER_MIN = '1';
+    process.env.INFERENCE_QUOTA_REQUESTS_PER_5H = '1';
+    process.env.INFERENCE_QUOTA_REQUESTS_PER_DAY = '1';
+    delete process.env.INFERENCE_RATE_LIMIT_PER_MIN;
+    const app = createApp();
+    const gw = await new Promise<Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const base = `http://127.0.0.1:${port(gw)}`;
+    try {
+      for (let i = 0; i < 4; i++) {
+        const response = await fetch(`${base}/v1/inference/chat/completions`, {
+          method: 'POST',
+          headers: { 'X-API-Key': 'k', 'Content-Type': 'application/json' },
+          body: '{}',
+        });
+        if (response.status !== 200) {
+          const body = await response.text();
+          assert.equal(response.status, 200, `unlimited request ${i + 1}: ${body}; IAM calls: ${seenIam.join(', ')}`);
+        }
+      }
+    } finally {
+      await new Promise<void>((resolve) => gw.close(() => resolve()));
+      await new Promise<void>((resolve) => iam.close(() => resolve()));
+      await new Promise<void>((resolve) => upstream.close(() => resolve()));
+      for (const [k, v] of Object.entries(prev)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
   it('returns 429 + Retry-After after the per-tenant budget', async () => {
     const http = await import('node:http');
     const iam = http.createServer((req, res) => {
@@ -512,10 +686,16 @@ describe('inference quota (#26)', () => {
       IAM_SERVICE_URL: process.env.IAM_SERVICE_URL,
       INFERENCE_SERVICE_URL: process.env.INFERENCE_SERVICE_URL,
       INFERENCE_RATE_LIMIT_PER_MIN: process.env.INFERENCE_RATE_LIMIT_PER_MIN,
+      INFERENCE_QUOTA_REQUESTS_PER_MIN: process.env.INFERENCE_QUOTA_REQUESTS_PER_MIN,
+      INFERENCE_QUOTA_REQUESTS_PER_5H: process.env.INFERENCE_QUOTA_REQUESTS_PER_5H,
+      INFERENCE_QUOTA_REQUESTS_PER_DAY: process.env.INFERENCE_QUOTA_REQUESTS_PER_DAY,
     };
     process.env.IAM_SERVICE_URL = `http://127.0.0.1:${port(iam)}`;
     process.env.INFERENCE_SERVICE_URL = `http://127.0.0.1:${port(upstream)}`;
-    process.env.INFERENCE_RATE_LIMIT_PER_MIN = '2';
+    process.env.INFERENCE_QUOTA_REQUESTS_PER_MIN = '2';
+    process.env.INFERENCE_QUOTA_REQUESTS_PER_5H = '600';
+    process.env.INFERENCE_QUOTA_REQUESTS_PER_DAY = '2880';
+    delete process.env.INFERENCE_RATE_LIMIT_PER_MIN;
     const app = createApp();
     const gw = await new Promise<Server>((resolve) => {
       const s = app.listen(0, '127.0.0.1', () => resolve(s));

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 VKU.VIC
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { landingPath } from './auth-routing.js';
+import { landingPath, requiresPasswordChange } from './auth-routing.js';
 
 const tenant = { type: 'tenant', id: 'tenant:1' };
 const platform = { type: 'platform', id: 'platform:1' };
@@ -58,4 +58,18 @@ test('path traversal is normalized before the admin check', () => {
 
 test('preferred platform ignores a tenant deep link', () => {
   assert.equal(landingPath(tenant, '/dashboard', platform), '/admin/overview');
+});
+
+test('pending password sessions redirect everywhere except the rotation page', () => {
+  const pending = { token: 'jwt', mustChangePassword: true };
+  assert.equal(requiresPasswordChange(pending, '/dashboard'), true);
+  assert.equal(requiresPasswordChange(pending, '/admin/overview'), true);
+  assert.equal(requiresPasswordChange(pending, '/change-password'), false);
+});
+
+test('API-key, OIDC and older sessions do not redirect for password rotation', () => {
+  assert.equal(requiresPasswordChange({ apiKey: 'key' }, '/dashboard'), false);
+  assert.equal(requiresPasswordChange({ token: 'jwt', mustChangePassword: false }, '/dashboard'), false);
+  assert.equal(requiresPasswordChange({ token: 'jwt' }, '/dashboard'), false);
+  assert.equal(requiresPasswordChange(null, '/dashboard'), false);
 });

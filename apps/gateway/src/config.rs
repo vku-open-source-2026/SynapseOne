@@ -18,9 +18,10 @@ pub const DEFAULT_SESSION_CACHE_MS: u64 = 2_000;
 pub const MAX_SESSION_CACHE_MS: u64 = 30_000;
 pub const DEFAULT_AUTHZ_CACHE_MS: u64 = 30_000;
 pub const MAX_AUTHZ_CACHE_MS: u64 = 300_000;
-pub const DEFAULT_INFERENCE_LIMIT: u32 = 60;
+pub const DEFAULT_INFERENCE_LIMIT: u32 = 10;
 pub const DEFAULT_AI_LIMIT: u32 = 30;
 pub const DEFAULT_WORKFLOW_LIMIT: u32 = 120;
+pub const DEFAULT_DATA_SERVICE_LIMIT: u32 = 120;
 pub const MAX_RATE_LIMIT: u32 = 100_000;
 pub const DEFAULT_QUOTA_CACHE_MS: u64 = 30_000;
 pub const MAX_QUOTA_CACHE_MS: u64 = 300_000;
@@ -144,7 +145,13 @@ impl Config {
             _ => DEFAULT_PROXY_TIMEOUT_MS,
         };
 
-        let mut ai = service_quota_defaults("AI", DEFAULT_AI_LIMIT, Some("AI_RATE_LIMIT"));
+        let mut ai = service_quota_defaults(
+            "AI",
+            DEFAULT_AI_LIMIT,
+            Some("AI_RATE_LIMIT"),
+            None,
+            None,
+        );
         ai.tpd = Some(clamped_quota(
             std::env::var("AI_QUOTA_TOKENS_PER_DAY").ok().as_deref(),
             1_000_000,
@@ -153,6 +160,8 @@ impl Config {
             "INFERENCE",
             DEFAULT_INFERENCE_LIMIT,
             Some("INFERENCE_RATE_LIMIT_PER_MIN"),
+            Some(100),
+            Some(200),
         );
         inference.tpd = Some(clamped_quota(
             std::env::var("INFERENCE_QUOTA_TOKENS_PER_DAY")
@@ -160,7 +169,13 @@ impl Config {
                 .as_deref(),
             1_000_000,
         ));
-        let mut workflow = service_quota_defaults("WORKFLOW", DEFAULT_WORKFLOW_LIMIT, None);
+        let mut workflow = service_quota_defaults(
+            "WORKFLOW",
+            DEFAULT_WORKFLOW_LIMIT,
+            None,
+            None,
+            None,
+        );
         workflow.eph = Some(clamped_quota_max(
             std::env::var("WORKFLOW_QUOTA_EXECUTIONS_PER_HOUR")
                 .ok()
@@ -175,10 +190,23 @@ impl Config {
             )
             .min(1_000),
         );
+        let base = service_quota_defaults("BASE", DEFAULT_DATA_SERVICE_LIMIT, None, None, None);
+        let mut ocs = service_quota_defaults("OCS", DEFAULT_DATA_SERVICE_LIMIT, None, None, None);
+        ocs.storage_quota_bytes = Some(clamped_quota_range(
+            std::env::var("STORAGE_TENANT_QUOTA_BYTES").ok().as_deref(),
+            crate::quotas::DEFAULT_STORAGE_QUOTA_BYTES,
+            crate::quotas::MIN_STORAGE_QUOTA_BYTES,
+            crate::quotas::MAX_STORAGE_QUOTA_BYTES,
+        ));
+        let faststore =
+            service_quota_defaults("FASTSTORE", DEFAULT_DATA_SERVICE_LIMIT, None, None, None);
         let quota_defaults = crate::quotas::QuotaDefaults {
             ai,
             inference,
             workflow,
+            base,
+            ocs,
+            faststore,
         };
         let quota_cache_ttl = Duration::from_millis(clamped_ms(
             std::env::var("QUOTA_CACHE_TTL_MS").ok().as_deref(),
@@ -241,6 +269,8 @@ fn service_quota_defaults(
     prefix: &str,
     fallback_rpm: u32,
     legacy_rpm: Option<&str>,
+    fallback_rp5h: Option<u64>,
+    fallback_rpd: Option<u64>,
 ) -> crate::quotas::ServiceDefaults {
     let preferred = std::env::var(format!("{prefix}_QUOTA_REQUESTS_PER_MIN")).ok();
     let legacy = legacy_rpm.and_then(|name| std::env::var(name).ok());
@@ -252,17 +282,18 @@ fn service_quota_defaults(
             std::env::var(format!("{prefix}_QUOTA_REQUESTS_PER_5H"))
                 .ok()
                 .as_deref(),
-            rpm * 300,
+            fallback_rp5h.unwrap_or_else(|| u64::from(rpm) * 300),
         ),
         rpd: clamped_quota(
             std::env::var(format!("{prefix}_QUOTA_REQUESTS_PER_DAY"))
                 .ok()
                 .as_deref(),
-            rpm * 1_440,
+            fallback_rpd.unwrap_or_else(|| u64::from(rpm) * 1_440),
         ),
         tpd: None,
         eph: None,
         concurrent: None,
+        storage_quota_bytes: None,
     }
 }
 
@@ -280,8 +311,14 @@ fn clamped_quota(raw: Option<&str>, fallback: u64) -> u64 {
 }
 
 fn clamped_quota_max(raw: Option<&str>, fallback: u64, max: u64) -> u64 {
+    clamped_quota_range(raw, fallback, 1, max)
+}
+
+fn clamped_quota_range(raw: Option<&str>, fallback: u64, min: u64, max: u64) -> u64 {
     match raw.and_then(|value| value.trim().parse::<f64>().ok()) {
-        Some(value) if value.is_finite() => (value.floor() as i64).clamp(1, max as i64) as u64,
+        Some(value) if value.is_finite() => {
+            (value.floor() as i64).clamp(min as i64, max as i64) as u64
+        }
         _ => fallback,
     }
 }
@@ -706,7 +743,10 @@ fn prefix_bits_match(base: &[u8], candidate: &[u8], prefix: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{clamped_quota_max, ready_upstreams_from};
+    use super::{clamped_quota_max, clamped_quota_range, ready_upstreams_from};
+    use crate::quotas::{
+        DEFAULT_STORAGE_QUOTA_BYTES, MAX_STORAGE_QUOTA_BYTES, MIN_STORAGE_QUOTA_BYTES,
+    };
 
     #[test]
     fn workflow_execution_clamp_matches_iam_and_typescript() {
@@ -715,6 +755,37 @@ mod tests {
             1_000_000
         );
         assert_eq!(clamped_quota_max(Some("500"), 1_000, 1_000_000), 500);
+    }
+
+    #[test]
+    fn ocs_storage_quota_clamps_to_supported_byte_range() {
+        assert_eq!(
+            clamped_quota_range(
+                Some("1"),
+                DEFAULT_STORAGE_QUOTA_BYTES,
+                MIN_STORAGE_QUOTA_BYTES,
+                MAX_STORAGE_QUOTA_BYTES,
+            ),
+            MIN_STORAGE_QUOTA_BYTES
+        );
+        assert_eq!(
+            clamped_quota_range(
+                Some("1099511627777"),
+                DEFAULT_STORAGE_QUOTA_BYTES,
+                MIN_STORAGE_QUOTA_BYTES,
+                MAX_STORAGE_QUOTA_BYTES,
+            ),
+            MAX_STORAGE_QUOTA_BYTES
+        );
+        assert_eq!(
+            clamped_quota_range(
+                Some("invalid"),
+                DEFAULT_STORAGE_QUOTA_BYTES,
+                MIN_STORAGE_QUOTA_BYTES,
+                MAX_STORAGE_QUOTA_BYTES,
+            ),
+            DEFAULT_STORAGE_QUOTA_BYTES
+        );
     }
 
     #[test]

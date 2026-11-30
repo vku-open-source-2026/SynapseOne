@@ -30,7 +30,7 @@ import PlatformGuard from './components/PlatformGuard.jsx';
 import AdminOverview from './pages/admin/Overview.jsx';
 import { PlatformAuthProvider } from './lib/platform-auth.jsx';
 import ServicesSidebar from './components/ServicesSidebar.jsx';
-import TenantKeyScopePicker from './components/TenantKeyScopePicker.jsx';
+import TenantKeyScopePicker, { TenantKeyScopeBadges } from './components/TenantKeyScopePicker.jsx';
 import { en } from './locales/en.js';
 import { vi } from './locales/vi.js';
 
@@ -38,6 +38,7 @@ const ROUTES = [
   '/',
   '/login',
   '/register',
+  '/change-password',
   '/about',
   '/hackathon',
   '/oidc/callback',
@@ -89,6 +90,14 @@ const ROUTES = [
 const SESSIONS = {
   anon: null,
   key: { apiKey: 'synapseone_test' },
+  pendingPassword: {
+    token: 'synapseone_test',
+    refreshToken: 'synapseone_refresh',
+    user: { id: 'user-pending', email: 'pending@example.test' },
+    mustChangePassword: true,
+    contexts: [{ type: 'tenant', id: 'tenant:1', slug: 'tenant' }],
+    currentContext: { type: 'tenant', id: 'tenant:1', slug: 'tenant' },
+  },
 };
 
 const LEGACY_EDGE_REDIRECTS = new Set(['/admin/dns', '/admin/tunnel']);
@@ -120,6 +129,7 @@ const GUARDED = new Set([
   '/authorize',
   '/audit',
   '/security',
+  '/change-password',
   '/dns',
   '/tunnel',
   '/admin/overview',
@@ -154,8 +164,10 @@ for (const [label, session] of Object.entries(SESSIONS)) {
       // Anonymous hits on guarded routes render <Navigate> (empty in SSR) —
       // the client performs the redirect. Same for /login with a live session.
       // Everything else must produce HTML.
+      const pendingPassword = session?.mustChangePassword === true;
       const expectHtml = !LEGACY_EDGE_REDIRECTS.has(path)
         && (session || !GUARDED.has(path))
+        && !(pendingPassword && GUARDED.has(path) && path !== '/change-password')
         && !(session && path === '/login');
       if (expectHtml && (typeof html !== 'string' || html.length === 0)) throw new Error('empty render');
       console.log(`ok [${label}] ${path} (${html.length} chars)`);
@@ -385,7 +397,7 @@ for (const [lang, dict] of [['en', en], ['vi', vi]] as const) {
 try {
   const scopePickerHtml = renderToString(
     <TenantKeyScopePicker
-      options={['*', 'base:read', 'base:write', 'workflow:Execute', 'platform:Admin']}
+      options={['*', 'base:read', 'base:write', 'workflow:Execute', 'search:*', 'ocs:*', 'platform:Admin']}
       selected={['base:read']}
       onChange={() => undefined}
     />,
@@ -399,6 +411,18 @@ try {
   }
   if (scopePickerHtml.includes('data-scope-option="platform:Admin"')) {
     throw new Error('platform scope leaked into tenant scope picker');
+  }
+  if (scopePickerHtml.includes('data-scope-option="search:*"') || scopePickerHtml.includes('data-scope-option="ocs:*"')) {
+    throw new Error('gateway-rejected scope alias leaked into tenant scope picker');
+  }
+  const scopeBadgesHtml = renderToString(
+    <TenantKeyScopeBadges scopes={['base:read', 'workflow:Execute', 'platform:Admin', 'base:read']} />,
+  );
+  if (!scopeBadgesHtml.includes('base:read') || !scopeBadgesHtml.includes('workflow:Execute')) {
+    throw new Error('tenant scope badges did not render selected permissions');
+  }
+  if (scopeBadgesHtml.includes('platform:Admin')) {
+    throw new Error('platform scope leaked into tenant scope badges');
   }
   console.log(`ok [tenant-scope-picker] ${scopePickerHtml.length} chars`);
 } catch (e: any) {

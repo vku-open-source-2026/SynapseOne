@@ -30,10 +30,13 @@ export default class ErrorBoundary extends React.Component {
     if (!error) return this.props.children;
     return (
       <Card className="my-8">
-        <PageTitle title="This page failed to render" sub="The error was logged, reload or head back to the Dashboard" />
-        <pre className="bg-background rounded-2xl p-3 text-xs overflow-x-auto text-main-text mb-4">
-          {error.message || String(error)}
-        </pre>
+        <PageTitle title="This page couldn't load" sub="Reload the page or return to the Dashboard." />
+        <details className="mb-4 text-xs text-normal-text">
+          <summary className="cursor-pointer text-main-blue">Technical details</summary>
+          <pre className="mt-2 bg-background rounded-2xl p-3 text-xs overflow-x-auto text-main-text">
+            {error.message || String(error)}
+          </pre>
+        </details>
         <div className="flex gap-2">
           <button
             onClick={() => window.location.reload()}

@@ -30,8 +30,159 @@ const VERSION = (() => {
   }
 })();
 const IS_PROD = process.env.NODE_ENV === 'production';
-const MAX_OBJECT_BYTES = Math.min(Math.max(Number(process.env.STORAGE_MAX_OBJECT_BYTES || 25 * 1024 * 1024), 1024), 5 * 1024 * 1024 * 1024);
-const TENANT_QUOTA_BYTES = Math.min(Math.max(Number(process.env.STORAGE_TENANT_QUOTA_BYTES || 5 * 1024 * 1024 * 1024), 1024), 1024 ** 4);
+function quotaNumber(raw: string | undefined, fallback: number, min: number, max: number): number {
+  const value = Number(raw);
+  return Number.isFinite(value) ? Math.min(Math.max(Math.floor(value), min), max) : fallback;
+}
+const MAX_OBJECT_BYTES = quotaNumber(process.env.STORAGE_MAX_OBJECT_BYTES, 25 * 1024 * 1024, 1024, 5 * 1024 * 1024 * 1024);
+const TENANT_QUOTA_BYTES = quotaNumber(process.env.STORAGE_TENANT_QUOTA_BYTES, 5 * 1024 * 1024 * 1024, 1024, 1024 ** 4);
+const IAM_SERVICE_URL = (process.env.IAM_SERVICE_URL || 'http://iam:4001').replace(/\/$/, '');
+const QUOTA_CACHE_MS = quotaNumber(process.env.OCS_QUOTA_CACHE_MS, 30_000, 0, 300_000);
+const quotaCache = new Map<string, { quota: EffectiveStorageQuota; at: number; stale: boolean }>();
+
+export interface EffectiveStorageQuota {
+  bytes: number;
+  unlimited: boolean;
+  orgId?: string;
+  accountIds: string[];
+}
+
+export interface StorageWriteAdmission {
+  quota: EffectiveStorageQuota;
+  reservedDelta: number | null;
+}
+
+export async function effectiveStorageQuota(tenant: string): Promise<EffectiveStorageQuota> {
+  const fallback = { bytes: TENANT_QUOTA_BYTES, unlimited: false, accountIds: [] };
+  const orgId = tenant.startsWith('org:') ? tenant.slice(4) : '';
+  if (!orgId || !IAM_SERVICE_URL) return fallback;
+  const cached = quotaCache.get(orgId);
+  if (cached && ((!cached.stale && QUOTA_CACHE_MS > 0 && Date.now() - cached.at < QUOTA_CACHE_MS)
+    || (cached.stale && Date.now() - cached.at < 5_000))) return cached.quota;
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 2000);
+  try {
+    const response = await fetch(`${IAM_SERVICE_URL}/internal/quotas?orgId=${encodeURIComponent(orgId)}&service=ocs`, {
+      headers: {
+        'Content-Type': 'application/json',
+        ...(process.env.SYNAPSEONE_INTERNAL_SECRET ? { 'x-synapseone-internal': process.env.SYNAPSEONE_INTERNAL_SECRET } : {}),
+      },
+      signal: ctl.signal,
+    });
+    if (response.ok) {
+      const body: any = await response.json();
+      if (body?.service === 'ocs') {
+        const bytes = Number(body.storageQuotaBytes);
+        const quota: EffectiveStorageQuota = {
+          bytes: Number.isInteger(bytes) && bytes >= 1024 && bytes <= 1024 ** 4 ? bytes : TENANT_QUOTA_BYTES,
+          unlimited: body.unlimited === true,
+          orgId,
+          accountIds: Array.isArray(body.storageAccountIds)
+            ? body.storageAccountIds.filter((value: unknown) => typeof value === 'string')
+            : [],
+        };
+        quotaCache.set(orgId, { quota, at: Date.now(), stale: false });
+        return quota;
+      }
+    }
+  } catch {
+    // stale cache or deployment default keeps storage available during IAM outages
+  } finally {
+    clearTimeout(timer);
+  }
+  const quota = { ...(cached?.quota || fallback), orgId };
+  quotaCache.set(orgId, { quota, at: Date.now(), stale: true });
+  return quota;
+}
+
+async function aggregateStorageUsage(backend: Backend, tenant: string, quota: EffectiveStorageQuota): Promise<number> {
+  const namespaces = new Set<string>([tenant]);
+  if (quota.orgId) namespaces.add(`org:${quota.orgId}`);
+  for (const accountId of quota.accountIds) namespaces.add(`account:${accountId}`);
+  let used = 0;
+  for (const namespace of namespaces) used += (await backend.usage(namespace)).bytes;
+  return used;
+}
+
+async function reserveStorageQuota(quota: EffectiveStorageQuota, delta: number, observedUsed: number): Promise<{ allowed: boolean; usedBytes: number; quotaBytes: number } | null> {
+  if (!quota.orgId || !IAM_SERVICE_URL) return null;
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 2000);
+  try {
+    const response = await fetch(`${IAM_SERVICE_URL}/internal/storage/quota/reserve`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(process.env.SYNAPSEONE_INTERNAL_SECRET ? { 'x-synapseone-internal': process.env.SYNAPSEONE_INTERNAL_SECRET } : {}),
+      },
+      body: JSON.stringify({ orgId: quota.orgId, delta, observedUsed }),
+      signal: ctl.signal,
+    });
+    if (!response.ok) return null;
+    const body: any = await response.json();
+    if (typeof body?.allowed !== 'boolean') return null;
+    return {
+      allowed: body.allowed,
+      usedBytes: Number(body.usedBytes) || 0,
+      quotaBytes: Number(body.quotaBytes) || quota.bytes,
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function storageQuotaError(usedBytes: number, quotaBytes: number) {
+  return Object.assign(new Error(`tenant quota is ${quotaBytes} bytes`), {
+    status: 413,
+    code: 'quota_exceeded',
+    details: { usedBytes, quotaBytes },
+  });
+}
+
+export async function admitStorageWrite(
+  backend: Backend,
+  tenant: string,
+  quotaTenant: string,
+  existingSize: number,
+  newSize: number,
+): Promise<StorageWriteAdmission> {
+  const quota = await effectiveStorageQuota(quotaTenant);
+  const used = await aggregateStorageUsage(backend, tenant, quota);
+  const delta = newSize - existingSize;
+  if (delta === 0) return { quota, reservedDelta: null };
+  const reservation = await reserveStorageQuota(quota, delta, used);
+  if (reservation) {
+    if (!reservation.allowed) throw storageQuotaError(reservation.usedBytes, reservation.quotaBytes);
+    return { quota, reservedDelta: delta };
+  }
+  if (!quota.unlimited && used - existingSize + newSize > quota.bytes) throw storageQuotaError(used, quota.bytes);
+  return { quota, reservedDelta: null };
+}
+
+export async function compensateStorageWrite(admission: StorageWriteAdmission): Promise<void> {
+  if (admission.reservedDelta == null || admission.reservedDelta === 0) return;
+  try { await reserveStorageQuota(admission.quota, -admission.reservedDelta, 0); } catch { /* best effort */ }
+}
+
+export async function restoreStorageWrite(backend: Backend, tenant: string, quotaTenant: string, size: number): Promise<void> {
+  if (!size) return;
+  const quota = await effectiveStorageQuota(quotaTenant);
+  await reserveStorageQuota(quota, size, 0);
+}
+
+export async function releaseStorageWrite(backend: Backend, tenant: string, quotaTenant: string, size: number): Promise<void> {
+  if (!size) return;
+  const quota = await effectiveStorageQuota(quotaTenant);
+  try {
+    const used = await aggregateStorageUsage(backend, tenant, quota);
+    await reserveStorageQuota(quota, -size, used);
+  } catch {
+    // best effort; the next successful reservation reconciles from observed usage
+  }
+}
+
 const ALLOWED_TYPES = (process.env.STORAGE_ALLOWED_CONTENT_TYPES || '')
   .split(',')
   .map((s) => s.trim().toLowerCase())
@@ -153,7 +304,13 @@ export function createApp(backend: Backend = createBackend()): express.Express {
     }
     const tenant = resolveTenant(req);
     if (!tenant) return res.status(401).json({ error: 'tenant_required', message: 'Authenticated principal or x-synapseone-tenant required' });
+    const headerValue = (name: string) => {
+      const raw = req.headers[name] ?? req.headers[name.replace('x-synapseone-', 'x-synapsedx-')];
+      return String(Array.isArray(raw) ? raw[0] : raw || '').trim();
+    };
+    const quotaOrg = headerValue('x-synapseone-quota-org') || headerValue('x-synapseone-owner-org') || headerValue('x-synapseone-org');
     (req as any).tenant = tenant;
+    (req as any).quotaTenant = quotaOrg ? `org:${quotaOrg}` : tenant;
     next();
   };
 
@@ -183,21 +340,25 @@ export function createApp(backend: Backend = createBackend()): express.Express {
       return res.status(400).json({ error: 'checksum_mismatch', message: 'x-object-checksum-sha256 does not match the body', expected: actual });
     }
     try {
-      const usage = await backend.usage(tenant);
       const existing = await backend.head(tenant, key);
-      const nextBytes = usage.bytes - (existing?.size || 0) + body.length;
-      if (nextBytes > TENANT_QUOTA_BYTES) {
+      const admission = await admitStorageWrite(backend, tenant, (req as any).quotaTenant || tenant, existing?.size || 0, body.length);
+      try {
+        const meta = await backend.put(tenant, key, body, contentType, actual);
+        res.setHeader('ETag', `"${meta.etag}"`);
+        res.status(existing ? 200 : 201).json({ object: meta });
+      } catch (e: any) {
+        await compensateStorageWrite(admission);
+        throw e;
+      }
+    } catch (e: any) {
+      if (e?.code === 'quota_exceeded') {
         return res.status(413).json({
           error: 'quota_exceeded',
-          message: `tenant quota is ${TENANT_QUOTA_BYTES} bytes`,
-          usedBytes: usage.bytes,
-          quotaBytes: TENANT_QUOTA_BYTES,
+          message: e.message,
+          usedBytes: e.details?.usedBytes,
+          quotaBytes: e.details?.quotaBytes,
         });
       }
-      const meta = await backend.put(tenant, key, body, contentType, actual);
-      res.setHeader('ETag', `"${meta.etag}"`);
-      res.status(existing ? 200 : 201).json({ object: meta });
-    } catch (e: any) {
       res.status(502).json({ error: 'backend_error', message: String(e?.message || e).slice(0, 300) });
     }
   });
@@ -246,8 +407,15 @@ export function createApp(backend: Backend = createBackend()): express.Express {
     const tenant = (req as any).tenant as string;
     const key = keyFromReq(req);
     try {
+      const existing = await backend.head(tenant, key);
+      if (!existing) return res.status(404).json({ error: 'not_found' });
+      const quotaTenant = (req as any).quotaTenant || tenant;
+      await releaseStorageWrite(backend, tenant, quotaTenant, existing.size);
       const ok = await backend.delete(tenant, key);
-      if (!ok) return res.status(404).json({ error: 'not_found' });
+      if (!ok) {
+        await restoreStorageWrite(backend, tenant, quotaTenant, existing.size);
+        return res.status(404).json({ error: 'not_found' });
+      }
       res.json({ ok: true, key });
     } catch (e: any) {
       res.status(502).json({ error: 'backend_error', message: String(e?.message || e).slice(0, 300) });
@@ -335,19 +503,24 @@ export function createApp(backend: Backend = createBackend()): express.Express {
         }
         finalSize += size;
       }
-      const usage = await backend.usage(tenant);
       const existing = await backend.head(tenant, String(key));
-      if (usage.bytes - (existing?.size || 0) + finalSize > TENANT_QUOTA_BYTES) {
-        await backend.abortMultipart?.(tenant, uploadId, String(key)).catch(() => undefined);
-        return res.status(413).json({
-          error: 'quota_exceeded',
-          message: `tenant quota is ${TENANT_QUOTA_BYTES} bytes`,
-          usedBytes: usage.bytes,
-          quotaBytes: TENANT_QUOTA_BYTES,
-        });
+      let admission: StorageWriteAdmission;
+      try {
+        admission = await admitStorageWrite(backend, tenant, (req as any).quotaTenant || tenant, existing?.size || 0, finalSize);
+      } catch (e: any) {
+        if (e?.code === 'quota_exceeded') {
+          await backend.abortMultipart?.(tenant, uploadId, String(key)).catch(() => undefined);
+          return res.status(413).json({ error: 'quota_exceeded', message: e.message, usedBytes: e.details?.usedBytes, quotaBytes: e.details?.quotaBytes });
+        }
+        throw e;
       }
-      const meta = await backend.completeMultipart(tenant, uploadId, String(key), clean);
-      res.status(201).json({ object: meta });
+      try {
+        const meta = await backend.completeMultipart(tenant, uploadId, String(key), clean);
+        res.status(201).json({ object: meta });
+      } catch (e: any) {
+        await compensateStorageWrite(admission);
+        throw e;
+      }
     } catch (e: any) {
       res.status(502).json({ error: 'backend_error', message: String(e?.message || e).slice(0, 300) });
     }
@@ -367,6 +540,11 @@ export function createApp(backend: Backend = createBackend()): express.Express {
   registerOcsRoutes(app, backend, {
     maxObjectBytes: MAX_OBJECT_BYTES,
     tenantQuotaBytes: TENANT_QUOTA_BYTES,
+    resolveTenantQuota: effectiveStorageQuota,
+    admitWrite: admitStorageWrite,
+    compensateWrite: compensateStorageWrite,
+    releaseWrite: releaseStorageWrite,
+    compensateRelease: restoreStorageWrite,
     allowedTypes: ALLOWED_TYPES,
   });
 

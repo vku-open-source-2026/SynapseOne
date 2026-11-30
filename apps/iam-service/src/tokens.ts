@@ -73,6 +73,8 @@ export interface AccessClaims {
   auth_time?: number;
   /** Credential epoch (users.auth_version) captured when the token was issued. */
   ver?: number;
+  /** Local-password session must complete a first-login password change. */
+  pcr?: boolean;
   /** Org administrator snapshot; invalidated by bumping `ver` on change. */
   adm?: boolean;
   /** Role slugs granted at session issue; invalidated by `ver` on changes. */
@@ -252,17 +254,17 @@ function iso(v: Date | string | null | undefined): string | null {
   return Number.isNaN(d.getTime()) ? String(v) : d.toISOString();
 }
 
-export async function storeRefresh(userId: string, hash: string, expiresAt: Date): Promise<void> {
+export async function storeRefresh(userId: string, hash: string, expiresAt: Date, passwordChangeRequired = false): Promise<void> {
   if (useDb()) {
     const db = getDb()!;
     await ensureTables();
-    await db.insert(refreshTokens).values({ userId, tokenHash: hash, expiresAt });
+    await db.insert(refreshTokens).values({ userId, tokenHash: hash, expiresAt, passwordChangeRequired });
     return;
   }
-  __mem.refresh.set(hash, { id: randomUUID(), user_id: userId, expires_at: expiresAt.toISOString(), revoked_at: null, consumed_at: null, created_at: new Date().toISOString() });
+  __mem.refresh.set(hash, { id: randomUUID(), user_id: userId, expires_at: expiresAt.toISOString(), revoked_at: null, consumed_at: null, password_change_required: passwordChangeRequired === true, created_at: new Date().toISOString() });
 }
 
-export async function consumeRefresh(value: string): Promise<{ user_id: string } | null> {
+export async function consumeRefresh(value: string): Promise<{ user_id: string; password_change_required: boolean } | null> {
   for (const hash of refreshHashes(value)) {
     const hit = await consumeRefreshByHash(hash);
     if (hit) return hit;
@@ -270,7 +272,7 @@ export async function consumeRefresh(value: string): Promise<{ user_id: string }
   return null;
 }
 
-async function consumeRefreshByHash(hash: string): Promise<{ user_id: string } | null> {
+async function consumeRefreshByHash(hash: string): Promise<{ user_id: string; password_change_required: boolean } | null> {
   if (useDb()) {
     const db = getDb()!;
     await ensureTables();
@@ -278,16 +280,17 @@ async function consumeRefreshByHash(hash: string): Promise<{ user_id: string } |
       userId: refreshTokens.userId,
       expiresAt: refreshTokens.expiresAt,
       revokedAt: refreshTokens.revokedAt,
+      passwordChangeRequired: refreshTokens.passwordChangeRequired,
     }).from(refreshTokens).where(eq(refreshTokens.tokenHash, hash)).limit(1);
     const row = rows[0];
     if (!row || row.revokedAt) return null;
     if (new Date(row.expiresAt).getTime() < Date.now()) return null;
-    return { user_id: row.userId };
+    return { user_id: row.userId, password_change_required: row.passwordChangeRequired === true };
   }
   const rec = __mem.refresh.get(hash);
   if (!rec || rec.revoked_at) return null;
   if (new Date(rec.expires_at).getTime() < Date.now()) return null;
-  return { user_id: rec.user_id };
+  return { user_id: rec.user_id, password_change_required: rec.password_change_required === true };
 }
 
 /** Thu hồi refresh token (dùng khi rotate hoặc logout). Thu hồi mọi candidate hash (peppered + legacy). */
@@ -310,7 +313,7 @@ export async function revokeRefresh(value: string): Promise<void> {
  * Tiêu thụ + thu hồi NGUYÊN TỬ (1 câu lệnh / 1 tick): 2 request song song
  * dùng cùng RT thì chỉ 1 thành công — chống replay tuyệt đối.
  */
-export async function consumeAndRevokeRefresh(value: string): Promise<{ user_id: string } | null> {
+export async function consumeAndRevokeRefresh(value: string): Promise<{ user_id: string; password_change_required: boolean } | null> {
   for (const hash of refreshHashes(value)) {
     const hit = await consumeAndRevokeByHash(hash);
     if (hit) return hit;
@@ -318,7 +321,7 @@ export async function consumeAndRevokeRefresh(value: string): Promise<{ user_id:
   return null;
 }
 
-async function consumeAndRevokeByHash(hash: string): Promise<{ user_id: string } | null> {
+async function consumeAndRevokeByHash(hash: string): Promise<{ user_id: string; password_change_required: boolean } | null> {
   if (useDb()) {
     const db = getDb()!;
     await ensureTables();
@@ -329,15 +332,15 @@ async function consumeAndRevokeByHash(hash: string): Promise<{ user_id: string }
         isNull(refreshTokens.revokedAt),
         sql`${refreshTokens.expiresAt} > now()`,
       ))
-      .returning({ userId: refreshTokens.userId });
-    return rows[0] ? { user_id: rows[0].userId } : null;
+      .returning({ userId: refreshTokens.userId, passwordChangeRequired: refreshTokens.passwordChangeRequired });
+    return rows[0] ? { user_id: rows[0].userId, password_change_required: rows[0].passwordChangeRequired === true } : null;
   }
   const rec = __mem.refresh.get(hash);
   if (!rec || rec.revoked_at) return null;
   if (new Date(rec.expires_at).getTime() < Date.now()) return null;
   rec.revoked_at = new Date().toISOString();
   rec.consumed_at = rec.revoked_at;
-  return { user_id: rec.user_id };
+  return { user_id: rec.user_id, password_change_required: rec.password_change_required === true };
 }
 
 /**

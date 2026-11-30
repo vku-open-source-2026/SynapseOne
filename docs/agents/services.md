@@ -40,7 +40,8 @@ upstreams. `routes.yaml` covers `/v1/auth`, IAM resources, `/v1/workflows`,
 - Per-route `timeoutMs` 1–300 s (LLM/webhook routes are longer); 502 on upstream
   failure, 504 on timeout.
 - In-memory per-client limits: `/v1/auth/*` 120/min, `/ready` 30/min.
-  Managed service quotas cover `ai`, `inference` and `workflow`. IAM effective
+  Managed service quotas cover `ai`, `inference`, `workflow`, `base`, `ocs` and
+  `faststore`. IAM effective
   limits are cached ~30 s (`QUOTA_CACHE_TTL_MS`). Tenant traffic uses IAM
   `POST /internal/quota/check` for atomic fixed epoch-minute, epoch-five-hour and
   UTC-day admission. Anonymous traffic and IAM/Valkey outages use the local
@@ -66,9 +67,11 @@ upstreams. `routes.yaml` covers `/v1/auth`, IAM resources, `/v1/workflows`,
 `IAM_JWT_SECRET`, `SYNAPSEONE_INTERNAL_SECRET`, `GATEWAY_ROUTES_PATH`,
 `GATEWAY_VERIFY_APIKEY`, `PROXY_TIMEOUT_MS`, `CORS_ORIGIN`, `HSTS_ENABLED`,
 `USAGE_TELEMETRY`, canonical `AI_QUOTA_REQUESTS_PER_MIN` (30),
-`INFERENCE_QUOTA_REQUESTS_PER_MIN` (60), `WORKFLOW_QUOTA_REQUESTS_PER_MIN` (120),
-their `*_REQUESTS_PER_5H` (minute × 300) and `*_REQUESTS_PER_DAY` (minute × 1440)
-defaults, `AI_QUOTA_TOKENS_PER_DAY`, `INFERENCE_QUOTA_TOKENS_PER_DAY` (1M),
+`INFERENCE_QUOTA_REQUESTS_PER_MIN` (10), `INFERENCE_QUOTA_REQUESTS_PER_5H` (100), `INFERENCE_QUOTA_REQUESTS_PER_DAY` (200), `WORKFLOW_QUOTA_REQUESTS_PER_MIN` (120),
+AI/Workflow/Base/OCS/Faststore `*_REQUESTS_PER_5H` (minute × 300) and
+`*_REQUESTS_PER_DAY` (minute × 1440) defaults (inference instead uses explicit
+100/5h and 200/day caps),
+`AI_QUOTA_TOKENS_PER_DAY`, `INFERENCE_QUOTA_TOKENS_PER_DAY` (1M),
 `WORKFLOW_QUOTA_EXECUTIONS_PER_HOUR` (1000), `WORKFLOW_QUOTA_CONCURRENT` (10),
 `QUOTA_CACHE_TTL_MS` (30 s). Legacy `INFERENCE_RATE_LIMIT_PER_MIN` is a fallback.
 
@@ -201,14 +204,16 @@ accessors + seed), `src/tokens.ts` (JWT/refresh/API keys), `src/policy.ts`
 
 **Data:** `organizations`, `accounts`, `users`, `roles`, `policies`,
 `role_policies`, `user_roles`, `api_keys`, `service_accounts`,
-`org_quotas` (nullable per-org `ai`/`inference`/`workflow` overrides; NULL =
-global default; request windows are fixed minute/5h/UTC-day),
+`org_quotas` (nullable per-org `ai`/`inference`/`workflow`/`base`/`ocs`/`faststore`
+overrides; NULL = global default; fixed minute/5h/UTC-day request windows and
+OCS `storage_quota_bytes`),
 `refresh_tokens` (hash, expiry, `revoked_at`, `consumed_at` for rotation-replay
 detection), `hackathon_registrations` (captain-first member/year/skill arrays,
 review and manual delivery metadata), legacy `workflows`, `usage_events`,
 `audit_log`.
 Migrations seed demo org `acme` and account `prod`; the memory fallback seeds
-`acme` too. Demo users are created on demand (dev login).
+`acme` too. Both seed `acme` with an unlimited inference override. Demo users are
+created on demand (dev login).
 
 **Rules:**
 - Access JWT HS256 `iss=synapseone-iam`; refresh tokens single-use and rotated
@@ -237,10 +242,13 @@ Migrations seed demo org `acme` and account `prod`; the memory fallback seeds
 `SYNAPSEONE_INTERNAL_SECRET`, `OIDC_*`, `AUDIT_RETENTION_DAYS`,
 `USAGE_RETENTION_DAYS`, `HSTS_ENABLED`, `CORS_ORIGIN`,
 `IAM_QUOTA_VALKEY_URL` (falls back to `VALKEY_URL`/`REDIS_URL`),
-`AI_QUOTA_REQUESTS_PER_MIN` (30), `INFERENCE_QUOTA_REQUESTS_PER_MIN` (60),
-`WORKFLOW_QUOTA_REQUESTS_PER_MIN` (120), each service's
-`*_QUOTA_REQUESTS_PER_5H` (minute × 300) and `*_QUOTA_REQUESTS_PER_DAY`
-(minute × 1440), `AI_QUOTA_TOKENS_PER_DAY`, `INFERENCE_QUOTA_TOKENS_PER_DAY`
+`AI_QUOTA_REQUESTS_PER_MIN` (30), `INFERENCE_QUOTA_REQUESTS_PER_MIN` (10),
+`INFERENCE_QUOTA_REQUESTS_PER_5H` (100), `INFERENCE_QUOTA_REQUESTS_PER_DAY` (200),
+`WORKFLOW_QUOTA_REQUESTS_PER_MIN` (120), `BASE_QUOTA_REQUESTS_PER_MIN` (120),
+`OCS_QUOTA_REQUESTS_PER_MIN` (120), `FASTSTORE_QUOTA_REQUESTS_PER_MIN` (120),
+AI/Workflow/Base/OCS/Faststore `*_QUOTA_REQUESTS_PER_5H` (minute × 300) and
+`*_QUOTA_REQUESTS_PER_DAY` (minute × 1440), `STORAGE_TENANT_QUOTA_BYTES` (5 GiB),
+`AI_QUOTA_TOKENS_PER_DAY`, `INFERENCE_QUOTA_TOKENS_PER_DAY`
 (1M), `WORKFLOW_QUOTA_EXECUTIONS_PER_HOUR` (1000),
 `WORKFLOW_QUOTA_CONCURRENT` (10).
 

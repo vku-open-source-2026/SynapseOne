@@ -21,6 +21,7 @@ import { ScopeProvider } from './components/Scope.jsx';
 import { PageSkeleton, RouteProgress, ScrollToTop } from './components/loading.jsx';
 import Login from './pages/Login.jsx';
 import Register from './pages/Register.jsx';
+import ChangePassword from './pages/ChangePassword.jsx';
 import OidcCallback from './pages/OidcCallback.jsx';
 import Landing from './pages/Landing.jsx';
 import About from './pages/About.jsx';
@@ -73,6 +74,7 @@ const SynapseDNS = React.lazy(() => import('./pages/SynapseDNS.jsx'));
 const SynapseTunnel = React.lazy(() => import('./pages/SynapseTunnel.jsx'));
 
 import { appLoginUrl, isCanonicalAppHost } from './lib/site.js';
+import { requiresPasswordChange } from './lib/auth-routing.js';
 import { LanguageProvider } from './lib/i18n.jsx';
 import { ThemeProvider } from './lib/theme.jsx';
 
@@ -87,6 +89,7 @@ function Guard({ children }) {
     }
     return <Navigate to="/login" state={{ from: loc.pathname }} replace />;
   }
+  if (requiresPasswordChange(auth, loc.pathname)) return <Navigate to="/change-password" replace />;
   return children;
 }
 
@@ -150,6 +153,8 @@ function ConsoleLayout({ children }) {
 // Docs pages: public when anonymous, console layout (sidebar) once signed in.
 function DocsLayout({ children }) {
   const { auth } = useAuth();
+  const loc = useLocation();
+  if (auth && requiresPasswordChange(auth, loc.pathname)) return <Navigate to="/change-password" replace />;
   return auth ? <ConsoleLayout>{children}</ConsoleLayout> : <PublicLayout>{children}</PublicLayout>;
 }
 
@@ -185,6 +190,7 @@ function AppRoutes() {
           <Route path="/hackathon" element={<Hackathon />} />
           <Route path="/login" element={<Login />} />
           <Route path="/register" element={<Register />} />
+          <Route path="/change-password" element={<Guard><ChangePassword /></Guard>} />
           <Route path="/oidc/callback" element={<OidcCallback />} />
           <Route path="/api-docs" element={<DocsLayout><ApiDocs /></DocsLayout>} />
           <Route path="/docs" element={<DocsLayout><Docs /></DocsLayout>} />

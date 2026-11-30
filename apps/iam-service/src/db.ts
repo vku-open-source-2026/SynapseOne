@@ -18,7 +18,7 @@ import * as schema from './schema';
 
 export interface Organization { id: string; slug: string; display_name: string; kind?: string; status?: string; suspended_at?: string; suspended_by?: string; suspend_reason?: string; created_at?: string }
 export interface Account { id: string; org_id: string; slug: string; display_name: string; status?: string; retired_at?: string; retired_by?: string; retire_reason?: string }
-export interface User { id: string; org_id: string; email: string; display_name?: string; external_sub?: string; password_hash?: string; email_verified?: boolean; active?: boolean; is_org_admin?: boolean; auth_version?: number }
+export interface User { id: string; org_id: string; email: string; display_name?: string; external_sub?: string; password_hash?: string; password_updated_at?: string; must_change_password?: boolean; email_verified?: boolean; active?: boolean; is_org_admin?: boolean; auth_version?: number }
 export interface Role { id: string; account_id: string; slug: string; description?: string }
 export interface PolicyDoc { Version?: string; Statement: Array<{ Effect: 'Allow'|'Deny'; Action: string|string[]; Resource: string|string[]; Condition?: any }> }
 export interface Policy { id: string; account_id: string; slug: string; description?: string; document: PolicyDoc }
@@ -171,12 +171,21 @@ const mem = {
   platformAdmins: new Map<string, PlatformAdmin>(), // userId -> admin record
   platformStepUps: new Map<string, { user_id: string; session_jti: string; action: string; expires_at: string; used_at: string | null }>(),
   usage: [] as any[], // request/feature usage events (schedule from gateway)
+  orgQuotas: new Map<string, any>(), // `${orgId}:${service}` -> raw quota override
 };
 
 function seedMem() {
   if (mem.orgsBySlug.has('acme')) return;
   const org: Organization = { id: randomUUID(), slug: 'acme', display_name: 'ACME Demo Organization' };
   mem.orgs.set(org.id, org); mem.orgsBySlug.set(org.slug, org);
+  const quotaNow = new Date().toISOString();
+  mem.orgQuotas.set(`${org.id}:inference`, {
+    id: randomUUID(), org_id: org.id, service: 'inference',
+    requests_per_min: null, requests_per_5h: null, requests_per_day: null,
+    tokens_per_day: null, executions_per_hour: null, concurrent_executions: null,
+    storage_quota_bytes: null,
+    unlimited: true, updated_by: 'system', created_at: quotaNow, updated_at: quotaNow,
+  });
   const acc: Account = { id: randomUUID(), org_id: org.id, slug: 'prod', display_name: 'Production' };
   mem.accounts.set(acc.id, acc);
   const adminRole: Role = { id: randomUUID(), account_id: acc.id, slug: 'admin', description: 'Full access' };
@@ -225,7 +234,7 @@ function accountRow(r: { id: string; orgId: string; slug: string; displayName: s
     ...(r.retireReason ? { retire_reason: r.retireReason } : {}),
   };
 }
-function userRow(r: { id: string; orgId: string; email: string; displayName: string | null; externalSub: string | null; passwordHash?: string | null; emailVerified?: boolean | null; active?: boolean | null; isOrgAdmin?: boolean | null; authVersion?: number | null }): User {
+function userRow(r: { id: string; orgId: string; email: string; displayName: string | null; externalSub: string | null; passwordHash?: string | null; passwordUpdatedAt?: Date | string | null; mustChangePassword?: boolean | null; emailVerified?: boolean | null; active?: boolean | null; isOrgAdmin?: boolean | null; authVersion?: number | null }): User {
   return {
     id: r.id,
     org_id: r.orgId,
@@ -233,6 +242,8 @@ function userRow(r: { id: string; orgId: string; email: string; displayName: str
     display_name: r.displayName ?? undefined,
     external_sub: r.externalSub ?? undefined,
     password_hash: r.passwordHash ?? undefined,
+    ...(r.passwordUpdatedAt ? { password_updated_at: iso(r.passwordUpdatedAt) } : {}),
+    must_change_password: r.mustChangePassword === true,
     email_verified: !!r.emailVerified,
     active: r.active !== false,
     is_org_admin: !!r.isOrgAdmin,
@@ -244,7 +255,7 @@ export function publicUser(user: User): Omit<User, 'password_hash'> {
   const { password_hash: _ignored, ...rest } = user;
   // Normalize defaults so the in-memory backend and Postgres return the same
   // shape. A missing `active` means active; a missing `is_org_admin` means not.
-  return { ...rest, active: user.active !== false, is_org_admin: !!user.is_org_admin };
+  return { ...rest, active: user.active !== false, is_org_admin: !!user.is_org_admin, must_change_password: user.must_change_password === true };
 }
 function roleRow(r: { id: string; accountId: string; slug: string; description: string | null }): Role {
   return { id: r.id, account_id: r.accountId, slug: r.slug, description: r.description ?? '' };
@@ -339,6 +350,7 @@ export async function createOrganizationWithAdmin(
           email: schema.users.email,
           displayName: schema.users.displayName,
           externalSub: schema.users.externalSub,
+          mustChangePassword: schema.users.mustChangePassword,
           active: schema.users.active,
           isOrgAdmin: schema.users.isOrgAdmin,
         });
@@ -494,6 +506,9 @@ export async function upsertUser(orgId: string, email: string, displayName?: str
         email: schema.users.email,
         displayName: schema.users.displayName,
         externalSub: schema.users.externalSub,
+        passwordUpdatedAt: schema.users.passwordUpdatedAt,
+        mustChangePassword: schema.users.mustChangePassword,
+        emailVerified: schema.users.emailVerified,
         active: schema.users.active,
         isOrgAdmin: schema.users.isOrgAdmin,
         authVersion: schema.users.authVersion,
@@ -502,7 +517,7 @@ export async function upsertUser(orgId: string, email: string, displayName?: str
   }
   const existing = [...mem.users.values()].find((u) => u.org_id === orgId && u.email === email);
   if (existing) { existing.display_name = displayName || existing.display_name; return existing; }
-  const u: User = { id: randomUUID(), org_id: orgId, email, display_name: displayName, external_sub: externalSub, is_org_admin: false };
+  const u: User = { id: randomUUID(), org_id: orgId, email, display_name: displayName, external_sub: externalSub, is_org_admin: false, must_change_password: false };
   mem.users.set(u.id, u);
   return u;
 }
@@ -657,6 +672,7 @@ export async function listUsers(orgId: string): Promise<User[]> {
       email: schema.users.email,
       displayName: schema.users.displayName,
       externalSub: schema.users.externalSub,
+      mustChangePassword: schema.users.mustChangePassword,
       active: schema.users.active,
       isOrgAdmin: schema.users.isOrgAdmin,
       authVersion: schema.users.authVersion,
@@ -676,6 +692,8 @@ export async function getUserById(id: string): Promise<User | null> {
       displayName: schema.users.displayName,
       externalSub: schema.users.externalSub,
       passwordHash: schema.users.passwordHash,
+      passwordUpdatedAt: schema.users.passwordUpdatedAt,
+      mustChangePassword: schema.users.mustChangePassword,
       emailVerified: schema.users.emailVerified,
       active: schema.users.active,
       isOrgAdmin: schema.users.isOrgAdmin,
@@ -698,6 +716,8 @@ export async function findUserByOrgEmail(orgId: string, email: string): Promise<
       displayName: schema.users.displayName,
       externalSub: schema.users.externalSub,
       passwordHash: schema.users.passwordHash,
+      passwordUpdatedAt: schema.users.passwordUpdatedAt,
+      mustChangePassword: schema.users.mustChangePassword,
       emailVerified: schema.users.emailVerified,
       active: schema.users.active,
       isOrgAdmin: schema.users.isOrgAdmin,
@@ -1263,12 +1283,19 @@ export async function getServiceAccount(id: string): Promise<ServiceAccount | nu
   return sa ? { ...sa, revoked_at: sa.revoked_at || null } : null;
 }
 
-/** Set/replace a user's password hash (never returns the hash to callers). */
-export async function setUserPassword(userId: string, hash: string): Promise<boolean> {
+/** Set/replace a user's password hash (never returns the hash to callers).
+ * Password changes clear the first-login requirement by default; invite
+ * acceptance explicitly preserves it until the follow-up change. */
+export async function setUserPassword(
+  userId: string,
+  hash: string,
+  options: { mustChangePassword?: boolean; passwordUpdatedAt?: Date } = {},
+): Promise<boolean> {
+  const passwordUpdatedAt = options.passwordUpdatedAt ?? new Date();
   if (db) {
     await ensureTables();
     const rows = await db.update(schema.users)
-      .set({ passwordHash: hash, passwordUpdatedAt: new Date() })
+      .set({ passwordHash: hash, passwordUpdatedAt, mustChangePassword: options.mustChangePassword === true })
       .where(eq(schema.users.id, userId))
       .returning({ id: schema.users.id });
     return rows.length > 0;
@@ -1276,6 +1303,24 @@ export async function setUserPassword(userId: string, hash: string): Promise<boo
   const u = mem.users.get(userId);
   if (!u) return false;
   u.password_hash = hash;
+  u.password_updated_at = passwordUpdatedAt.toISOString();
+  u.must_change_password = options.mustChangePassword === true;
+  return true;
+}
+
+/** Set the first-login password requirement without changing credentials. */
+export async function setUserMustChangePassword(userId: string, mustChangePassword: boolean): Promise<boolean> {
+  if (db) {
+    await ensureTables();
+    const rows = await db.update(schema.users)
+      .set({ mustChangePassword: mustChangePassword === true })
+      .where(eq(schema.users.id, userId))
+      .returning({ id: schema.users.id });
+    return rows.length > 0;
+  }
+  const u = mem.users.get(userId);
+  if (!u) return false;
+  u.must_change_password = mustChangePassword === true;
   return true;
 }
 
@@ -2033,6 +2078,7 @@ export async function listUserRowsByEmail(email: string): Promise<Array<User & {
       email: schema.users.email,
       displayName: schema.users.displayName,
       externalSub: schema.users.externalSub,
+      mustChangePassword: schema.users.mustChangePassword,
       active: schema.users.active,
       isOrgAdmin: schema.users.isOrgAdmin,
       authVersion: schema.users.authVersion,
@@ -2198,6 +2244,7 @@ export interface PlatformUserRow {
   org_slug?: string;
   active: boolean;
   is_org_admin: boolean;
+  must_change_password: boolean;
   mfa_enabled: boolean;
   created_at?: string;
 }
@@ -2227,6 +2274,7 @@ export async function listPlatformUsers(opts: {
       orgSlug: schema.organizations.slug,
       active: schema.users.active,
       isOrgAdmin: schema.users.isOrgAdmin,
+      mustChangePassword: schema.users.mustChangePassword,
       authVersion: schema.users.authVersion,
       createdAt: schema.users.createdAt,
     }).from(schema.users).innerJoin(schema.organizations, eq(schema.organizations.id, schema.users.orgId))
@@ -2247,6 +2295,7 @@ export async function listPlatformUsers(opts: {
         org_slug: r.orgSlug,
         active: r.active !== false,
         is_org_admin: !!r.isOrgAdmin,
+        must_change_password: r.mustChangePassword === true,
         mfa_enabled: mfaIds.has(r.id),
         created_at: iso(r.createdAt),
       })),
@@ -2270,6 +2319,7 @@ export async function listPlatformUsers(opts: {
       org_slug: orgById.get(u.org_id)?.slug,
       active: u.active !== false,
       is_org_admin: !!u.is_org_admin,
+      must_change_password: u.must_change_password === true,
       mfa_enabled: !!((__mem as any).mfa?.get?.(u.id)?.enabled),
     })),
     total: all.length,

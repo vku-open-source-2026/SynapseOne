@@ -47,10 +47,11 @@ Sao chép `.env.example` thành `.env` và thay mọi giá trị `*_change_me_*`
 | `HSTS_ENABLED` | `false` | gửi `Strict-Transport-Security` sau TLS |
 | `TRUST_PROXY` | `false` | `1` sau một hop edge; `true` bị từ chối |
 | `AI_QUOTA_REQUESTS_PER_MIN` | 30 | mặc định request/minute AI; fallback cũ `AI_RATE_LIMIT` |
-| `INFERENCE_QUOTA_REQUESTS_PER_MIN` | 60 | mặc định inference; fallback cũ `INFERENCE_RATE_LIMIT_PER_MIN` |
+| `INFERENCE_QUOTA_REQUESTS_PER_MIN` | 10 | mặc định inference; fallback cũ `INFERENCE_RATE_LIMIT_PER_MIN` |
 | `WORKFLOW_QUOTA_REQUESTS_PER_MIN` | 120 | mặc định workflow |
-| `*_QUOTA_REQUESTS_PER_5H` | minute × 300 | cửa sổ epoch-five-hour cố định |
-| `*_QUOTA_REQUESTS_PER_DAY` | minute × 1440 | cửa sổ UTC-day cố định |
+| `BASE_QUOTA_REQUESTS_PER_MIN` / `OCS_QUOTA_REQUESTS_PER_MIN` / `FASTSTORE_QUOTA_REQUESTS_PER_MIN` | 120 / 120 / 120 | mặc định request/minute cho Base, OCS và Faststore |
+| `*_QUOTA_REQUESTS_PER_5H` | AI/Workflow/Base/OCS/Faststore: minute × 300; Inference: 100 | cửa sổ epoch-five-hour cố định |
+| `*_QUOTA_REQUESTS_PER_DAY` | AI/Workflow/Base/OCS/Faststore: minute × 1440; Inference: 200 | cửa sổ UTC-day cố định |
 | `AI_QUOTA_TOKENS_PER_DAY` / `INFERENCE_QUOTA_TOKENS_PER_DAY` | 1000000 | hạn mức token/day best-effort |
 | `WORKFLOW_QUOTA_EXECUTIONS_PER_HOUR` | 1000 | execution/hour workflow |
 | `WORKFLOW_QUOTA_CONCURRENT` | 10 | concurrency workflow |
@@ -67,8 +68,12 @@ Sao chép `.env.example` thành `.env` và thay mọi giá trị `*_change_me_*`
 | `DATABASE_URL` | — (memory) | backend Postgres |
 | `IAM_QUOTA_VALKEY_URL` | `VALKEY_URL` → `REDIS_URL` | Valkey cho quota admission; lỗi/trống trả 503 |
 | `AI_QUOTA_REQUESTS_PER_MIN` / `_PER_5H` / `_PER_DAY` | 30 / 9000 / 43200 | mặc định AI, 5h/day suy ra khi unset |
-| `INFERENCE_QUOTA_REQUESTS_PER_MIN` / `_PER_5H` / `_PER_DAY` | 60 / 18000 / 86400 | mặc định inference |
+| `INFERENCE_QUOTA_REQUESTS_PER_MIN` / `_PER_5H` / `_PER_DAY` | 10 / 100 / 200 | mặc định inference |
 | `WORKFLOW_QUOTA_REQUESTS_PER_MIN` / `_PER_5H` / `_PER_DAY` | 120 / 36000 / 172800 | mặc định workflow |
+| `BASE_QUOTA_REQUESTS_PER_MIN` / `_PER_5H` / `_PER_DAY` | 120 / 36000 / 172800 | mặc định request Base/search |
+| `OCS_QUOTA_REQUESTS_PER_MIN` / `_PER_5H` / `_PER_DAY` | 120 / 36000 / 172800 | mặc định request OCS/storage |
+| `FASTSTORE_QUOTA_REQUESTS_PER_MIN` / `_PER_5H` / `_PER_DAY` | 120 / 36000 / 172800 | mặc định request Faststore |
+| `STORAGE_TENANT_QUOTA_BYTES` | 5368709120 | dung lượng OCS mặc định; override `storageQuotaBytes`/`unlimited` do OCS enforce |
 | `AI_QUOTA_TOKENS_PER_DAY` / `INFERENCE_QUOTA_TOKENS_PER_DAY` | 1000000 | mặc định token/day |
 | `WORKFLOW_QUOTA_EXECUTIONS_PER_HOUR` / `WORKFLOW_QUOTA_CONCURRENT` | 1000 / 10 | mặc định execution/hour và lease in-flight workflow dùng chung cho route thường và MCP call |
 | `IAM_JWT_SECRET` | — | HS256, production cần ≥32 ký tự ngẫu nhiên |

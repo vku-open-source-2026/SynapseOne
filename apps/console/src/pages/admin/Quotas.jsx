@@ -4,8 +4,8 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { usePlatformAuth } from '../../lib/platform-auth.jsx';
 import { Badge, Btn, Card, Empty, Err, Field, Input, PageTitle, Pager, Table, TableSkeleton } from '../../components/ui.jsx';
-
-const SERVICES = ['ai', 'inference', 'workflow'];
+import { QUOTA_SERVICES as SERVICES, formatQuotaBytes, quotaFromRaw } from '../../lib/quotas.js';
+import QuotaUsage from '../../components/QuotaUsage.jsx';
 const LIMIT = 50;
 
 export default function AdminQuotas() {
@@ -52,13 +52,13 @@ export default function AdminQuotas() {
     setQuery({ service, q: q.trim(), offset: 0 });
   };
 
-  const fmtLimit = (v) => (v == null ? 'default' : Number(v).toLocaleString());
+  const fmtLimit = (v, unlimited = false) => (unlimited ? 'Unlimited' : v == null ? 'default' : Number(v).toLocaleString());
 
   return (
     <>
       <PageTitle
         title="Rate Limits & Quotas"
-        sub="Per-organization budgets for AI, Inference and Flow (workflow), enforced at the gateway edge"
+        sub="Per-organization request budgets for AI, Inference, Workflow, Base, OCS and Faststore, plus OCS storage bytes"
         right={<Btn kind="secondary" onClick={load} loading={loading}>Refresh</Btn>}
       />
       <Err e={err} />
@@ -78,6 +78,7 @@ export default function AdminQuotas() {
                     {d.tokensPerDay != null && <span className="block">{fmtLimit(d.tokensPerDay)} tokens/day</span>}
                     {d.executionsPerHour != null && <span className="block">{fmtLimit(d.executionsPerHour)} flow executions/hour</span>}
                     {d.concurrentExecutions != null && <span className="block">{fmtLimit(d.concurrentExecutions)} concurrent flows</span>}
+                    {d.storageQuotaBytes != null && <span className="block">{formatQuotaBytes(d.storageQuotaBytes)} storage</span>}
                   </p>
                 </div>
               );
@@ -101,29 +102,37 @@ export default function AdminQuotas() {
         </form>
       </Card>
       <Card>
-        {!loaded ? <TableSkeleton rows={6} cols={8} /> : data.items.length ? (
-          <Table head={['Organization', 'Service', 'Requests/min', 'Requests/5h', 'Requests/day', 'Tokens/day', 'Flow exec/hour', 'Concurrent']}>
-            {data.items.map((r) => (
-              <tr key={r.id} className="border-t border-slate-100">
-                <td className="py-2 pr-4">
-                  <Link to={`/admin/orgs/${r.org_id}`} className="font-medium text-main-blue hover:underline">{r.org_slug || r.org_id?.slice(0, 8)}</Link>
-                </td>
-                <td className="py-2 pr-4"><Badge tone="blue">{r.service}</Badge></td>
-                <td className="py-2 pr-4 tabular-nums">{fmtLimit(r.requests_per_min)}</td>
-                <td className="py-2 pr-4 tabular-nums">{fmtLimit(r.requests_per_5h)}</td>
-                <td className="py-2 pr-4 tabular-nums">{fmtLimit(r.requests_per_day)}</td>
-                <td className="py-2 pr-4 tabular-nums">{fmtLimit(r.tokens_per_day)}</td>
-                <td className="py-2 pr-4 tabular-nums">{fmtLimit(r.executions_per_hour)}</td>
-                <td className="py-2 pr-4 tabular-nums">{fmtLimit(r.concurrent_executions)}</td>
-              </tr>
-            ))}
+        {!loaded ? <TableSkeleton rows={6} cols={9} /> : data.items.length ? (
+          <Table head={['Organization', 'Service', 'Requests/min', 'Requests/5h', 'Requests/day', 'Tokens/day', 'Flow exec/hour', 'Concurrent', 'Storage bytes']}>
+            {data.items.map((r) => {
+              const quota = quotaFromRaw(r, defaults);
+              return (
+                <tr key={r.id} className="border-t border-slate-100">
+                  <td className="py-2 pr-4">
+                    <Link to={`/admin/orgs/${r.org_id}`} className="font-medium text-main-blue hover:underline">{r.org_slug || r.org_id?.slice(0, 8)}</Link>
+                  </td>
+                  <td className="py-2 pr-4"><Badge tone="blue">{r.service}</Badge></td>
+                  <td className="py-2 pr-4"><QuotaUsage quota={quota} field="requestsPerMin" /></td>
+                  <td className="py-2 pr-4"><QuotaUsage quota={quota} field="requestsPer5h" /></td>
+                  <td className="py-2 pr-4"><QuotaUsage quota={quota} field="requestsPerDay" /></td>
+                  <td className="py-2 pr-4"><QuotaUsage quota={quota} field="tokensPerDay" /></td>
+                  <td className="py-2 pr-4"><QuotaUsage quota={quota} field="executionsPerHour" /></td>
+                  <td className="py-2 pr-4"><QuotaUsage quota={quota} field="concurrentExecutions" /></td>
+                  <td className="py-2 pr-4"><QuotaUsage quota={quota} field="storageQuotaBytes" /></td>
+                </tr>
+              );
+            })}
           </Table>
         ) : <Empty text={query.service || query.q ? 'No overrides match this filter' : 'No per-organization overrides yet — every tenant uses the global defaults above'} />}
         <Pager total={data.total} limit={LIMIT} offset={query.offset} onChange={(offset) => setQuery((current) => ({ ...current, offset }))} loading={!loaded} />
       </Card>
       <p className="mt-3 text-xs text-normal-text">
-        Request windows are fixed: minute epoch buckets, five-hour epoch buckets and UTC calendar days. To change an override, open the organization and use its Quotas tab. Changes take effect at the edge within ~30 seconds.
+        Open an organization to change its quota override.
       </p>
+      <details className="mt-1 text-xs text-normal-text">
+        <summary className="cursor-pointer text-main-blue">How quotas are measured</summary>
+        <p className="mt-1">Fixed minute, 5-hour and UTC day windows. Viewing usage does not consume quota. Storage bytes apply only to OCS.</p>
+      </details>
     </>
   );
 }

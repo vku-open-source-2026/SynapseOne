@@ -15,7 +15,7 @@ export const SERVICE_CATALOG = [
     iconColor: 'from-slate-400 to-slate-600', bgGradient: 'linear-gradient(135deg, #94a3b8 0%, #475569 100%)', shadowColor: 'rgba(100, 116, 139, 0.28)',
   },
   {
-    id: 'dns', docsTab: 'dns', group: 'platform', label: 'SynapseDNS',
+    id: 'dns', docsTab: 'dns', group: 'platform', label: 'SynapseDNS', showInTray: false,
     consoleRoute: '/dns', activePaths: ['/dns'], port: '53 / 4014', prefix: '/v1/zones',
     category: 'Networking & Edge', desc: 'Standalone authoritative UDP/TCP DNS with zone and record management',
     keywords: ['synapsedns', 'dns', 'authoritative', 'udp', 'tcp', 'zone', 'record', 'nameserver', 'soa', 'ns', 'mx', 'txt', 'edge', 'standalone'],
@@ -48,13 +48,6 @@ export const SERVICE_CATALOG = [
     category: 'Automation & AI Agents', desc: 'Queue-backed platform or self-hosted workflow and inference workers',
     keywords: ['runner', 'runner engine', 'worker', 'self-hosted', 'queue', 'docker', 'api key', 'hybrid', 'workflow', 'inference', 'connector'],
     iconColor: 'from-orange-400 to-amber-500', bgGradient: 'linear-gradient(135deg, #fb923c 0%, #d97706 100%)', shadowColor: 'rgba(251, 146, 60, 0.28)',
-  },
-  {
-    id: 'ai', docsTab: 'ai', group: 'platform', label: 'AI Assistant',
-    consoleRoute: '/api-docs', activePaths: ['/api-docs'], port: '4003', prefix: '/v1/ai',
-    category: 'AI & Inference', desc: 'Guidance-only API documentation assistant; suggests requests but never executes them',
-    keywords: ['ai', 'assistant', 'agent', 'docs', 'guidance', 'openrouter'],
-    iconColor: 'from-violet-400 to-purple-600', bgGradient: 'linear-gradient(135deg, #a78bfa 0%, #7c3aed 100%)', shadowColor: 'rgba(139, 92, 246, 0.28)',
   },
   {
     id: 'inference', docsTab: 'inference', group: 'platform', label: 'SynapseInference',

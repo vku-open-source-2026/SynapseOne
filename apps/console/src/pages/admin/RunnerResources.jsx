@@ -18,6 +18,6 @@ export default function RunnerResources({value, onChange}) {
       {!value[toggle] && <p className="text-xs text-amber-700 mt-1">No Docker {key === 'cpus' ? 'CPU' : 'RAM'} cap; available host resources apply.</p>}
     </div>)}
     <Field label="Workflow concurrency" desc="Maximum parallel workflow jobs; CPU/RAM admission can admit fewer."><Input aria-label="Workflow concurrency" type="number" min={1} max={32} step={1} value={value.concurrency} onChange={e => change('concurrency', e.target.value === '' ? '' : Number(e.target.value))} /></Field>
-    <p className="text-[11px] text-normal-text">RAM limit also disables swap. Settings affect the generated command; recreate the connector to apply them. Local model worker limits are configured separately.</p>
+    <p className="text-[11px] text-normal-text">RAM limit disables swap. Recreate the connector to apply changes; local model limits are separate.</p>
   </fieldset>;
 }

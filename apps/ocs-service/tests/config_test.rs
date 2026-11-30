@@ -74,6 +74,8 @@ fn config_parses_limits_types_and_public_url() {
         ),
         ("OCS_PUBLIC_BASE_URL", "https://cdn.example.test///"),
         ("OCS_PRESIGN_SECRET", "presign"),
+        ("IAM_SERVICE_URL", "http://iam-test:4001/"),
+        ("OCS_QUOTA_CACHE_MS", "999999"),
     ]))
     .unwrap();
     assert_eq!(config.port, 4100);
@@ -85,6 +87,8 @@ fn config_parses_limits_types_and_public_url() {
     );
     assert_eq!(config.public_base_url, "https://cdn.example.test");
     assert_eq!(config.presign_secret, "presign");
+    assert_eq!(config.iam_service_url, "http://iam-test:4001");
+    assert_eq!(config.quota_cache_ms, 300_000);
 
     let defaults = Config::from_env_map(&HashMap::new()).unwrap();
     assert_eq!(defaults.port, 4010);
@@ -92,6 +96,8 @@ fn config_parses_limits_types_and_public_url() {
     assert_eq!(defaults.tenant_quota_bytes, DEFAULT_TENANT_QUOTA_BYTES);
     assert_eq!(defaults.presign_secret, "ocs-dev-presign-secret");
     assert_eq!(defaults.public_base_url, "https://api.synapseone.space");
+    assert_eq!(defaults.iam_service_url, "http://iam:4001");
+    assert_eq!(defaults.quota_cache_ms, 30_000);
 
     let ceiling =
         Config::from_env_map(&env(&[("STORAGE_MAX_OBJECT_BYTES", "999999999999")])).unwrap();

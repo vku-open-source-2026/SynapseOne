@@ -27,6 +27,12 @@ function isAdminPath(path) {
   return path === '/admin' || path.startsWith('/admin/');
 }
 
+/** A pending local-password session may only reach the rotation page. API-key
+ *  sessions and older servers without the additive flag remain compatible. */
+export function requiresPasswordChange(auth, pathname) {
+  return !!auth?.token && auth.mustChangePassword === true && pathname !== '/change-password';
+}
+
 /** Choose the landing route from authoritative context metadata.
  *
  *  `preferred` comes from the server (`/v1/auth/contexts` or the login

@@ -93,6 +93,7 @@ export function AuthProvider({ children }) {
       contexts,
       currentContext: current,
       preferredContext: preferred || current,
+      mustChangePassword: r?.mustChangePassword === true,
     };
     setAuth(next);
     return { ...r, contexts, currentContext: current, preferredContext: preferred || current };

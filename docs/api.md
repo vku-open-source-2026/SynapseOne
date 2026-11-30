@@ -39,18 +39,20 @@ tenant. Platform calls without a tenant fail with `400 tenant_required`.
 
 ## Auth
 
-- `POST /v1/auth/login {email, password, orgSlug?}` → `{accessToken, refreshToken, user}`
+- `POST /v1/auth/login {email, password, orgSlug?}` → `{accessToken, refreshToken, user, mustChangePassword?}`
   (first-party email+password; works in production). Omitting `password` uses the
   passwordless dev path, which is disabled when `IAM_ALLOW_DEV_LOGIN=false`.
+  Invited/SCIM-provisioned local-password users receive `mustChangePassword: true`;
+  protected APIs return `403 password_change_required` until rotation succeeds.
 - `POST /v1/auth/register {email, password, orgSlug?, displayName?}` → token set (201).
   A brand-new org is self-service; joining an existing org requires an invitation
   (`403 org_membership_required` otherwise). Password policy: 12–128 chars.
-- `POST /v1/auth/invite/accept {token, password, displayName?}` → activate a one-time invited account and return a session
-- `POST /v1/auth/password/change {currentPassword, newPassword}` → `{ok, revokedSessions}`
+- `POST /v1/auth/invite/accept {token, password, displayName?}` → activate a one-time invited account and return a restricted session with `mustChangePassword: true`
+- `POST /v1/auth/password/change {currentPassword, newPassword}` → `{ok, revokedSessions, revokedApiKeys, mustChangePassword: false}`
 - `POST /v1/auth/password/forgot {email, orgSlug?}` → `202 {ok}` (no account enumeration;
   responses include `resetToken` only when the deployment opts in with
   `IAM_EXPOSE_LIFECYCLE_TOKENS=true` outside production)
-- `POST /v1/auth/password/reset {token, newPassword}` → `{ok, revokedSessions}`
+- `POST /v1/auth/password/reset {token, newPassword}` → `{ok, revokedSessions, revokedApiKeys, mustChangePassword: false}`
 - `POST /v1/auth/email/verify {token}` → `{ok, emailVerified}`
 - `POST /v1/auth/email/verify/request` (Bearer) → `{ok, emailVerificationToken?}`
 - `GET /v1/auth/sessions` (Bearer) → refresh-token sessions
@@ -119,7 +121,7 @@ with AES-256-GCM using `IAM_MFA_ENCRYPTION_KEY` (32 bytes, hex/base64; derived f
 
 - `GET /v1/orgs` → `[{id, slug, display_name}]`
 - `GET /v1/orgs/:orgId` → the caller's organization detail (same-org only; cross-tenant `403`)
-- `GET /v1/orgs/:orgId/quotas` → `{orgId, quotas, overrides, defaults}` with effective `ai`, `inference` and `workflow` limits (same-org only)
+- `GET /v1/orgs/:orgId/quotas` → `{orgId, quotas, overrides, defaults}` with effective `ai`, `inference`, `workflow`, `base`, `ocs` and `faststore` limits (same-org only)
 - `POST /v1/orgs {slug, displayName}` → org
 - `PATCH /v1/orgs/:orgId {displayName}` → org (org admin; slug/kind/status immutable; platform org protected)
 - `GET /v1/orgs/:orgId/accounts`
@@ -1133,10 +1135,10 @@ and service-account tokens are rejected.
 | POST | `/v1/platform/orgs/:orgId/keys` | Create a tenant API key: `{accountId, name?, scopes[], expiresInDays?|expiresAt?, reason?}` (step-up `org:key:create`). Plaintext is returned once with `Cache-Control: no-store`; `platform:*` is forbidden. |
 | POST | `/v1/platform/orgs/:orgId/keys/:keyId/rotate` | Rotate a tenant API key: `{graceSeconds?, reason?}` (step-up `org:key:rotate`). The successor secret is returned once; the old key is revoked immediately or after the grace period. |
 | POST | `/v1/platform/orgs/:orgId/keys/:keyId/revoke` | Revoke a tenant API key (step-up `org:key:revoke`). |
-| GET | `/v1/platform/quotas/defaults` | Global defaults for `ai`, `inference` and `workflow`. |
+| GET | `/v1/platform/quotas/defaults` | Global defaults for `ai`, `inference`, `workflow`, `base`, `ocs` and `faststore`. |
 | GET | `/v1/platform/quotas?service&q&limit&offset` | Paged per-organization quota overrides; search is applied before pagination. |
 | GET | `/v1/platform/orgs/:orgId/quotas` | Effective quotas, raw nullable overrides and global defaults for one tenant. |
-| PUT | `/v1/platform/orgs/:orgId/quotas` | Set an override: `{service, requestsPerMin?, requestsPer5h?, requestsPerDay?, tokensPerDay?, executionsPerHour?, concurrentExecutions?, reason?}` (step-up `org:quota:update`). Nullable fields inherit defaults. |
+| PUT | `/v1/platform/orgs/:orgId/quotas` | Set an override: `{service, requestsPerMin?, requestsPer5h?, requestsPerDay?, tokensPerDay?, executionsPerHour?, concurrentExecutions?, storageQuotaBytes?, unlimited?, reason?}` (step-up `org:quota:update`). Omitted numeric fields preserve existing values; `null` inherits the default. `storageQuotaBytes` applies only to `ocs`. `unlimited: true` bypasses all request/token/execution/storage quotas for that organization and service. |
 | DELETE | `/v1/platform/orgs/:orgId/quotas/:service` | Reset a service override to global defaults (step-up `org:quota:update`). |
 | POST | `/v1/platform/orgs/:orgId/service-accounts/:id/revoke` | Revoke a tenant service account (step-up `org:service-account:revoke`). |
 | GET | `/v1/platform/users?q&orgId&active&isOrgAdmin&limit&offset` | Cross-tenant users. |
@@ -1181,11 +1183,13 @@ one-time create/rotate response. Rotation is the only recovery path for a lost
 secret. Both tenant and platform key creation/rotation set `Cache-Control:
 noStore`; platform mutations require step-up and write audit records.
 
-### Service quotas (AI / Inference / Workflow)
+### Service quotas (AI / Inference / Workflow / Base / OCS / Faststore)
 
 `org_quotas` stores one nullable override row per `(org_id, service)`. NULL means
-"inherit the global default". Effective responses include `overridden` plus an
-`overrides` map identifying field-level sources. Request limits are:
+"inherit the global default". Effective responses include `overridden`, an
+`overrides` map identifying field-level sources, and a `usage` object containing
+current-window used values (`null` when unavailable/not applicable). Request
+limits are:
 
 - `requestsPerMin` / `requests_per_min`
 - `requestsPer5h` / `requests_per_5h`
@@ -1194,6 +1198,9 @@ noStore`; platform mutations require step-up and write audit records.
 The existing `tokensPerDay`, `executionsPerHour` and `concurrentExecutions`
 fields remain supported. `tokensPerDay` applies to `ai`/`inference`;
 `executionsPerHour` and `concurrentExecutions` apply to `workflow`.
+`storageQuotaBytes` applies only to `ocs` and is enforced by OCS for org-scoped
+tenants. `unlimited: true` bypasses request and resource quotas, including OCS
+bucket byte caps.
 
 **Windows are fixed, not sliding:**
 
@@ -1201,12 +1208,18 @@ fields remain supported. `tokensPerDay` applies to `ai`/`inference`;
 - five-hour: epoch-aligned 18,000-second buckets;
 - day: UTC calendar-day buckets, resetting at `00:00:00Z`.
 
-When `AI_QUOTA_REQUESTS_PER_5H` / `AI_QUOTA_REQUESTS_PER_DAY` (and the
-`INFERENCE_*` / `WORKFLOW_*` equivalents) are unset, defaults derive as
-`requestsPerMin * 300` and `requestsPerMin * 1440`. Canonical minute names are
-`AI_QUOTA_REQUESTS_PER_MIN`, `INFERENCE_QUOTA_REQUESTS_PER_MIN` and
-`WORKFLOW_QUOTA_REQUESTS_PER_MIN`; legacy `AI_RATE_LIMIT` and
-`INFERENCE_RATE_LIMIT_PER_MIN` remain fallback inputs.
+When the corresponding 5h/day variables are unset, defaults derive as
+`requestsPerMin * 300` and `requestsPerMin * 1440`. Inference instead uses
+explicit defaults of 10/minute, 100/5h and 200/day. Base, OCS and Faststore
+default to 120/minute, 36,000/5h and 172,800/day. Canonical minute names are
+`AI_QUOTA_REQUESTS_PER_MIN`, `INFERENCE_QUOTA_REQUESTS_PER_MIN`,
+`WORKFLOW_QUOTA_REQUESTS_PER_MIN`, `BASE_QUOTA_REQUESTS_PER_MIN`,
+`OCS_QUOTA_REQUESTS_PER_MIN` and `FASTSTORE_QUOTA_REQUESTS_PER_MIN`; legacy
+`AI_RATE_LIMIT` and `INFERENCE_RATE_LIMIT_PER_MIN` remain fallback inputs.
+
+HMAC-signed public OCS URLs are excluded from gateway request metering because
+they carry their own credential; OCS still enforces their org byte quota and
+signed-token quota attribution.
 
 The gateway fetches IAM effective limits (cached for `QUOTA_CACHE_TTL_MS`,
 default 30 seconds) and attributes traffic to the verified owning org,

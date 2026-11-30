@@ -8,34 +8,8 @@ import React, { useEffect, useState } from 'react';
 import { useAuth } from '../lib/auth.jsx';
 import { api } from '../lib/api.js';
 import { Badge, Btn, Card, Empty, Err, PageTitle, Table, TableSkeleton } from '../components/ui.jsx';
-
-const SERVICES = ['ai', 'inference', 'workflow'];
-const FIELDS = [
-  ['requestsPerMin', 'Requests/min'],
-  ['requestsPer5h', 'Requests/5h'],
-  ['requestsPerDay', 'Requests/day'],
-  ['tokensPerDay', 'Tokens/day'],
-  ['executionsPerHour', 'Flow exec/hour'],
-  ['concurrentExecutions', 'Concurrent flows'],
-];
-
-function applies(service, field) {
-  if (field === 'tokensPerDay') return service !== 'workflow';
-  if (field === 'executionsPerHour' || field === 'concurrentExecutions') return service === 'workflow';
-  return true;
-}
-
-function QuotaValue({ quota, field }) {
-  if (!applies(quota.service, field)) return <span className="text-normal-text">Not applicable</span>;
-  const value = quota[field];
-  const overridden = quota.overrides?.[field] === true;
-  return (
-    <div>
-      <p className="tabular-nums">{value == null ? 'Unlimited' : Number(value).toLocaleString()}</p>
-      <p className="text-[11px] text-normal-text">{overridden ? 'override' : 'default'}</p>
-    </div>
-  );
-}
+import { QUOTA_FIELDS as FIELDS, QUOTA_SERVICES as SERVICES } from '../lib/quotas.js';
+import QuotaUsage from '../components/QuotaUsage.jsx';
 
 export default function Quotas() {
   const { headers, auth } = useAuth();
@@ -83,24 +57,28 @@ export default function Quotas() {
       />
       <Err e={err} />
       <Card>
-        {loading ? <TableSkeleton rows={3} cols={8} /> : data?.quotas ? (
+        {loading ? <TableSkeleton rows={6} cols={9} /> : data?.quotas ? (
           <>
-            <Table head={['Service', ...FIELDS.map(([, label]) => label), 'Source']}>
+            <Table head={['Service', ...FIELDS.map(([, , label]) => label), 'Source']}>
               {SERVICES.map((service) => {
                 const quota = data.quotas[service];
                 if (!quota) return null;
                 return (
                   <tr key={service} className="border-t border-slate-100">
                     <td className="py-3 pr-4 font-mono">{service}</td>
-                    {FIELDS.map(([field]) => <td key={field} className="py-3 pr-4"><QuotaValue quota={quota} field={field} /></td>)}
+                    {FIELDS.map(([field]) => <td key={field} className="py-3 pr-4"><QuotaUsage quota={quota} field={field} /></td>)}
                     <td className="py-3 pr-4">{quota.overridden ? <Badge tone="blue">override</Badge> : <Badge tone="green">default</Badge>}</td>
                   </tr>
                 );
               })}
             </Table>
             <p className="mt-3 text-xs text-normal-text">
-              Request windows are fixed: minute epoch buckets, five-hour epoch buckets and UTC calendar days. “Default” inherits the platform-wide limit; “override” is an organization-specific value. Empty/non-applicable limits are never presented as zero.
+              <b>Default</b> uses the platform limit; <b>override</b> applies only to this organization.
             </p>
+            <details className="mt-1 text-xs text-normal-text">
+              <summary className="cursor-pointer text-main-blue">How quotas are measured</summary>
+              <p className="mt-1">Fixed minute, 5-hour and UTC day windows. Viewing usage does not consume quota. Storage bytes apply only to OCS.</p>
+            </details>
           </>
         ) : <Empty text="No organization quota data is available for this session." />}
       </Card>

@@ -5,6 +5,7 @@ import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../lib/auth.jsx';
 import { usePlatformAuth } from '../lib/platform-auth.jsx';
 import { mfaEnabled } from '../lib/site.js';
+import { requiresPasswordChange } from '../lib/auth-routing.js';
 import { platformMfaFormRequired } from '../lib/mfa.js';
 import { useI18n } from '../lib/i18n-context.js';
 import { Badge, Btn, Card, Err, Field, Input, PageTitle } from './ui.jsx';
@@ -25,7 +26,7 @@ export default function PlatformGuard({ children }) {
   // authentication this deployment requires. Try the exchange without a code
   // first; a server MFA challenge overrides the runtime feature hint.
   useEffect(() => {
-    if (!auth || platform.session || attemptedAutoExchange.current) return;
+    if (!auth || auth.mustChangePassword || platform.session || attemptedAutoExchange.current) return;
     const contexts = Array.isArray(auth.contexts) ? auth.contexts : [];
     const platformContext = contexts.find((context) => context.type === 'platform');
     if (!platformContext || auth.currentContext?.type !== 'platform') return;
@@ -36,6 +37,7 @@ export default function PlatformGuard({ children }) {
   if (!auth) return <Navigate to="/login" state={{ from: loc.pathname }} replace />;
 
   if (platform.session) return children;
+  if (requiresPasswordChange(auth, loc.pathname)) return <Navigate to="/change-password" replace />;
 
   if (platform.busy && !platform.exchangeError) {
     return (

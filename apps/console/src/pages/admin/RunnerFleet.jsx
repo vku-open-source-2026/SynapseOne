@@ -22,7 +22,11 @@ export default function RunnerFleet({runners}) {
       <div className="rounded-xl bg-slate-50 p-3 mb-4">
         <h4 className="text-xs font-semibold mb-2">Capacity scenario</h4>
         <div className="grid md:grid-cols-3 gap-3">{[['cpu','CPU per job (cores)',.05,64,.05], ['memoryMb','RAM per job (MiB)',32,262144,1], ['duration','Average job duration (seconds)',.1,3600,.1]].map(([key,label,min,max,step]) => <label key={key} className="text-xs">{label}<Input aria-label={label} type="number" min={min} max={max} step={step} value={profile[key]} onChange={e => setProfile({...profile,[key]: e.target.value === '' ? '' : Number(e.target.value)})} /></label>)}</div>
-        <p className="text-[11px] text-normal-text mt-2">Scenario estimate, not measured throughput. Additional jobs fit per connector after 10% CPU / 256 MiB RAM headroom and reported concurrency. Active jobs assume default reservations (workflow 0.5 CPU / 128 MiB, inference 1 CPU / 256 MiB). Actual scheduling uses each job&apos;s persisted requirements; custom jobs, shared hosts and external service latency can lower throughput. Disabled, offline and stale connectors are excluded.</p>
+        <p className="text-[11px] text-normal-text mt-2">Estimate from reported capacity and concurrency; actual throughput can be lower.</p>
+        <details className="mt-1 text-[11px] text-normal-text">
+          <summary className="cursor-pointer text-main-blue">How this is calculated</summary>
+          <p className="mt-1">Reserves 10% CPU / 256 MiB RAM headroom and uses reported concurrency. Active jobs use default reservations unless a job declares its own. Offline, stale and disabled connectors are excluded.</p>
+        </details>
       </div>
       <div className="flex gap-2 items-center text-xs mb-3"><label htmlFor="fleet-time-range">Fleet time range</label><select id="fleet-time-range" value={minutes} onChange={e => setMinutes(Number(e.target.value))} className="border rounded-lg px-2 py-1"><option value={5}>5 minutes</option><option value={15}>15 minutes</option><option value={30}>30 minutes</option></select><span className="text-normal-text">{samples.length} complete fleet samples · live connectors only</span></div>
       <div className="grid md:grid-cols-2 gap-3"><ResourceChart title="Fleet CPU" samples={samples} getValue={s => s.cpu.percent} maximum={100} format={v => `${v.toFixed(1)}%`} color="#0284c7" /><ResourceChart title="Fleet RAM" samples={samples} getValue={s => s.memory.usedMb} maximum={summary.memoryLimit} format={memory} color="#7c3aed" /></div>

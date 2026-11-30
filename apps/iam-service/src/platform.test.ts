@@ -14,6 +14,8 @@ import { queryAudit, grantPlatformAdmin, revokePlatformAdmin, revokePlatformAdmi
 import { signPlatformAccess } from './tokens';
 
 const BOOTSTRAP = 'bootstrap-test-secret';
+const INITIAL_PASSWORD = 'PlatformOwnerTest!2345';
+const PASSWORD = 'PlatformOwnerChanged!2345';
 const saved: Record<string, string | undefined> = {};
 
 describe('platform super admin', () => {
@@ -81,18 +83,24 @@ describe('platform super admin', () => {
             assert.equal(typeof bootJson.inviteToken, 'string');
             const accept = await call('POST', '/v1/auth/invite/accept', {
               token: bootJson.inviteToken,
-              password: 'PlatformOwnerTest!2345',
+              password: INITIAL_PASSWORD,
               displayName: 'Platform Owner',
             });
             assert.equal(accept.status, 201, JSON.stringify(accept.json));
+            assert.equal(accept.json.mustChangePassword, true);
+            const changed = await call('POST', '/v1/auth/password/change', {
+              currentPassword: INITIAL_PASSWORD,
+              newPassword: PASSWORD,
+            }, accept.json.accessToken);
+            assert.equal(changed.status, 200, JSON.stringify(changed.json));
             const replayInvite = await call('POST', '/v1/auth/invite/accept', {
               token: bootJson.inviteToken,
-              password: 'PlatformOwnerTest!2345',
+              password: INITIAL_PASSWORD,
             });
             assert.equal(replayInvite.status, 400);
             const login = await call('POST', '/v1/auth/login', {
               email: 'platform-owner@test.local',
-              password: 'PlatformOwnerTest!2345',
+              password: PASSWORD,
               orgSlug: 'synapseone-platform',
             });
             assert.equal(login.status, 200);
@@ -109,7 +117,7 @@ describe('platform super admin', () => {
             // that signed MFA proof without asking for a second code in a row.
             const loginWithMfa = await call('POST', '/v1/auth/login', {
               email: 'platform-owner@test.local',
-              password: 'PlatformOwnerTest!2345',
+              password: PASSWORD,
               orgSlug: 'synapseone-platform',
             });
             assert.equal(loginWithMfa.status, 401);

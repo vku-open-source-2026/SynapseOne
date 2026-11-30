@@ -8,7 +8,7 @@ import { createContext, useContext } from 'react';
 
 export const ThemeContext = createContext(null);
 
-const FALLBACK = { choice: 'system', setChoice: () => undefined, cycle: () => undefined };
+const FALLBACK = { choice: 'light', setChoice: () => undefined, cycle: () => undefined };
 
 /** Current theme choice (`light` | `dark` | `system`). Provided by <ThemeProvider> in lib/theme.jsx. */
 export function useTheme() {

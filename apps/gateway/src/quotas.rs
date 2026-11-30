@@ -8,17 +8,26 @@
 //! limiter; anonymous traffic always uses that local limiter.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use tokio::sync::Mutex as AsyncMutex;
 
 use serde::Serialize;
 use serde_json::Value;
+
+pub const MIN_STORAGE_QUOTA_BYTES: u64 = 1 << 10;
+pub const MAX_STORAGE_QUOTA_BYTES: u64 = 1 << 40;
+pub const DEFAULT_STORAGE_QUOTA_BYTES: u64 = 5 << 30;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum QuotaService {
     Ai,
     Inference,
     Workflow,
+    Base,
+    Ocs,
+    Faststore,
 }
 
 impl QuotaService {
@@ -27,6 +36,9 @@ impl QuotaService {
             Self::Ai => "ai",
             Self::Inference => "inference",
             Self::Workflow => "workflow",
+            Self::Base => "base",
+            Self::Ocs => "ocs",
+            Self::Faststore => "faststore",
         }
     }
 }
@@ -37,6 +49,28 @@ pub fn quota_service_for_route(path: &str) -> Option<QuotaService> {
     }
     if path == "/v1/inference" || path.starts_with("/v1/inference/") {
         return Some(QuotaService::Inference);
+    }
+    if path == "/v1/base"
+        || path.starts_with("/v1/base/")
+        || path == "/v1/search"
+        || path.starts_with("/v1/search/")
+    {
+        return Some(QuotaService::Base);
+    }
+    // HMAC-signed public URLs carry their own credential and are byte-quota
+    // enforced by OCS; do not charge an unrelated optional gateway principal.
+    if path == "/v1/ocs/signed" {
+        return None;
+    }
+    if path == "/v1/ocs"
+        || path.starts_with("/v1/ocs/")
+        || path == "/v1/storage"
+        || path.starts_with("/v1/storage/")
+    {
+        return Some(QuotaService::Ocs);
+    }
+    if path == "/v1/faststore" || path.starts_with("/v1/faststore/") {
+        return Some(QuotaService::Faststore);
     }
     for prefix in [
         "/v1/workflows",
@@ -94,6 +128,8 @@ pub struct EffectiveQuota {
     pub tokens_per_day: Option<u64>,
     pub executions_per_hour: Option<u64>,
     pub concurrent_executions: Option<u64>,
+    pub storage_quota_bytes: Option<u64>,
+    pub unlimited: bool,
     #[allow(dead_code)]
     pub overridden: bool,
 }
@@ -106,6 +142,7 @@ pub struct ServiceDefaults {
     pub tpd: Option<u64>,
     pub eph: Option<u64>,
     pub concurrent: Option<u64>,
+    pub storage_quota_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -113,6 +150,9 @@ pub struct QuotaDefaults {
     pub ai: ServiceDefaults,
     pub inference: ServiceDefaults,
     pub workflow: ServiceDefaults,
+    pub base: ServiceDefaults,
+    pub ocs: ServiceDefaults,
+    pub faststore: ServiceDefaults,
 }
 
 impl QuotaDefaults {
@@ -121,6 +161,9 @@ impl QuotaDefaults {
             QuotaService::Ai => &self.ai,
             QuotaService::Inference => &self.inference,
             QuotaService::Workflow => &self.workflow,
+            QuotaService::Base => &self.base,
+            QuotaService::Ocs => &self.ocs,
+            QuotaService::Faststore => &self.faststore,
         };
         EffectiveQuota {
             service,
@@ -131,6 +174,8 @@ impl QuotaDefaults {
             tokens_per_day: defaults.tpd,
             executions_per_hour: defaults.eph,
             concurrent_executions: defaults.concurrent,
+            storage_quota_bytes: defaults.storage_quota_bytes,
+            unlimited: false,
             overridden: false,
         }
     }
@@ -185,7 +230,21 @@ fn optional_clamp_u64(value: Option<&Value>, max: u64) -> Option<Option<u64>> {
     }
 }
 
+fn optional_storage_quota(value: Option<&Value>) -> Option<Option<u64>> {
+    match value {
+        None | Some(Value::Null) => Some(None),
+        Some(value) => value
+            .as_u64()
+            .filter(|number| (MIN_STORAGE_QUOTA_BYTES..=MAX_STORAGE_QUOTA_BYTES).contains(number))
+            .map(Some),
+    }
+}
+
 fn parse_quota(service: QuotaService, org_id: &str, body: &Value) -> Option<EffectiveQuota> {
+    let storage_quota_bytes = optional_storage_quota(body.get("storageQuotaBytes"))?;
+    if service != QuotaService::Ocs && storage_quota_bytes.is_some() {
+        return None;
+    }
     Some(EffectiveQuota {
         service,
         org_id: org_id.to_string(),
@@ -195,6 +254,8 @@ fn parse_quota(service: QuotaService, org_id: &str, body: &Value) -> Option<Effe
         tokens_per_day: optional_clamp_u64(body.get("tokensPerDay"), 1_000_000_000)?,
         executions_per_hour: optional_clamp_u64(body.get("executionsPerHour"), 1_000_000)?,
         concurrent_executions: optional_clamp_u64(body.get("concurrentExecutions"), 1_000)?,
+        storage_quota_bytes,
+        unlimited: body.get("unlimited").and_then(Value::as_bool).unwrap_or(false),
         overridden: body
             .get("overridden")
             .and_then(Value::as_bool)
@@ -274,6 +335,8 @@ pub struct QuotaClient {
     ttl: Duration,
     defaults: QuotaDefaults,
     quotas: Mutex<HashMap<String, (EffectiveQuota, Instant)>>,
+    negative: Mutex<HashMap<String, Instant>>,
+    lookups: AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     meters: Mutex<HashMap<String, (UsageMeter, Instant)>>,
 }
 
@@ -292,6 +355,8 @@ impl QuotaClient {
             ttl,
             defaults,
             quotas: Mutex::new(HashMap::new()),
+            negative: Mutex::new(HashMap::new()),
+            lookups: AsyncMutex::new(HashMap::new()),
             meters: Mutex::new(HashMap::new()),
         }
     }
@@ -300,36 +365,73 @@ impl QuotaClient {
         self.defaults.for_service(service)
     }
 
+    fn cached_lookup(&self, key: &str, service: QuotaService) -> Option<QuotaLookup> {
+        let cache = self.quotas.lock().ok()?;
+        let (quota, at) = cache.get(key)?;
+        if self.ttl > Duration::ZERO && at.elapsed() < self.ttl {
+            Some(QuotaLookup { quota: quota.clone(), authoritative: true })
+        } else {
+            None
+        }
+    }
+
+    fn stale_lookup(&self, key: &str, service: QuotaService) -> QuotaLookup {
+        let stale = self.quotas.lock().ok()
+            .and_then(|cache| cache.get(key).map(|(quota, _)| quota.clone()));
+        QuotaLookup {
+            quota: stale.unwrap_or_else(|| self.defaults.for_service(service)),
+            authoritative: false,
+        }
+    }
+
     pub async fn effective(&self, org_id: &str, service: QuotaService) -> QuotaLookup {
         let key = format!("{}:{org_id}", service.as_str());
-        if let Ok(cache) = self.quotas.lock() {
-            if let Some((quota, at)) = cache.get(&key) {
-                if at.elapsed() < self.ttl {
-                    return QuotaLookup {
-                        quota: quota.clone(),
-                        authoritative: true,
-                    };
-                }
-            }
+        if let Some(hit) = self.cached_lookup(&key, service) {
+            return hit;
         }
+        if self.negative.lock().ok()
+            .and_then(|cache| cache.get(&key).map(|at| at.elapsed() < Duration::from_secs(5)))
+            .unwrap_or(false)
+        {
+            return self.stale_lookup(&key, service);
+        }
+
+        let lookup_lock = {
+            let mut locks = self.lookups.lock().await;
+            if locks.len() > 10_000 { locks.clear(); }
+            locks.entry(key.clone()).or_insert_with(|| Arc::new(AsyncMutex::new(()))).clone()
+        };
+        let _guard = lookup_lock.lock().await;
+        if let Some(hit) = self.cached_lookup(&key, service) {
+            return hit;
+        }
+        if self.negative.lock().ok()
+            .and_then(|cache| cache.get(&key).map(|at| at.elapsed() < Duration::from_secs(5)))
+            .unwrap_or(false)
+        {
+            return self.stale_lookup(&key, service);
+        }
+
         let fetched = self.fetch_quota(org_id, service).await;
         let Some(mut quota) = fetched else {
-            return QuotaLookup {
-                quota: self.defaults.for_service(service),
-                authoritative: false,
-            };
+            if let Ok(mut negative) = self.negative.lock() {
+                if negative.len() > 10_000 { negative.clear(); }
+                negative.insert(key.clone(), Instant::now());
+            }
+            return self.stale_lookup(&key, service);
         };
         quota.org_id = org_id.to_string();
         if let Ok(mut cache) = self.quotas.lock() {
             if cache.len() > 10_000 {
-                cache.retain(|_, (_, at)| at.elapsed() < self.ttl);
+                let ttl = self.ttl;
+                cache.retain(|_, (_, at)| ttl > Duration::ZERO && at.elapsed() < ttl);
             }
-            cache.insert(key, (quota.clone(), Instant::now()));
+            cache.insert(key.clone(), (quota.clone(), Instant::now()));
         }
-        QuotaLookup {
-            quota,
-            authoritative: true,
+        if let Ok(mut negative) = self.negative.lock() {
+            negative.remove(&key);
         }
+        QuotaLookup { quota, authoritative: true }
     }
 
     /// Atomically admit a tenant request across all fixed request windows.
@@ -476,5 +578,78 @@ impl QuotaClient {
             .await
             .ok()?;
         Some(parse_meter(&body))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        parse_quota, quota_service_for_route, QuotaService, MAX_STORAGE_QUOTA_BYTES,
+        MIN_STORAGE_QUOTA_BYTES,
+    };
+    use serde_json::{json, Value};
+
+    fn body() -> Value {
+        json!({
+            "requestsPerMin": 120,
+            "requestsPer5h": 36_000,
+            "requestsPerDay": 172_800,
+            "tokensPerDay": null,
+            "executionsPerHour": null,
+            "concurrentExecutions": null,
+            "unlimited": false,
+            "overridden": false,
+        })
+    }
+
+    #[test]
+    fn parses_ocs_storage_quota_boundaries_and_unlimited() {
+        for bytes in [MIN_STORAGE_QUOTA_BYTES, MAX_STORAGE_QUOTA_BYTES] {
+            let mut value = body();
+            value["storageQuotaBytes"] = json!(bytes);
+            value["unlimited"] = json!(true);
+            let quota = parse_quota(QuotaService::Ocs, "org-1", &value).unwrap();
+            assert_eq!(quota.storage_quota_bytes, Some(bytes));
+            assert!(quota.unlimited);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_or_non_ocs_storage_quota_values() {
+        for bytes in [
+            json!(MIN_STORAGE_QUOTA_BYTES - 1),
+            json!(MAX_STORAGE_QUOTA_BYTES + 1),
+            json!(1.5),
+            json!("1024"),
+        ] {
+            let mut value = body();
+            value["storageQuotaBytes"] = bytes;
+            assert!(parse_quota(QuotaService::Ocs, "org-1", &value).is_none());
+        }
+        let mut value = body();
+        value["storageQuotaBytes"] = json!(1_024);
+        assert!(parse_quota(QuotaService::Base, "org-1", &value).is_none());
+        value["storageQuotaBytes"] = Value::Null;
+        assert!(parse_quota(QuotaService::Base, "org-1", &value).is_some());
+    }
+
+    #[test]
+    fn classifies_data_service_routes_without_changing_workflow_routes() {
+        for path in ["/v1/base", "/v1/base/collections", "/v1/search"] {
+            assert_eq!(quota_service_for_route(path), Some(QuotaService::Base));
+        }
+        for path in ["/v1/ocs", "/v1/storage/objects"] {
+            assert_eq!(quota_service_for_route(path), Some(QuotaService::Ocs));
+        }
+        assert_eq!(quota_service_for_route("/v1/ocs/signed"), None);
+        assert_eq!(
+            quota_service_for_route("/v1/faststore/keys"),
+            Some(QuotaService::Faststore)
+        );
+        assert_eq!(
+            quota_service_for_route("/v1/workflows"),
+            Some(QuotaService::Workflow)
+        );
+        assert_eq!(quota_service_for_route("/v1/base-other"), None);
     }
 }

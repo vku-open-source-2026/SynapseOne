@@ -112,7 +112,7 @@ export function scopeAllows(
     req = scopeRequirement(pathname, method, options.service);
   }
   if (!req) return true;
-  const list = Array.isArray(scopes) ? scopes : [];
+  const list = (Array.isArray(scopes) ? scopes : []).map((scope) => String(scope).toLowerCase());
   if (list.includes('*')) return true;
   const m = String(method || 'GET').toUpperCase();
   const concrete = m.toLowerCase();

@@ -36,9 +36,9 @@ spec:
             - { name: AI_QUOTA_REQUESTS_PER_5H, value: "" }
             - { name: AI_QUOTA_REQUESTS_PER_DAY, value: "" }
             - { name: AI_QUOTA_TOKENS_PER_DAY, value: "1000000" }
-            - { name: INFERENCE_QUOTA_REQUESTS_PER_MIN, value: "60" }
-            - { name: INFERENCE_QUOTA_REQUESTS_PER_5H, value: "" }
-            - { name: INFERENCE_QUOTA_REQUESTS_PER_DAY, value: "" }
+            - { name: INFERENCE_QUOTA_REQUESTS_PER_MIN, value: "10" }
+            - { name: INFERENCE_QUOTA_REQUESTS_PER_5H, value: "100" }
+            - { name: INFERENCE_QUOTA_REQUESTS_PER_DAY, value: "200" }
             - { name: INFERENCE_QUOTA_TOKENS_PER_DAY, value: "1000000" }
             - { name: WORKFLOW_QUOTA_REQUESTS_PER_MIN, value: "120" }
             - { name: WORKFLOW_QUOTA_REQUESTS_PER_5H, value: "" }
@@ -46,6 +46,16 @@ spec:
             - { name: IAM_QUOTA_VALKEY_URL, valueFrom: { secretKeyRef: { name: synapseone-secrets, key: quota-valkey-url, optional: true } } }
             - { name: WORKFLOW_QUOTA_EXECUTIONS_PER_HOUR, value: "1000" }
             - { name: WORKFLOW_QUOTA_CONCURRENT, value: "10" }
+            - { name: BASE_QUOTA_REQUESTS_PER_MIN, value: "120" }
+            - { name: BASE_QUOTA_REQUESTS_PER_5H, value: "" }
+            - { name: BASE_QUOTA_REQUESTS_PER_DAY, value: "" }
+            - { name: OCS_QUOTA_REQUESTS_PER_MIN, value: "120" }
+            - { name: OCS_QUOTA_REQUESTS_PER_5H, value: "" }
+            - { name: OCS_QUOTA_REQUESTS_PER_DAY, value: "" }
+            - { name: FASTSTORE_QUOTA_REQUESTS_PER_MIN, value: "120" }
+            - { name: FASTSTORE_QUOTA_REQUESTS_PER_5H, value: "" }
+            - { name: FASTSTORE_QUOTA_REQUESTS_PER_DAY, value: "" }
+            - { name: STORAGE_TENANT_QUOTA_BYTES, value: "5368709120" }
             - { name: OIDC_ISSUER, value: "https://auth.example.com/application/o/synapseone/" }
             - { name: OIDC_CLIENT_ID, value: "synapseone-platform" }
             - { name: OIDC_CLIENT_SECRET, valueFrom: { secretKeyRef: { name: synapseone-secrets, key: oidc-client-secret } } }
@@ -132,15 +142,25 @@ spec:
             - { name: AI_QUOTA_REQUESTS_PER_5H, value: "" }
             - { name: AI_QUOTA_REQUESTS_PER_DAY, value: "" }
             - { name: AI_QUOTA_TOKENS_PER_DAY, value: "1000000" }
-            - { name: INFERENCE_QUOTA_REQUESTS_PER_MIN, value: "60" }
-            - { name: INFERENCE_QUOTA_REQUESTS_PER_5H, value: "" }
-            - { name: INFERENCE_QUOTA_REQUESTS_PER_DAY, value: "" }
+            - { name: INFERENCE_QUOTA_REQUESTS_PER_MIN, value: "10" }
+            - { name: INFERENCE_QUOTA_REQUESTS_PER_5H, value: "100" }
+            - { name: INFERENCE_QUOTA_REQUESTS_PER_DAY, value: "200" }
             - { name: INFERENCE_QUOTA_TOKENS_PER_DAY, value: "1000000" }
             - { name: WORKFLOW_QUOTA_REQUESTS_PER_MIN, value: "120" }
             - { name: WORKFLOW_QUOTA_REQUESTS_PER_5H, value: "" }
             - { name: WORKFLOW_QUOTA_REQUESTS_PER_DAY, value: "" }
             - { name: WORKFLOW_QUOTA_EXECUTIONS_PER_HOUR, value: "1000" }
             - { name: WORKFLOW_QUOTA_CONCURRENT, value: "10" }
+            - { name: BASE_QUOTA_REQUESTS_PER_MIN, value: "120" }
+            - { name: BASE_QUOTA_REQUESTS_PER_5H, value: "" }
+            - { name: BASE_QUOTA_REQUESTS_PER_DAY, value: "" }
+            - { name: OCS_QUOTA_REQUESTS_PER_MIN, value: "120" }
+            - { name: OCS_QUOTA_REQUESTS_PER_5H, value: "" }
+            - { name: OCS_QUOTA_REQUESTS_PER_DAY, value: "" }
+            - { name: FASTSTORE_QUOTA_REQUESTS_PER_MIN, value: "120" }
+            - { name: FASTSTORE_QUOTA_REQUESTS_PER_5H, value: "" }
+            - { name: FASTSTORE_QUOTA_REQUESTS_PER_DAY, value: "" }
+            - { name: STORAGE_TENANT_QUOTA_BYTES, value: "5368709120" }
             - { name: QUOTA_CACHE_TTL_MS, value: "30000" }
             # Trust exactly one hop (the Ingress controller) for client IPs.
             - { name: TRUST_PROXY, value: "1" }
@@ -642,6 +662,9 @@ spec:
             - { name: STORAGE_S3_PATH_STYLE, value: "false" }
             - { name: STORAGE_S3_ACCESS_KEY, valueFrom: { secretKeyRef: { name: synapseone-secrets, key: storage-s3-access-key } } }
             - { name: STORAGE_S3_SECRET_KEY, valueFrom: { secretKeyRef: { name: synapseone-secrets, key: storage-s3-secret-key } } }
+            - { name: STORAGE_TENANT_QUOTA_BYTES, value: "5368709120" }
+            - { name: IAM_SERVICE_URL, value: "http://iam:4001" }
+            - { name: OCS_QUOTA_CACHE_MS, value: "30000" }
             - { name: SYNAPSEONE_INTERNAL_SECRET, valueFrom: { secretKeyRef: { name: synapseone-secrets, key: internal-secret } } }
             - { name: CORS_ORIGIN, value: "https://console.example.com" }
             - { name: HSTS_ENABLED, value: "true" }

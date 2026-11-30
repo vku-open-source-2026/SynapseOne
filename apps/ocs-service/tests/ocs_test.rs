@@ -11,6 +11,8 @@ use synapseone_ocs::backend::{checksum_hex, FileBackend};
 use synapseone_ocs::ocs::{create_presign_token, internal_key, marker_key, PresignPayload};
 use synapseone_ocs::{build_app, Backend};
 use tower::ServiceExt;
+use wiremock::matchers::{body_partial_json, method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 async fn create_bucket(app: &axum::Router, name: &str) -> TestResponse {
     json_request(
@@ -21,6 +23,107 @@ async fn create_bucket(app: &axum::Router, name: &str) -> TestResponse {
         default_headers(),
     )
     .await
+}
+
+#[tokio::test]
+async fn iam_org_storage_quota_and_unlimited_are_enforced() {
+    let iam = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/internal/quotas"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "service": "ocs", "storageQuotaBytes": 1024_u64, "unlimited": false
+        })))
+        .with_priority(10)
+        .expect(1)
+        .mount(&iam)
+        .await;
+    Mock::given(method("GET"))
+        .and(query_param("orgId", "org-b"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "service": "ocs", "storageQuotaBytes": 1024_u64, "unlimited": true
+        })))
+        .with_priority(1)
+        .mount(&iam)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/internal/storage/lock/acquire"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "acquired": true
+        })))
+        .expect(3)
+        .mount(&iam)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/internal/storage/lock/release"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "released": true
+        })))
+        .mount(&iam)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/internal/storage/quota/reserve"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "allowed": false, "unlimited": false, "usedBytes": 0, "quotaBytes": 1024_u64
+        })))
+        .with_priority(10)
+        .expect(2)
+        .mount(&iam)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/internal/storage/quota/reserve"))
+        .and(body_partial_json(serde_json::json!({ "orgId": "org-b" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "allowed": true, "unlimited": true, "usedBytes": 1500, "quotaBytes": 1024_u64
+        })))
+        .with_priority(1)
+        .expect(1)
+        .mount(&iam)
+        .await;
+    let (app, _dir) = fs_app_with(|config| {
+        config.tenant_quota_bytes = 4096;
+        config.iam_service_url = iam.uri();
+        config.quota_cache_ms = 30_000;
+    });
+    let body = vec![b'x'; 1500];
+    let limited = request(
+        &app,
+        "PUT",
+        "/v1/storage/objects/limited.bin",
+        Some(body.clone()),
+        tenant_headers("org-a", "user-1"),
+    )
+    .await;
+    assert_eq!(limited.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", limited.text());
+    assert_eq!(limited.json()["error"], "quota_exceeded");
+    assert_eq!(limited.json()["quotaBytes"], 1024);
+
+    let service_account = request(
+        &app,
+        "PUT",
+        "/v1/storage/objects/service-account.bin",
+        Some(body.clone()),
+        vec![
+            ("x-synapseone-kind".into(), "service-account".into()),
+            ("x-synapseone-account".into(), "acc-sa".into()),
+            ("x-synapseone-quota-org".into(), "org-a".into()),
+        ],
+    )
+    .await;
+    assert_eq!(service_account.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(service_account.json()["quotaBytes"], 1024);
+
+    let unlimited = request(
+        &app,
+        "PUT",
+        "/v1/storage/objects/unlimited.bin",
+        Some(body),
+        tenant_headers("org-b", "user-1"),
+    )
+    .await;
+    assert_eq!(unlimited.status, StatusCode::CREATED, "{}", unlimited.text());
+    let seen = iam.received_requests().await.unwrap();
+    assert!(seen.len() >= 8, "IAM quota/lock requests: {seen:#?}");
+    iam.verify().await;
 }
 
 #[tokio::test]
@@ -953,6 +1056,7 @@ async fn expired_and_bucketless_presign_tokens() {
             method: "GET".into(),
             exp: 1,
             nonce: "n".into(),
+            quota_org: None,
         },
         "ocs-dev-presign-secret",
     );
@@ -975,6 +1079,7 @@ async fn expired_and_bucketless_presign_tokens() {
             method: "GET".into(),
             exp: chrono::Utc::now().timestamp() + 60,
             nonce: "n".into(),
+            quota_org: None,
         },
         "ocs-dev-presign-secret",
     );
@@ -1112,6 +1217,7 @@ async fn signed_urls_bypass_tenant_gate_in_production() {
             method: "GET".into(),
             exp: chrono::Utc::now().timestamp() + 60,
             nonce: "n".into(),
+            quota_org: None,
         },
         "top-secret",
     );
@@ -1279,6 +1385,7 @@ async fn signed_put_authenticates_before_reading_and_rejects_oversized_lengths()
             method: "GET".into(),
             exp: chrono::Utc::now().timestamp() + 60,
             nonce: "n".into(),
+            quota_org: None,
         },
         "ocs-dev-presign-secret",
     );
@@ -1301,6 +1408,7 @@ async fn signed_put_authenticates_before_reading_and_rejects_oversized_lengths()
             method: "PUT".into(),
             exp: chrono::Utc::now().timestamp() + 60,
             nonce: "n".into(),
+            quota_org: None,
         },
         "ocs-dev-presign-secret",
     );
@@ -1323,6 +1431,7 @@ async fn signed_put_authenticates_before_reading_and_rejects_oversized_lengths()
             method: "PUT".into(),
             exp: chrono::Utc::now().timestamp() + 60,
             nonce: "n".into(),
+            quota_org: None,
         },
         "ocs-dev-presign-secret",
     );
