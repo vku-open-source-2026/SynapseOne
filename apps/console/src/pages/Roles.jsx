@@ -59,11 +59,15 @@ export default function Roles() {
   const create = async (e) => {
     e.preventDefault();
     if (busy) return;
+    if (!scope.accountId || !slug.trim()) {
+      setFormErr(new Error(!scope.accountId ? 'Pick an account before creating a role' : 'Enter a role slug'));
+      return;
+    }
     setBusy(true);
     setFormErr(null);
     setErr(null);
     try {
-      await api.createRole(scope.accountId, slug, headers);
+      await api.createRole(scope.accountId, slug.trim(), headers);
       setOpen(false);
       setSlug('');
       load();
@@ -171,7 +175,7 @@ export default function Roles() {
 
   return (
     <>
-      <PageTitle title="Roles" sub="Assigned to users, policies attached (like AWS IAM roles)" right={canAdmin ? <Btn onClick={() => { setFormErr(null); setOpen(true); }}>+ New</Btn> : undefined} />
+      <PageTitle title="Roles" sub="Reusable access bundles for users" right={canAdmin ? <Btn onClick={() => { setFormErr(null); setOpen(true); }} disabled={!scope.accountId} title={!scope.accountId ? 'Pick an account first' : ''}>+ New</Btn> : undefined} />
       <Err e={err} />
       <ScopeBar scope={scope} />
       {scope.accountId && rows.length > 0 && policies.length > 0 && (
@@ -254,9 +258,9 @@ export default function Roles() {
         <Modal title="New role" onClose={() => { setOpen(false); setFormErr(null); }}>
           <form onSubmit={create}><Err e={formErr} />
             <Field label="Slug">
-              <Input value={slug} onChange={(e) => setSlug(e.target.value)} placeholder="etl-runner" />
+              <Input value={slug} onChange={(e) => setSlug(e.target.value)} placeholder="etl-runner" required />
             </Field>
-            <Btn type="submit" loading={busy}>Create</Btn>
+            <Btn type="submit" loading={busy} disabled={!scope.accountId || !slug.trim()}>Create</Btn>
           </form>
         </Modal>
       )}

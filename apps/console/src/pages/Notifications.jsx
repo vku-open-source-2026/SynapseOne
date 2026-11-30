@@ -6,6 +6,7 @@ import { api } from '../lib/api.js';
 import { Badge, Btn, Card, Code, Empty, Err, Field, Input, Modal, PageTitle, Table, TableSkeleton } from '../components/ui.jsx';
 
 const statusTone = (status) => (status === 'delivered' ? 'green' : ['failed', 'dead'].includes(status) ? 'red' : status === 'cancelled' ? 'gray' : 'amber');
+const attemptCount = (attempts) => (Array.isArray(attempts) ? attempts.length : Number.isInteger(attempts) ? attempts : 0);
 const recipientLabel = (recipient) => {
   if (typeof recipient === 'string') return recipient;
   if (!recipient || typeof recipient !== 'object') return '–';
@@ -33,6 +34,10 @@ export default function Notifications() {
   const [tplBusy, setTplBusy] = useState(false);
   const [tplForm, setTplForm] = useState({ slug: '', name: '', subject: '', body: '' });
   const [tplPreview, setTplPreview] = useState(null);
+  const [tplPreviewTarget, setTplPreviewTarget] = useState(null);
+  const [tplPreviewData, setTplPreviewData] = useState('');
+  const [tplPreviewBusy, setTplPreviewBusy] = useState(false);
+  const [tplPreviewErr, setTplPreviewErr] = useState(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -153,13 +158,45 @@ export default function Notifications() {
     }
   };
 
-  const previewTemplate = async (t) => {
-    const raw = window.prompt('Preview data JSON', '{"city":"Hanoi","level":2.5}');
-    if (raw === null) return;
+  const openTemplatePreview = (t) => {
+    setTplPreviewTarget(t);
+    setTplPreviewData('{"city":"Hanoi","level":2.5}');
+    setTplPreviewErr(null);
+    setTplErr(null);
+  };
+
+  const closeTemplatePreview = () => {
+    if (tplPreviewBusy) return;
+    setTplPreviewTarget(null);
+    setTplPreviewData('');
+    setTplPreviewErr(null);
+  };
+
+  const submitTemplatePreview = async (e) => {
+    e.preventDefault();
+    if (!tplPreviewTarget || tplPreviewBusy) return;
+    let data;
     try {
-      setTplPreview(await api.previewNotificationTemplate(t.id, JSON.parse(raw || '{}'), headers));
+      data = JSON.parse(tplPreviewData.trim() || '{}');
+    } catch {
+      setTplPreviewErr('Preview data is not valid JSON');
+      return;
+    }
+    if (data === null || typeof data !== 'object') {
+      setTplPreviewErr('Preview data must be a JSON object or array');
+      return;
+    }
+    setTplPreviewBusy(true);
+    setTplPreviewErr(null);
+    setTplErr(null);
+    try {
+      setTplPreview(await api.previewNotificationTemplate(tplPreviewTarget.id, data, headers));
+      setTplPreviewTarget(null);
+      setTplPreviewData('');
     } catch (e) {
       setTplErr(e);
+    } finally {
+      setTplPreviewBusy(false);
     }
   };
 
@@ -190,7 +227,7 @@ export default function Notifications() {
                 <td className="py-2 pr-4 text-main-text">{recipientLabel(n.recipient)}</td>
                 <td className="py-2 pr-4 text-xs text-normal-text">{n.channel}</td>
                 <td className="py-2 pr-4"><Badge tone={statusTone(n.status)}>{n.status}</Badge></td>
-                <td className="py-2 pr-4 text-xs text-normal-text">{n.attempts ?? 0}</td>
+                <td className="py-2 pr-4 text-xs text-normal-text">{attemptCount(n.attempts)}</td>
                 <td className="py-2 pr-4 text-xs text-normal-text">{n.created_at || n.createdAt || '–'}</td>
                 <td className="py-2 pr-4">
                   <button className="text-xs text-main-blue hover:underline mr-3" onClick={() => inspect(n)}>Inspect</button>
@@ -208,36 +245,101 @@ export default function Notifications() {
             <h2 className="font-semibold text-main-text">Delivery detail</h2>
             <Btn kind="ghost" onClick={() => setSelected(null)}>Close</Btn>
           </div>
-          <Code data={selected} />
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs mb-3">
+            {[
+              ['Recipient', recipientLabel(selected.recipient)],
+              ['Channel', selected.channel || '–'],
+              ['Status', <Badge key="status" tone={statusTone(selected.status)}>{selected.status}</Badge>],
+              ['Attempts', attemptCount(selected.attempts)],
+              ['Created', selected.created_at || selected.createdAt || '–'],
+              ['Next attempt', selected.next_attempt_at || '–'],
+            ].map(([label, value]) => (
+              <div key={label}>
+                <p className="text-normal-text">{label}</p>
+                <p className="mt-1 text-main-text break-words">{value}</p>
+              </div>
+            ))}
+          </div>
+          {selected.subject && <p className="text-sm text-main-text mb-2"><span className="text-normal-text">Subject:</span> {selected.subject}</p>}
+          {selected.body && (
+            <details className="mb-2 text-xs text-normal-text">
+              <summary className="cursor-pointer text-main-blue">Message body</summary>
+              <p className="mt-1 whitespace-pre-wrap text-main-text">{selected.body}</p>
+            </details>
+          )}
+          <details className="text-xs text-normal-text">
+            <summary className="cursor-pointer text-main-blue">Technical record</summary>
+            <div className="mt-2"><Code data={selected} /></div>
+          </details>
         </Card>
       )}
       {tplOpen && (
-        <Modal title="Notification templates" onClose={() => { setTplOpen(false); setTplPreview(null); }}>
+        <Modal
+          title={tplPreviewTarget ? `Preview ${tplPreviewTarget.slug}` : 'Notification templates'}
+          onClose={() => {
+            if (tplPreviewBusy) return;
+            if (tplPreviewTarget) closeTemplatePreview();
+            else {
+              setTplOpen(false);
+              setTplPreview(null);
+            }
+          }}
+        >
           <Err e={tplErr} />
-          <div className="space-y-2 mb-4">
-            {tplRows.length ? tplRows.map((t) => (
-              <div key={t.id} className="flex flex-wrap items-center gap-2 text-sm border-b border-slate-100 pb-2">
-                <span className="font-mono text-xs">{t.slug}</span>
-                <span className="text-normal-text flex-1">{t.name}</span>
-                <Badge tone="gray">v{t.version}</Badge>
-                <button type="button" className="text-xs text-main-blue hover:underline" onClick={() => previewTemplate(t)}>Preview</button>
-                <button type="button" className="text-xs text-red-500 hover:underline" onClick={() => archiveTemplate(t)}>Archive</button>
+          {tplPreviewTarget ? (
+            <form onSubmit={submitTemplatePreview} noValidate>
+              <Field label="Preview data JSON" desc="Template variables are filled from this JSON object.">
+                <textarea
+                  autoFocus
+                  value={tplPreviewData}
+                  onChange={(e) => {
+                    setTplPreviewData(e.target.value);
+                    if (tplPreviewErr) setTplPreviewErr(null);
+                  }}
+                  rows={6}
+                  spellCheck={false}
+                  aria-invalid={!!tplPreviewErr}
+                  className="w-full px-3 py-2 rounded-2xl border border-slate-200 text-xs font-mono outline-none focus:border-main-blue"
+                />
+              </Field>
+              {tplPreviewErr && <p role="alert" className="mb-3 text-xs text-red-600">{tplPreviewErr}</p>}
+              <div className="flex justify-end gap-2">
+                <Btn kind="secondary" disabled={tplPreviewBusy} onClick={closeTemplatePreview}>Cancel</Btn>
+                <Btn type="submit" loading={tplPreviewBusy}>Preview</Btn>
               </div>
-            )) : <p className="text-xs text-normal-text">No templates yet.</p>}
-          </div>
-          {tplPreview && (
-            <Card className="mb-3">
-              <div className="text-xs text-normal-text mb-1">Preview · subject: {tplPreview.subject}</div>
-              <Code data={{ body: tplPreview.body, missing: tplPreview.missing }} />
-            </Card>
+            </form>
+          ) : (
+            <>
+              <div className="space-y-2 mb-4">
+                {tplRows.length ? tplRows.map((t) => (
+                  <div key={t.id} className="flex flex-wrap items-center gap-2 text-sm border-b border-slate-100 pb-2">
+                    <span className="font-mono text-xs">{t.slug}</span>
+                    <span className="text-normal-text flex-1">{t.name}</span>
+                    <Badge tone="gray">v{t.version}</Badge>
+                    <button type="button" className="text-xs text-main-blue hover:underline" onClick={() => openTemplatePreview(t)}>Preview</button>
+                    <button type="button" className="text-xs text-red-500 hover:underline" onClick={() => archiveTemplate(t)}>Archive</button>
+                  </div>
+                )) : <p className="text-xs text-normal-text">No templates yet.</p>}
+              </div>
+              {tplPreview && (
+                <Card className="mb-3">
+                  <p className="text-xs text-normal-text mb-1">Preview</p>
+                  <p className="text-sm font-medium text-main-text mb-1">{tplPreview.subject}</p>
+                  <p className="text-sm text-main-text whitespace-pre-wrap">{tplPreview.body}</p>
+                  {tplPreview.missing?.length > 0 && (
+                    <p className="mt-2 text-xs text-amber-700">Missing variables: {tplPreview.missing.join(', ')}</p>
+                  )}
+                </Card>
+              )}
+              <form onSubmit={createTemplate} className="space-y-2">
+                <Field label="Slug"><Input value={tplForm.slug} onChange={(e) => setTplForm({ ...tplForm, slug: e.target.value })} placeholder="flood-alert" /></Field>
+                <Field label="Name"><Input value={tplForm.name} onChange={(e) => setTplForm({ ...tplForm, name: e.target.value })} placeholder="Flood alert" /></Field>
+                <Field label="Subject"><Input value={tplForm.subject} onChange={(e) => setTplForm({ ...tplForm, subject: e.target.value })} placeholder="Flood in {{city}}" /></Field>
+                <Field label="Body"><textarea value={tplForm.body} onChange={(e) => setTplForm({ ...tplForm, body: e.target.value })} rows={3} className="w-full px-3 py-2 rounded-2xl border border-slate-200 text-sm" placeholder="Level {{level}}m" /></Field>
+                <Btn type="submit" loading={tplBusy} disabled={!tplForm.slug.trim() || !tplForm.name.trim() || !tplForm.body.trim()}>Create template</Btn>
+              </form>
+            </>
           )}
-          <form onSubmit={createTemplate} className="space-y-2">
-            <Field label="Slug"><Input value={tplForm.slug} onChange={(e) => setTplForm({ ...tplForm, slug: e.target.value })} placeholder="flood-alert" /></Field>
-            <Field label="Name"><Input value={tplForm.name} onChange={(e) => setTplForm({ ...tplForm, name: e.target.value })} placeholder="Flood alert" /></Field>
-            <Field label="Subject"><Input value={tplForm.subject} onChange={(e) => setTplForm({ ...tplForm, subject: e.target.value })} placeholder="Flood in {{city}}" /></Field>
-            <Field label="Body"><textarea value={tplForm.body} onChange={(e) => setTplForm({ ...tplForm, body: e.target.value })} rows={3} className="w-full px-3 py-2 rounded-2xl border border-slate-200 text-sm" placeholder="Level {{level}}m" /></Field>
-            <Btn type="submit" loading={tplBusy} disabled={!tplForm.slug.trim() || !tplForm.name.trim() || !tplForm.body.trim()}>Create template</Btn>
-          </form>
         </Modal>
       )}
       {prefsOpen && (

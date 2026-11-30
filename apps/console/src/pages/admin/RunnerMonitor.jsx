@@ -183,10 +183,14 @@ export default function RunnerMonitor({runner, platform}) {
       <div><p className="text-normal-text">Memory usage</p><p className="font-semibold mt-1">{resources ? memory(resources.memory?.usedMb) : '–'}</p><p className="text-normal-text">{resources ? `of ${memory(resources.memory?.limitMb)}` : 'Waiting for telemetry'}</p></div>
       <div><p className="text-normal-text">Memory available</p><p className="font-semibold mt-1">{resources ? memory(resources.memory?.availableMb) : '–'}</p></div>
     </div>
-    <p className="text-[11px] text-normal-text mb-3">{resources ? `Last sample ${clock(resources.sampledAt)}. ` : ''}Task admission reserves CPU and memory, with 10% CPU and 256 MiB memory headroom. Jobs wait when capacity is unavailable.{active ? ` Active jobs: ${num(active.workflow)} workflow, ${num(active.inference)} inference.` : ''}</p>
+    <p className="text-[11px] text-normal-text mb-3">
+      {resources ? `Last sample ${clock(resources.sampledAt)} · ` : ''}
+      Admission keeps 10% CPU and 256 MiB RAM free.
+      {active ? ` Active: ${num(active.workflow)} workflow, ${num(active.inference)} inference.` : ''}
+    </p>
     {!resources && <p role="status" className="text-xs text-amber-700 mb-3">{awaitingTelemetry
-      ? 'This connector has not reported CPU/RAM telemetry. If it is using an older runner image, replace it with the current Docker command from this page. A supported runner reports every 15 seconds; charts appear after two samples.'
-      : 'Connect a runner using the Docker command from this page. CPU/RAM charts appear after two heartbeat samples (about 30 seconds).'}</p>}
+      ? 'Waiting for CPU/RAM telemetry. Update an older runner with the current command; charts appear after two samples (~30s).'
+      : 'Connect a runner to see CPU/RAM charts after two heartbeats (~30s).'}</p>}
     {expanded && <>
       <div className="flex items-center gap-2 mb-3 text-xs"><label htmlFor={`resource-range-${runner.id}`}>Time range</label><select id={`resource-range-${runner.id}`} className="px-2 py-1 border rounded-xl" value={minutes} onChange={e => setMinutes(Number(e.target.value))}><option value={5}>5 minutes</option><option value={15}>15 minutes</option><option value={30}>30 minutes</option></select><span className="text-normal-text">{samples.length} samples</span></div>
       <div className="grid md:grid-cols-2 gap-3">
@@ -215,7 +219,11 @@ export default function RunnerMonitor({runner, platform}) {
         </div>}
         {usageErr && <p className="text-xs text-red-600 mb-2">Usage history unavailable: {String(usageErr.message || usageErr)}</p>}
         <UsageChart buckets={usage?.buckets || []} interval={usage?.interval || 'hour'} />
-        <p className="text-[11px] text-normal-text mt-2">Requests are counted at the time the runner claimed the job (inference: enqueue time). Concurrent jobs are reconstructed from real claim/finish intervals. CPU/RAM are hourly heartbeat rollups; a bucket with no heartbeat shows no resource line point.</p>
+        <p className="text-[11px] text-normal-text mt-2">Requests counted at claim time (inference: enqueue time); concurrency from claim/finish intervals.</p>
+        <details className="mt-1 text-[11px] text-normal-text">
+          <summary className="cursor-pointer text-main-blue">How charts are calculated</summary>
+          <p className="mt-1">CPU/RAM use hourly heartbeat rollups. Buckets without a heartbeat have no resource point.</p>
+        </details>
       </div>
     </>}
   </section>;

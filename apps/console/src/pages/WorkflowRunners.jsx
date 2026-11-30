@@ -12,10 +12,13 @@ import {
 } from '@fortawesome/free-solid-svg-icons';
 import { useAuth } from '../lib/auth.jsx';
 import { api } from '../lib/api.js';
+import { TENANT_KEY_SCOPE_OPTIONS } from '../lib/api-key-scopes.js';
 import { ScopeBar, useScope } from '../components/Scope.jsx';
+import TenantKeyScopePicker from '../components/TenantKeyScopePicker.jsx';
 import { Badge, Btn, Card, Empty, Err, Field, Input, Modal, PageTitle, Spinner, Table } from '../components/ui.jsx';
 
-const DEFAULT_SCOPES = 'workflow:*,queue:*,*:read,base:query,base:vector-search,inference:*';
+const DEFAULT_SCOPES = ['workflow:*', 'queue:*', '*:read', 'base:query', 'base:vector-search', 'inference:*'];
+const RUNNER_SCOPE_OPTIONS = [...TENANT_KEY_SCOPE_OPTIONS, 'base:query', 'base:vector-search'];
 
 function statusTone(status) {
   if (status === 'connected') return 'green';
@@ -70,9 +73,10 @@ export default function WorkflowRunners() {
   const [queue, setQueue] = useState('');
   const [inferenceQueue, setInferenceQueue] = useState('');
   const [inferenceUrl, setInferenceUrl] = useState('http://localhost:8000/v1');
-  const [scopes, setScopes] = useState(DEFAULT_SCOPES);
+  const [scopes, setScopes] = useState([...DEFAULT_SCOPES]);
   const [concurrency, setConcurrency] = useState(1);
   const [busy, setBusy] = useState(false);
+  const [createErr, setCreateErr] = useState(null);
   const [created, setCreated] = useState(null);
   const [copied, setCopied] = useState(false);
 
@@ -83,6 +87,7 @@ export default function WorkflowRunners() {
   const [editQueue, setEditQueue] = useState('');
   const [editInferenceQueue, setEditInferenceQueue] = useState('');
   const [editBusy, setEditBusy] = useState(false);
+  const [editErr, setEditErr] = useState(null);
 
   const selectedRef = useRef(null);
   const seq = useRef(0);
@@ -167,6 +172,7 @@ export default function WorkflowRunners() {
   }, [created?.runner?.id, headers]);
 
   const resetCreate = () => {
+    if (busy) return;
     setOpen(false);
     setStep(1);
     setBusy(false);
@@ -179,24 +185,37 @@ export default function WorkflowRunners() {
     setQueue(options?.queues?.custom || '');
     setInferenceQueue(options?.queues?.inference || '');
     setInferenceUrl('http://localhost:8000/v1');
-    setScopes(DEFAULT_SCOPES);
+    setScopes([...DEFAULT_SCOPES]);
     setConcurrency(1);
+    setCreateErr(null);
+  };
+
+  const closeCreate = () => {
+    if (!busy) resetCreate();
   };
 
   const createRunner = async () => {
-    if (!name.trim()) return setErr(new Error('Runner name is required'));
-    if (!scope.accountId) return setErr(new Error('Pick an account in the scope bar first — runner API keys belong to an account'));
-    const scopeList = scopes.split(',').map((s) => s.trim()).filter(Boolean);
-    if (!scopeList.length) return setErr(new Error('At least one API key scope is required'));
-    if (kind !== 'inference' && !queue.trim()) return setErr(new Error('Workflow queue is required'));
-    if (kind !== 'workflow' && !inferenceQueue.trim()) return setErr(new Error('Inference queue is required'));
-    if (kind !== 'workflow' && !inferenceUrl.trim()) return setErr(new Error('Inference backend URL is required'));
+    if (busy) return;
+    setCreateErr(null);
+    if (!name.trim()) return setCreateErr(new Error('Runner name is required'));
+    if (!scope.accountId) return setCreateErr(new Error('Pick an account in the scope bar first — runner API keys belong to an account'));
+    if (!scopes.length) return setCreateErr(new Error('At least one API key scope is required'));
+    if (kind !== 'inference' && !queue.trim()) return setCreateErr(new Error('Workflow queue is required'));
+    if (kind !== 'workflow' && !inferenceQueue.trim()) return setCreateErr(new Error('Inference queue is required'));
+    if (kind !== 'workflow' && !inferenceUrl.trim()) return setCreateErr(new Error('Inference backend URL is required'));
+    if (kind !== 'workflow') {
+      try {
+        const url = new URL(inferenceUrl.trim());
+        if (!['http:', 'https:'].includes(url.protocol)) throw new Error('Unsupported protocol');
+      } catch {
+        return setCreateErr(new Error('Inference backend must be a valid HTTP or HTTPS URL'));
+      }
+    }
     setBusy(true);
-    setErr(null);
     let keyId = null;
     let runnerId = null;
     try {
-      const key = await api.createKey(scope.accountId, `workflow-runner-${name.trim()}`.slice(0, 100), headers, { scopes: scopeList });
+      const key = await api.createKey(scope.accountId, `workflow-runner-${name.trim()}`.slice(0, 100), headers, { scopes });
       keyId = key.id;
       const reg = await api.createWorkflowRunner({
         name: name.trim(),
@@ -206,7 +225,7 @@ export default function WorkflowRunners() {
         ...(kind !== 'workflow' ? { inferenceQueue: inferenceQueue.trim() } : {}),
         apiKeyId: key.id,
         keyPrefix: key.prefix,
-        scopes: scopeList,
+        scopes,
         metadata: {
           concurrency,
           ...(kind !== 'workflow' ? { inferenceBackend: inferenceUrl.trim() } : {}),
@@ -226,7 +245,7 @@ export default function WorkflowRunners() {
     } catch (e) {
       if (runnerId) api.deleteWorkflowRunner(runnerId, headers).catch(() => undefined);
       if (keyId) api.revokeKey(keyId, headers).catch(() => undefined);
-      setErr(e);
+      setCreateErr(e);
     } finally {
       setBusy(false);
     }
@@ -242,12 +261,16 @@ export default function WorkflowRunners() {
 
   const testConnection = async (id = selectedId) => {
     if (!id) return;
+    const inCreateModal = open && created?.runner?.id === id;
+    if (inCreateModal) setCreateErr(null);
+    else setErr(null);
     try {
       const c = await api.workflowRunnerConnection(id, headers);
       setCheck(c);
       if (c?.runner) setDetail(c.runner);
     } catch (e) {
-      setErr(e);
+      if (inCreateModal) setCreateErr(e);
+      else setErr(e);
     }
   };
 
@@ -283,13 +306,17 @@ export default function WorkflowRunners() {
     setEditMode(detail.mode);
     setEditQueue(detail.queue);
     setEditInferenceQueue(detail.inferenceQueue || options?.queues?.inference || '');
+    setEditErr(null);
     setEditOpen(true);
   };
 
   const saveEdit = async () => {
-    if (!detail) return;
+    if (!detail || editBusy) return;
+    setEditErr(null);
+    if (!editName.trim()) return setEditErr(new Error('Runner name is required'));
+    if (editKind !== 'inference' && !editQueue.trim()) return setEditErr(new Error('Workflow queue is required'));
+    if (editKind !== 'workflow' && !editInferenceQueue.trim()) return setEditErr(new Error('Inference queue is required'));
     setEditBusy(true);
-    setErr(null);
     try {
       const res = await api.updateWorkflowRunner(detail.id, {
         name: editName.trim(),
@@ -302,7 +329,7 @@ export default function WorkflowRunners() {
       setEditOpen(false);
       load(true);
     } catch (e) {
-      setErr(e);
+      setEditErr(e);
     } finally {
       setEditBusy(false);
     }
@@ -315,7 +342,7 @@ export default function WorkflowRunners() {
     <>
       <PageTitle
         title="Runner Engine"
-        sub="Cloudflare-style connectors for SynapseFlow — queue-backed execution on SynapseOne or your own infrastructure"
+        sub="Run workflow and inference jobs on SynapseOne or your own workers"
         right={(
           <>
             <button
@@ -327,7 +354,7 @@ export default function WorkflowRunners() {
             <Btn kind="secondary" onClick={() => load()} disabled={loading}>
               <FontAwesomeIcon icon={faRotateRight} className="mr-1.5" />Refresh
             </Btn>
-            <Btn onClick={() => { resetCreate(); setOpen(true); }}>
+            <Btn onClick={() => { if (!busy) { resetCreate(); setOpen(true); } }} disabled={!scope.accountId || busy} title={!scope.accountId ? 'Pick an account first' : ''}>
               <FontAwesomeIcon icon={faPlus} className="mr-1.5" />New runner
             </Btn>
           </>
@@ -364,11 +391,18 @@ export default function WorkflowRunners() {
             {rows.map((r) => (
               <tr
                 key={r.id}
-                onClick={() => setSelectedId(r.id)}
-                className={`border-t border-slate-100 cursor-pointer hover:bg-background ${selectedId === r.id ? 'bg-amber-50/60' : ''}`}
+                className={`border-t border-slate-100 hover:bg-background ${selectedId === r.id ? 'bg-amber-50/60' : ''}`}
               >
                 <td className="py-2 pr-4">
-                  <div className="font-medium text-main-text text-sm">{r.name}</div>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedId(r.id)}
+                    aria-label={`View runner ${r.name}`}
+                    aria-pressed={selectedId === r.id}
+                    className="rounded-lg text-left font-medium text-main-text text-sm hover:text-main-blue focus:outline-none focus-visible:ring-2 focus-visible:ring-main-blue focus-visible:ring-offset-2"
+                  >
+                    {r.name}
+                  </button>
                   <div className="font-mono text-[11px] text-normal-text">{r.id.slice(0, 8)}…</div>
                 </td>
                 <td className="py-2 pr-4 text-xs">
@@ -387,9 +421,11 @@ export default function WorkflowRunners() {
                 <td className="py-2 pr-4 text-xs text-normal-text">{r.lastSeenAt ? `${fmtTime(r.lastSeenAt)} · ${age(r.lastSeenAt)}` : 'never'}</td>
                 <td className="py-2 pr-4 text-right">
                   <button
-                    onClick={(e) => { e.stopPropagation(); removeRunner(r.id); }}
+                    type="button"
+                    onClick={() => removeRunner(r.id)}
+                    aria-label={`Delete runner ${r.name}`}
                     title="Delete runner registration"
-                    className="px-2 py-1 rounded-xl bg-red-500/10 text-red-500 text-xs"
+                    className="px-2 py-1 rounded-xl bg-red-500/10 text-red-500 text-xs hover:bg-red-500/20 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-500"
                   >
                     <FontAwesomeIcon icon={faTrash} />
                   </button>
@@ -419,26 +455,27 @@ export default function WorkflowRunners() {
                     {detail.connected && <span className="text-[11px] text-emerald-600">heartbeat OK</span>}
                   </div>
                   <p className="text-xs text-normal-text mt-0.5">
-                    <span className="font-mono">{detail.id}</span> · <b>{detail.kind || 'workflow'}</b> · capabilities {(detail.capabilities || []).join('+') || 'workflow'} · key {detail.keyPrefix ? `${detail.keyPrefix}…` : '–'}
+                    <span className="font-mono">{detail.id}</span> · <b>{detail.kind || 'workflow'}</b> · key {detail.keyPrefix ? `${detail.keyPrefix}…` : '–'}
                   </p>
-                  <p className="text-[11px] text-normal-text mt-0.5 font-mono">
-                    {detail.kind !== 'inference' ? `workflow: ${detail.queue}` : ''}
-                    {detail.kind === 'hybrid' ? ' · ' : ''}
-                    {detail.kind !== 'workflow' ? `inference: ${detail.inferenceQueue || options?.queues?.inference || '-'}` : ''}
-                    {detail.kind === 'workflow' ? `mode: ${detail.mode}` : ''}
-                  </p>
-                  {Array.isArray(detail.metadata?.scopes) && (
-                    <p className="text-[11px] text-normal-text mt-1">
-                      scopes: <span className="font-mono">{detail.metadata.scopes.join(', ')}</span>
+                  <details className="mt-1 text-[11px] text-normal-text">
+                    <summary className="cursor-pointer text-main-blue">Technical details</summary>
+                    <p className="mt-1 font-mono">
+                      capabilities {(detail.capabilities || []).join('+') || 'workflow'}
+                      {detail.kind !== 'inference' ? ` · workflow queue ${detail.queue}` : ''}
+                      {detail.kind !== 'workflow' ? ` · inference queue ${detail.inferenceQueue || options?.queues?.inference || '-'}` : ''}
+                      {detail.kind === 'workflow' ? ` · mode ${detail.mode}` : ''}
                     </p>
-                  )}
+                    {Array.isArray(detail.metadata?.scopes) && (
+                      <p className="mt-1 font-mono">scopes {detail.metadata.scopes.join(', ')}</p>
+                    )}
+                  </details>
                 </div>
                 <div className="flex flex-wrap gap-2">
                   <Btn kind="secondary" onClick={() => testConnection(detail.id)}>
                     <FontAwesomeIcon icon={faRotateRight} className="mr-1.5" />Test connection
                   </Btn>
                   <Btn kind="secondary" onClick={openEdit}><FontAwesomeIcon icon={faPen} className="mr-1.5" />Edit</Btn>
-                  <Btn kind="secondary" onClick={() => removeRunner(detail.id)}><FontAwesomeIcon icon={faTrash} className="mr-1.5" />Delete</Btn>
+                  <Btn kind="danger" onClick={() => removeRunner(detail.id)}><FontAwesomeIcon icon={faTrash} className="mr-1.5" />Delete</Btn>
                 </div>
               </div>
 
@@ -465,9 +502,11 @@ export default function WorkflowRunners() {
                       <td className="py-2 pr-4 text-xs text-normal-text">{fmtTime(inst.lastSeenAt)} · {age(inst.lastSeenAt)}</td>
                       <td className="py-2 pr-4 text-right">
                         <button
+                          type="button"
                           onClick={() => removeInstance(detail.id, inst.id)}
+                          aria-label={`Remove connector ${inst.id}`}
                           title="Remove connector"
-                          className="px-2 py-1 rounded-xl bg-slate-100 text-normal-text text-xs hover:text-red-500"
+                          className="px-2 py-1 rounded-xl bg-slate-100 text-normal-text text-xs hover:text-red-500 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-500"
                         >
                           <FontAwesomeIcon icon={faXmark} />
                         </button>
@@ -485,7 +524,7 @@ export default function WorkflowRunners() {
               <div className="mt-4 rounded-2xl bg-slate-900 text-slate-100 p-3">
                 <div className="flex items-center justify-between mb-1.5">
                   <span className="text-xs font-medium flex items-center gap-1.5"><FontAwesomeIcon icon={faTerminal} /> Install command</span>
-                  <span className="text-[10px] text-slate-400">API key is shown only when you create/regenerate the key</span>
+                  <span className="text-[10px] text-slate-400">Secret visible only at creation</span>
                 </div>
                 <pre className="text-[11px] whitespace-pre-wrap break-all font-mono text-slate-200">
                   {`docker run -d --restart unless-stopped \\
@@ -502,11 +541,12 @@ export default function WorkflowRunners() {
         </Card>
       )}
 
-      <Modal title={step === 1 ? 'New self-hosted runner' : 'Connect your runner'} open={open} onClose={resetCreate}>
+      <Modal title={step === 1 ? 'New self-hosted runner' : 'Connect your runner'} open={open} onClose={closeCreate}>
+        <Err e={createErr} />
         {step === 1 ? (
           <>
             <Field label="Runner name">
-              <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="edge-runner-eu" />
+              <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="edge-runner-eu" required />
             </Field>
             <Field label="Runner type">
               <select
@@ -536,22 +576,25 @@ export default function WorkflowRunners() {
                   </select>
                 </Field>
                 <Field label="Workflow queue">
-                  <Input value={queue} onChange={(e) => setQueue(e.target.value)} placeholder="synapseone-wf-custom" />
+                  <Input value={queue} onChange={(e) => setQueue(e.target.value)} placeholder="synapseone-wf-custom" required />
                 </Field>
               </>
             )}
             {kind !== 'workflow' && (
               <>
                 <Field label="Inference queue">
-                  <Input value={inferenceQueue} onChange={(e) => setInferenceQueue(e.target.value)} placeholder="synapseone-inference" />
+                  <Input value={inferenceQueue} onChange={(e) => setInferenceQueue(e.target.value)} placeholder="synapseone-inference" required />
                 </Field>
                 <Field label="Local inference backend (OpenAI-compatible base URL)">
-                  <Input value={inferenceUrl} onChange={(e) => setInferenceUrl(e.target.value)} placeholder="http://vllm:8000/v1" />
+                  <Input type="url" value={inferenceUrl} onChange={(e) => setInferenceUrl(e.target.value)} placeholder="http://vllm:8000/v1" required />
                 </Field>
                 <p className="text-[11px] text-normal-text mb-2">
-                  The backend must expose <span className="font-mono">/chat/completions</span> and <span className="font-mono">/embeddings</span>
-                  {' '}(or set <span className="font-mono">INFERENCE_RUNNER_*_PATH</span>). The URL is embedded in the command, not stored as a secret.
+                  Must expose <span className="font-mono">/chat/completions</span> and <span className="font-mono">/embeddings</span>.
                 </p>
+                <details className="mb-2 text-[11px] text-normal-text">
+                  <summary className="cursor-pointer text-main-blue">Custom endpoint paths</summary>
+                  <p className="mt-1">Set <span className="font-mono">INFERENCE_RUNNER_*_PATH</span> for non-default paths. The backend URL is runner metadata, not a secret.</p>
+                </details>
               </>
             )}
             <div className="grid grid-cols-2 gap-3">
@@ -562,12 +605,13 @@ export default function WorkflowRunners() {
                 <div className="px-3 py-2 rounded-2xl bg-slate-50 text-xs text-normal-text">every {options?.heartbeatIntervalSeconds || 15}s · stale {options?.staleAfterSeconds || 60}s</div>
               </Field>
             </div>
-            <Field label="API key scopes (comma-separated)">
-              <Input value={scopes} onChange={(e) => setScopes(e.target.value)} />
-            </Field>
-            <p className="text-[11px] text-normal-text mb-3">
-              The key can read workflow/queue state and call the services your DAGs use. It is shown once in the install command.
-            </p>
+            <TenantKeyScopePicker
+              options={RUNNER_SCOPE_OPTIONS}
+              selected={scopes}
+              onChange={setScopes}
+              disabled={!scope.accountId || busy}
+            />
+            <p className="text-[11px] text-normal-text mb-3">The key appears once in the install command.</p>
             <Btn onClick={createRunner} disabled={busy} loading={busy}>
               Create runner <FontAwesomeIcon icon={faArrowRight} className="ml-1.5" />
             </Btn>
@@ -609,11 +653,10 @@ export default function WorkflowRunners() {
               </div>
             ) : null}
             <div className="text-[11px] text-normal-text">
-              Queue <span className="font-mono">{created?.runner?.queue}</span> · runner id <span className="font-mono">{created?.runner?.id}</span>.
-              The API key is in the command and cannot be shown again after closing this dialog.
+              Queue <span className="font-mono">{created?.runner?.queue}</span> · runner id <span className="font-mono">{created?.runner?.id}</span>
             </div>
             <div className="mt-3">
-              <Btn kind="secondary" onClick={() => { const id = created?.runner?.id; resetCreate(); if (id) setSelectedId(id); }}>
+              <Btn kind="secondary" onClick={() => { if (busy) return; const id = created?.runner?.id; resetCreate(); if (id) setSelectedId(id); }}>
                 Open runner
               </Btn>
             </div>
@@ -621,8 +664,9 @@ export default function WorkflowRunners() {
         )}
       </Modal>
 
-      <Modal title="Edit runner" open={editOpen} onClose={() => setEditOpen(false)}>
-        <Field label="Name"><Input value={editName} onChange={(e) => setEditName(e.target.value)} /></Field>
+      <Modal title="Edit runner" open={editOpen} onClose={() => { if (!editBusy) { setEditOpen(false); setEditErr(null); } }}>
+        <Err e={editErr} />
+        <Field label="Name"><Input value={editName} onChange={(e) => setEditName(e.target.value)} required /></Field>
         <Field label="Runner type">
           <select value={editKind} onChange={(e) => setEditKind(e.target.value)} className="w-full px-3 py-2 rounded-2xl border border-slate-200 text-sm bg-white outline-none">
             <option value="workflow">workflow</option>
@@ -638,11 +682,11 @@ export default function WorkflowRunners() {
                 <option value="hybrid">hybrid</option>
               </select>
             </Field>
-            <Field label="Workflow queue"><Input value={editQueue} onChange={(e) => setEditQueue(e.target.value)} /></Field>
+            <Field label="Workflow queue"><Input value={editQueue} onChange={(e) => setEditQueue(e.target.value)} required /></Field>
           </>
         )}
         {editKind !== 'workflow' && (
-          <Field label="Inference queue"><Input value={editInferenceQueue} onChange={(e) => setEditInferenceQueue(e.target.value)} /></Field>
+          <Field label="Inference queue"><Input value={editInferenceQueue} onChange={(e) => setEditInferenceQueue(e.target.value)} required /></Field>
         )}
         <p className="text-[11px] text-normal-text mb-3">Type/queue changes are blocked while a connector is online.</p>
         <Btn onClick={saveEdit} disabled={editBusy} loading={editBusy}>Save changes</Btn>

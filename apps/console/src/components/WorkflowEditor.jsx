@@ -1501,7 +1501,7 @@ export default function WorkflowEditor({ workflowId, initial, headers, onClose, 
                 <div className="absolute inset-0 flex items-center justify-center pointer-events-none px-6">
                   <div className="max-w-sm text-center rounded-3xl bg-white/90 shadow-md px-5 py-4">
                     <p className="text-sm font-semibold text-main-text">Empty canvas</p>
-                    <p className="text-xs text-normal-text mt-1">Drag a node here from the palette, start with a trigger (Webhook, Schedule or Manual), then wire it to an action, AI Agent, or Decision Engine. Every node ships with a runnable example.</p>
+                    <p className="text-xs text-normal-text mt-1">Drag in a trigger, then connect actions. Each node includes an example.</p>
                   </div>
                 </div>
               )}
@@ -1656,9 +1656,12 @@ export default function WorkflowEditor({ workflowId, initial, headers, onClose, 
                 <div className="mt-2">
                   <Badge tone={testOut.ok ? 'green' : 'red'}>{testOut.ok ? 'OK' : 'Error'}</Badge>
                   {testOut.error && <p className="text-[11px] text-red-500 mt-1 break-words">{testOut.error}</p>}
-                  <div className="mt-1 max-h-32 overflow-auto">
-                    <pre className="text-[11px] font-mono whitespace-pre-wrap break-all">{JSON.stringify(testOut.output ?? testOut, null, 2).slice(0, 2000)}</pre>
-                  </div>
+                  <details className="mt-1">
+                    <summary className="cursor-pointer text-[11px] text-main-blue">Raw output</summary>
+                    <div className="mt-1 max-h-32 overflow-auto">
+                      <pre className="text-[11px] font-mono whitespace-pre-wrap break-all">{JSON.stringify(testOut.output ?? testOut, null, 2).slice(0, 2000)}</pre>
+                    </div>
+                  </details>
                   {Array.isArray(testOut.nodeRuns) && testOut.nodeRuns.length > 0 && (
                     <div className="mt-2">
                       <p className="text-[11px] font-medium text-normal-text mb-1">NODES ({testOut.nodeRuns.length})</p>
@@ -1762,20 +1765,20 @@ function NodeRunDetailView({ r }) {
                       <span className="text-[9px] text-slate-400 font-mono">tool: {act.tool}</span>
                     </div>
                     {(act.args !== undefined || act.action_input !== undefined) && (
-                      <div className="mt-1">
-                        <span className="text-slate-500 font-medium text-[9px]">Input arguments:</span>
+                      <details className="mt-1">
+                        <summary className="cursor-pointer text-slate-500 font-medium text-[9px]">Input arguments</summary>
                         <pre className="text-[9px] font-mono whitespace-pre-wrap break-all bg-slate-50 p-1.5 rounded-lg mt-0.5 max-h-28 overflow-auto border border-slate-100">
                           {JSON.stringify(act.args ?? act.action_input, null, 2)}
                         </pre>
-                      </div>
+                      </details>
                     )}
                     {act.result !== undefined && (
-                      <div className="mt-1.5">
-                        <span className="text-emerald-600 font-medium text-[9px]">Tool output result:</span>
+                      <details className="mt-1.5">
+                        <summary className="cursor-pointer text-emerald-600 font-medium text-[9px]">Tool output</summary>
                         <pre className="text-[9px] font-mono whitespace-pre-wrap break-all bg-emerald-50/60 p-1.5 rounded-lg mt-0.5 max-h-28 overflow-auto border border-emerald-100">
                           {JSON.stringify(act.result, null, 2)}
                         </pre>
-                      </div>
+                      </details>
                     )}
                   </div>
                 );

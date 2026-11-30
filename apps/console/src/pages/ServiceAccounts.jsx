@@ -106,11 +106,15 @@ export default function ServiceAccounts() {
   const create = async (e) => {
     e.preventDefault();
     if (busy) return;
+    if (!scope.accountId || !slug.trim()) {
+      setFormErr(new Error(!scope.accountId ? 'Pick an account before creating a service account' : 'Enter a service account slug'));
+      return;
+    }
     setBusy(true);
     setFormErr(null);
     setErr(null);
     try {
-      await api.createSA(scope.accountId, slug, headers);
+      await api.createSA(scope.accountId, slug.trim(), headers);
       setOpen(false);
       setSlug('');
       load();
@@ -135,7 +139,7 @@ export default function ServiceAccounts() {
 
   return (
     <>
-      <PageTitle title="Service Accounts" sub="Machine identity (kind=service-account JWTs)" right={canAdmin ? <Btn onClick={() => { setFormErr(null); setOpen(true); }}>+ New</Btn> : undefined} />
+      <PageTitle title="Service Accounts" sub="Non-human identities for automation" right={canAdmin ? <Btn onClick={() => { setFormErr(null); setOpen(true); }} disabled={!scope.accountId} title={!scope.accountId ? 'Pick an account first' : ''}>+ New</Btn> : undefined} />
       <Err e={err} />
       <ScopeBar scope={scope} />
       <div className="flex flex-wrap items-center gap-2">
@@ -202,15 +206,24 @@ export default function ServiceAccounts() {
         <Modal title="New service account" onClose={() => { setOpen(false); setFormErr(null); }}>
           <form onSubmit={create}><Err e={formErr} />
             <Field label="Slug">
-              <Input value={slug} onChange={(e) => setSlug(e.target.value)} placeholder="etl-worker" />
+              <Input value={slug} onChange={(e) => setSlug(e.target.value)} placeholder="etl-worker" required />
             </Field>
-            <Btn type="submit" loading={busy}>Create</Btn>
+            <Btn type="submit" loading={busy} disabled={!scope.accountId || !slug.trim()}>Create</Btn>
           </form>
         </Modal>
       )}
       {token && (
         <Modal title="Service token (save it now!)" onClose={() => setToken(null)}>
-          <Code data={token} />
+          <p className="text-xs text-normal-text mb-2">Access token</p>
+          <Code data={token.accessToken || token} wrap />
+          {token.accessToken && (
+            <details className="mt-3">
+              <summary className="cursor-pointer text-xs text-main-blue">Token details</summary>
+              <div className="mt-2">
+                <Code data={{ expiresIn: token.expiresIn, serviceAccount: token.serviceAccount }} />
+              </div>
+            </details>
+          )}
         </Modal>
       )}
     </>

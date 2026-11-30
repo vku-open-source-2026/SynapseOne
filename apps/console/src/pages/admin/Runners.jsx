@@ -596,7 +596,7 @@ export default function AdminRunners() {
               </span>
               {check?.lastError && <span className="text-xs text-red-500">{check.lastError}</span>}
             </div>
-            <p className="text-[11px] text-normal-text mb-2">Copy command also saves these resource settings. It does not change a running container.</p>
+            <p className="text-[11px] text-normal-text mb-2">Copy command saves these settings; running containers are unchanged.</p>
             <p className="text-xs text-normal-text mb-2">Run this single command on your Docker host. When reconnecting, remove the previous runner container before running the replacement command.</p>
             <RunnerResources value={dockerResources} onChange={setDockerResources} />
             <textarea

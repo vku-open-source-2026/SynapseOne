@@ -58,8 +58,12 @@ export default function AdminActionDialog({
     }
   };
 
+  const close = () => {
+    if (!busy) onClose?.();
+  };
+
   return (
-    <Modal title={title} onClose={onClose}>
+    <Modal title={title} onClose={close}>
       <p className="text-sm text-normal-text mb-4">{message}</p>
       <Err e={err} />
       <form onSubmit={submit}>

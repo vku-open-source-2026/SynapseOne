@@ -727,9 +727,8 @@ export default function SynapseTunnelPage() {
         </Card>
 
         <Card>
-          <div className="mb-4 flex items-center justify-between gap-3">
+          <div className="mb-4">
             <h2 className="font-semibold text-main-text">{d.routes}</h2>
-            <Link to="/dns" className="text-sm text-main-blue hover:underline">SynapseDNS</Link>
           </div>
           {loading ? <Skeleton className="h-48 w-full" /> : routes.length ? (
             <div className="space-y-3">

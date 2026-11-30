@@ -22,6 +22,14 @@ export default function Accounts() {
   const [formErr, setFormErr] = useState(null);
   const [slug, setSlug] = useState('');
   const [name, setName] = useState('');
+  const [renameAccount, setRenameAccount] = useState(null);
+  const [renameValue, setRenameValue] = useState('');
+  const [renameFormErr, setRenameFormErr] = useState(null);
+  const [renameValidation, setRenameValidation] = useState('');
+  const [retireAccount, setRetireAccount] = useState(null);
+  const [retireReason, setRetireReason] = useState('');
+  const [retireFormErr, setRetireFormErr] = useState(null);
+  const [retireValidation, setRetireValidation] = useState('');
   const [q, setQ] = useState('');
   const [status, setStatus] = useState('');
   const [offset, setOffset] = useState(0);
@@ -71,27 +79,85 @@ export default function Accounts() {
     }
   };
 
-  const retire = async (account) => {
-    const reason = window.prompt(`Retire account "${account.slug}"? Existing data is retained; its API keys and service accounts are revoked.`);
-    if (!reason || reason.trim().length < 3) return;
+  const openRename = (account) => {
+    setRenameAccount(account);
+    setRenameValue(account.display_name || account.slug || '');
+    setRenameFormErr(null);
+    setRenameValidation('');
+  };
+
+  const closeRename = () => {
+    if (busy) return;
+    setRenameAccount(null);
+    setRenameFormErr(null);
+    setRenameValidation('');
+  };
+
+  const saveRename = async (e) => {
+    e.preventDefault();
+    if (busy) return;
+    const value = renameValue.trim();
+    if (!value) {
+      setRenameValidation('Account display name is required.');
+      return;
+    }
+    if (value.length < 2) {
+      setRenameValidation('Account display name must be at least 2 characters.');
+      return;
+    }
+    setBusy(true);
+    setRenameFormErr(null);
+    setRenameValidation('');
     setErr(null);
     try {
-      await api.retireAccount(account.id, reason.trim(), headers);
+      await api.updateAccount(renameAccount.id, value, headers);
+      setRenameAccount(null);
       await load();
     } catch (ex) {
-      setErr(ex);
+      setRenameFormErr(ex);
+    } finally {
+      setBusy(false);
     }
   };
 
-  const rename = async (account) => {
-    const value = window.prompt('Account display name', account.display_name || account.slug);
-    if (value === null) return;
+  const openRetire = (account) => {
+    setRetireAccount(account);
+    setRetireReason('');
+    setRetireFormErr(null);
+    setRetireValidation('');
+  };
+
+  const closeRetire = () => {
+    if (busy) return;
+    setRetireAccount(null);
+    setRetireFormErr(null);
+    setRetireValidation('');
+  };
+
+  const submitRetire = async (e) => {
+    e.preventDefault();
+    if (busy || !retireAccount) return;
+    const reason = retireReason.trim();
+    if (!reason) {
+      setRetireValidation('An audit reason is required.');
+      return;
+    }
+    if (reason.length < 3) {
+      setRetireValidation('Audit reason must be at least 3 characters.');
+      return;
+    }
+    setBusy(true);
+    setRetireFormErr(null);
+    setRetireValidation('');
     setErr(null);
     try {
-      await api.updateAccount(account.id, value, headers);
+      await api.retireAccount(retireAccount.id, reason, headers);
+      setRetireAccount(null);
       await load();
     } catch (ex) {
-      setErr(ex);
+      setRetireFormErr(ex);
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -108,7 +174,7 @@ export default function Accounts() {
 
   return (
     <>
-      <PageTitle title="Accounts" sub="Environments in an org: prod, staging… (like AWS Accounts)" right={canAdmin && scope.orgId ? <Btn onClick={() => { setFormErr(null); setOpen(true); }}>+ New</Btn> : undefined} />
+      <PageTitle title="Accounts" sub="Isolated environments such as prod or staging" right={canAdmin && scope.orgId ? <Btn onClick={() => { setFormErr(null); setOpen(true); }}>+ New</Btn> : undefined} />
       <Err e={err} />
       <ScopeBar scope={scope} showAccount={false} />
       <div className="flex flex-wrap items-center gap-2">
@@ -133,9 +199,9 @@ export default function Accounts() {
                 <td className="py-2 pr-4">
                   {canAdmin && (
                     <>
-                      <button className="text-xs text-main-blue hover:underline mr-3" onClick={() => rename(a)}>Rename</button>
+                      <button type="button" className="text-xs text-main-blue hover:underline mr-3" onClick={() => openRename(a)}>Rename</button>
                       {(a.status || 'active') === 'active' ? (
-                        <button className="text-xs text-red-500 hover:underline" onClick={() => retire(a)}>Retire</button>
+                        <button type="button" className="text-xs text-red-500 hover:underline" onClick={() => openRetire(a)}>Retire</button>
                       ) : (
                         <button className="text-xs text-main-blue hover:underline" onClick={() => reactivate(a)}>Reactivate</button>
                       )}
@@ -150,6 +216,77 @@ export default function Accounts() {
         )}
       </Card>
       <Pager total={total} limit={limit} offset={offset} onChange={setOffset} loading={!loaded} />
+      {renameAccount && (
+        <Modal title="Rename account" onClose={closeRename}>
+          <form onSubmit={saveRename} noValidate>
+            {(renameValidation || renameFormErr) && (
+              <div id={`account-rename-${renameAccount.id}-error`} className="mb-3">
+                {renameValidation ? (
+                  <p role="alert" className="rounded-2xl bg-red-500/10 px-4 py-3 text-sm text-red-700">{renameValidation}</p>
+                ) : <Err e={renameFormErr} />}
+              </div>
+            )}
+            <Field label="Display name" desc={`Account slug: ${renameAccount.slug}`}>
+              <Input
+                value={renameValue}
+                onChange={(e) => { setRenameValue(e.target.value); setRenameValidation(''); setRenameFormErr(null); }}
+                required
+                minLength={2}
+                maxLength={200}
+                autoFocus
+                disabled={busy}
+                aria-invalid={renameValidation || renameFormErr ? true : undefined}
+                aria-describedby={renameValidation || renameFormErr ? `account-rename-${renameAccount.id}-error` : undefined}
+              />
+            </Field>
+            <div className="flex justify-end gap-2">
+              <Btn kind="secondary" onClick={closeRename} disabled={busy}>Cancel</Btn>
+              <Btn type="submit" loading={busy}>Save name</Btn>
+            </div>
+          </form>
+        </Modal>
+      )}
+      {retireAccount && (
+        <Modal title="Retire account" onClose={closeRetire}>
+          <form onSubmit={submitRetire} noValidate>
+            {(retireValidation || retireFormErr) && (
+              <div id={`account-retire-${retireAccount.id}-error`} className="mb-3">
+                {retireValidation ? (
+                  <p role="alert" className="rounded-2xl bg-red-500/10 px-4 py-3 text-sm text-red-700">{retireValidation}</p>
+                ) : <Err e={retireFormErr} />}
+              </div>
+            )}
+            <div className="mb-4 rounded-2xl bg-amber-50 p-3 text-sm text-main-text">
+              <p className="font-medium">What happens when you retire this account?</p>
+              <ul className="mt-1 list-disc pl-5 text-normal-text">
+                <li>Access to the account is blocked.</li>
+                <li>Existing data is retained.</li>
+                <li>All API keys and service accounts are revoked.</li>
+                <li>Reactivating the account does not restore revoked credentials.</li>
+              </ul>
+            </div>
+            <Field label="Audit reason (required)" desc="Recorded in the audit log. Enter at least 3 characters.">
+              <textarea
+                value={retireReason}
+                onChange={(e) => { setRetireReason(e.target.value); setRetireValidation(''); setRetireFormErr(null); }}
+                rows={3}
+                required
+                minLength={3}
+                maxLength={500}
+                autoFocus
+                disabled={busy}
+                aria-invalid={retireValidation || retireFormErr ? true : undefined}
+                aria-describedby={retireValidation || retireFormErr ? `account-retire-${retireAccount.id}-error` : undefined}
+                className="w-full px-3 py-2 rounded-2xl border border-slate-200 text-sm text-main-text outline-none focus:border-main-blue"
+              />
+            </Field>
+            <div className="flex justify-end gap-2">
+              <Btn kind="secondary" onClick={closeRetire} disabled={busy}>Cancel</Btn>
+              <Btn type="submit" kind="danger" loading={busy}>Retire account</Btn>
+            </div>
+          </form>
+        </Modal>
+      )}
       {open && (
         <Modal title="New account" onClose={() => { setOpen(false); setFormErr(null); }}>
           <form onSubmit={create}><Err e={formErr} />

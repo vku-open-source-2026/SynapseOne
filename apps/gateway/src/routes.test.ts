@@ -354,6 +354,11 @@ describe('per-route scope enforcement (#23)', () => {
     assert.equal(scopeAllows(['faststore:write'], '/v1/faststore/keys/a', 'POST'), true);
     assert.equal(scopeAllows(['base:read'], '/v1/faststore/keys/a', 'GET'), false);
     assert.equal(scopeAllows(['workflow:execute'], '/v1/workflows/w1/execute', 'POST'), true);
+    assert.equal(scopeAllows(['workflow:Execute'], '/v1/workflows/w1/execute', 'POST', { service: 'workflow', action: 'workflow:Execute' }), true);
+    assert.equal(scopeAllows(['inference:Invoke'], '/v1/inference/embed', 'POST', { service: 'inference', action: 'inference:Invoke' }), true);
+    assert.equal(scopeAllows(['ai:Invoke'], '/v1/ai/chat', 'POST', { service: 'ai', action: 'ai:Invoke' }), true);
+    assert.equal(scopeAllows(['search:*'], '/v1/search', 'POST', { service: 'base', action: 'base:Read' }), false);
+    assert.equal(scopeAllows(['ocs:*'], '/v1/ocs/buckets', 'GET', { service: 'storage' }), false);
     assert.equal(scopeAllows(['iam:write'], '/v1/orgs/o1/accounts', 'POST'), true);
     assert.equal(scopeAllows(['iam:read'], '/v1/orgs/o1/accounts', 'POST'), false);
     assert.equal(scopeAllows(['tunnel:write'], '/v1/tunnel/routes', 'DELETE', { service: 'tunnel', action: 'tunnel:Write' }), true);

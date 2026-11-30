@@ -73,8 +73,12 @@ export default function Quotas() {
               })}
             </Table>
             <p className="mt-3 text-xs text-normal-text">
-              Request windows are fixed: minute epoch buckets, five-hour epoch buckets and UTC calendar days. Usage is read from the current window without consuming quota; press Refresh to update. “Default” inherits the platform-wide limit; “override” is organization-specific. Storage bytes apply only to OCS.
+              <b>Default</b> uses the platform limit; <b>override</b> applies only to this organization.
             </p>
+            <details className="mt-1 text-xs text-normal-text">
+              <summary className="cursor-pointer text-main-blue">How quotas are measured</summary>
+              <p className="mt-1">Fixed minute, 5-hour and UTC day windows. Viewing usage does not consume quota. Storage bytes apply only to OCS.</p>
+            </details>
           </>
         ) : <Empty text="No organization quota data is available for this session." />}
       </Card>

@@ -12,7 +12,7 @@ import { vi } from '../locales/vi.js';
 import { SERVICE_ICONS } from './service-icons.js';
 
 const REQUIRED_SERVICES = [
-  'gateway', 'dns', 'tunnel', 'iam', 'workflow', 'runner', 'ai', 'inference', 'lds', 'base', 'search',
+  'gateway', 'dns', 'tunnel', 'iam', 'workflow', 'runner', 'inference', 'lds', 'base', 'search',
   'faststore', 'queue', 'stream', 'ocs', 'notifications', 'warehouse', 'lakehouse',
 ];
 
@@ -42,11 +42,20 @@ test('every service has a valid Console route, Docs target and active route matc
   }
 });
 
-test('service tray hides Gateway & Ops while Docs keeps the Gateway guide', () => {
+test('service tray hides Gateway & Ops and SynapseDNS while Docs keeps their guides', () => {
   assert.equal(SERVICE_TRAY_CATALOG.some((service) => service.id === 'gateway'), false);
-  assert.equal(SERVICE_TRAY_CATALOG.length, SERVICE_CATALOG.length - 1);
+  assert.equal(SERVICE_TRAY_CATALOG.some((service) => service.id === 'dns'), false);
+  assert.equal(SERVICE_TRAY_CATALOG.length, SERVICE_CATALOG.length - 2);
   assert.equal(SERVICE_CATALOG.some((service) => service.id === 'gateway'), true);
+  assert.equal(SERVICE_CATALOG.some((service) => service.id === 'dns'), true);
   assert.equal(DOC_TABS.some((tab) => tab.id === 'gateway'), true);
+  assert.equal(DOC_TABS.some((tab) => tab.id === 'dns'), true);
+});
+
+test('AI Assistant is not exposed as a Console service', () => {
+  assert.equal(SERVICE_CATALOG.some((service) => service.id === 'ai'), false);
+  assert.equal(SERVICE_TRAY_CATALOG.some((service) => service.id === 'ai'), false);
+  assert.equal(DOC_TABS.some((tab) => tab.id === 'ai'), false);
 });
 
 test('DNS and Tunnel sidebar links open tenant management pages, not API Docs', () => {

@@ -68,11 +68,15 @@ export default function Users() {
   const create = async (e) => {
     e.preventDefault();
     if (busy) return;
+    if (!scope.orgId || !email.trim()) {
+      setFormErr(new Error(!scope.orgId ? 'Pick an organization before inviting a user' : 'Enter an email address'));
+      return;
+    }
     setBusy(true);
     setFormErr(null);
     setErr(null);
     try {
-      const created = await api.createUser(scope.orgId, email, displayName || undefined, headers);
+      const created = await api.createUser(scope.orgId, email.trim(), displayName.trim() || undefined, headers);
       setOpen(false);
       setEmail('');
       setDisplayName('');
@@ -115,7 +119,7 @@ export default function Users() {
 
   return (
     <>
-      <PageTitle title="Users" sub="Shadow users federated from Authentik/Keycloak (email + OIDC sub)" right={canAdmin ? <Btn onClick={() => { setFormErr(null); setOpen(true); }}>+ New</Btn> : undefined} />
+      <PageTitle title="Users" sub="Members, roles, and account access" right={canAdmin ? <Btn onClick={() => { setFormErr(null); setOpen(true); }} disabled={!scope.orgId} title={!scope.orgId ? 'Pick an organization first' : ''}>+ New</Btn> : undefined} />
       <Err e={err} />
       <ScopeBar scope={scope} showAccount={false} />
       <div className="flex flex-wrap items-center gap-2">
@@ -180,12 +184,12 @@ export default function Users() {
         <Modal title="New user" onClose={() => { setOpen(false); setFormErr(null); }}>
           <form onSubmit={create}><Err e={formErr} />
             <Field label="Email">
-              <Input value={email} onChange={(e) => setEmail(e.target.value)} placeholder="a@acme.local" />
+              <Input type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="a@acme.local" required />
             </Field>
             <Field label="Display name (optional)">
               <Input value={displayName} onChange={(e) => setDisplayName(e.target.value)} placeholder="Alice" />
             </Field>
-            <Btn type="submit" loading={busy}>Create</Btn>
+            <Btn type="submit" loading={busy} disabled={!scope.orgId || !email.trim()}>Invite user</Btn>
           </form>
         </Modal>
       )}
@@ -202,6 +206,10 @@ function Row({ u, headers, onUnassign, tick, canAdmin, onChanged }) {
   const [unassigning, setUnassigning] = useState(null);
   const [secBusy, setSecBusy] = useState(null);
   const [secMsg, setSecMsg] = useState(null);
+  const [renameOpen, setRenameOpen] = useState(false);
+  const [renameValue, setRenameValue] = useState('');
+  const [renameFormErr, setRenameFormErr] = useState(null);
+  const [renameValidation, setRenameValidation] = useState('');
   // Policy count + assigned roles refetch on: mount, session/token change,
   // parent assign (tick), and local unassign (rtick). Live flags prevent
   // setState after unmount or user switch.
@@ -250,16 +258,43 @@ function Row({ u, headers, onUnassign, tick, canAdmin, onChanged }) {
     }
   };
 
-  const rename = async () => {
-    const value = window.prompt('Display name', u.display_name || '');
-    if (value === null) return;
+  const openRename = () => {
+    setRenameValue(u.display_name || '');
+    setRenameFormErr(null);
+    setRenameValidation('');
+    setSecMsg(null);
+    setRenameOpen(true);
+  };
+
+  const closeRename = () => {
+    if (secBusy) return;
+    setRenameOpen(false);
+    setRenameFormErr(null);
+    setRenameValidation('');
+  };
+
+  const saveRename = async (e) => {
+    e.preventDefault();
+    if (secBusy) return;
+    const value = renameValue.trim();
+    if (!value) {
+      setRenameValidation('Display name is required.');
+      return;
+    }
+    if (value.length < 2) {
+      setRenameValidation('Display name must be at least 2 characters.');
+      return;
+    }
     setSecBusy('rename');
     setSecMsg(null);
+    setRenameFormErr(null);
+    setRenameValidation('');
     try {
       await api.updateUser(u.id, value, headers);
+      setRenameOpen(false);
       if (onChanged) onChanged();
-    } catch (e) {
-      setSecMsg(e?.body?.message || e?.message || 'Request failed');
+    } catch (ex) {
+      setRenameFormErr(ex);
     } finally {
       setSecBusy(null);
     }
@@ -306,8 +341,8 @@ function Row({ u, headers, onUnassign, tick, canAdmin, onChanged }) {
               <p className="text-xs text-normal-text">No roles assigned</p>
             )}
             {canAdmin && <div className="mt-2 flex flex-wrap items-center gap-3 text-xs">
-              <button onClick={rename} disabled={!!secBusy} className="text-main-blue disabled:opacity-50">
-                {secBusy === 'rename' ? 'Saving…' : 'Rename'}
+              <button type="button" onClick={openRename} disabled={!!secBusy} className="text-main-blue disabled:opacity-50">
+                Rename
               </button>
               {mfa && <button onClick={() => security('mfa')} disabled={!!secBusy} className="text-main-blue disabled:opacity-50">
                 {secBusy === 'mfa' ? 'Resetting…' : 'Reset MFA'}
@@ -329,6 +364,36 @@ function Row({ u, headers, onUnassign, tick, canAdmin, onChanged }) {
             </div>}
           </td>
         </tr>
+      )}
+      {renameOpen && (
+        <Modal title="Rename user" onClose={closeRename}>
+          <form onSubmit={saveRename} noValidate>
+            {(renameValidation || renameFormErr) && (
+              <div id={`user-rename-${u.id}-error`} className="mb-3">
+                {renameValidation ? (
+                  <p role="alert" className="rounded-2xl bg-red-500/10 px-4 py-3 text-sm text-red-700">{renameValidation}</p>
+                ) : <Err e={renameFormErr} />}
+              </div>
+            )}
+            <Field label="Display name" desc={u.email}>
+              <Input
+                value={renameValue}
+                onChange={(e) => { setRenameValue(e.target.value); setRenameValidation(''); setRenameFormErr(null); }}
+                required
+                minLength={2}
+                maxLength={200}
+                autoFocus
+                disabled={secBusy === 'rename'}
+                aria-invalid={renameValidation || renameFormErr ? true : undefined}
+                aria-describedby={renameValidation || renameFormErr ? `user-rename-${u.id}-error` : undefined}
+              />
+            </Field>
+            <div className="flex justify-end gap-2">
+              <Btn kind="secondary" onClick={closeRename} disabled={!!secBusy}>Cancel</Btn>
+              <Btn type="submit" loading={secBusy === 'rename'}>Save name</Btn>
+            </div>
+          </form>
+        </Modal>
       )}
     </React.Fragment>
   );

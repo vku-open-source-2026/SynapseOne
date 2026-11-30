@@ -127,8 +127,12 @@ export default function AdminQuotas() {
         <Pager total={data.total} limit={LIMIT} offset={query.offset} onChange={(offset) => setQuery((current) => ({ ...current, offset }))} loading={!loaded} />
       </Card>
       <p className="mt-3 text-xs text-normal-text">
-        Request windows are fixed: minute epoch buckets, five-hour epoch buckets and UTC calendar days. Usage is read from the current window without consuming quota; press Refresh to update. Storage bytes apply only to OCS. To change an override, open the organization and use its Quotas tab.
+        Open an organization to change its quota override.
       </p>
+      <details className="mt-1 text-xs text-normal-text">
+        <summary className="cursor-pointer text-main-blue">How quotas are measured</summary>
+        <p className="mt-1">Fixed minute, 5-hour and UTC day windows. Viewing usage does not consume quota. Storage bytes apply only to OCS.</p>
+      </details>
     </>
   );
 }

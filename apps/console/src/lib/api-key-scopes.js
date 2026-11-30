@@ -1,6 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: 2026 VKU.VIC
 
+// Tenant permissions backed by the public gateway. Platform administration and
+// legacy `search:` / `ocs:` aliases are excluded because those routes are
+// enforced as `base:` and `storage:` respectively.
+export const TENANT_KEY_SCOPE_OPTIONS = [
+  '*', '*:read', '*:write',
+  'iam:read', 'iam:write', 'iam:*',
+  'base:read', 'base:write', 'base:*',
+  'lds:read', 'lds:write', 'lds:*',
+  'faststore:read', 'faststore:write', 'faststore:*',
+  'queue:read', 'queue:write', 'queue:*',
+  'stream:read', 'stream:write', 'stream:*',
+  'storage:read', 'storage:write', 'storage:*',
+  'warehouse:read', 'warehouse:write', 'warehouse:*',
+  'lakehouse:read', 'lakehouse:write', 'lakehouse:*',
+  'workflow:read', 'workflow:write', 'workflow:*', 'workflow:Execute',
+  'inference:read', 'inference:write', 'inference:*', 'inference:Invoke',
+  'ai:read', 'ai:write', 'ai:*', 'ai:Invoke',
+  'secrets:read', 'secrets:write', 'secrets:*',
+  'notifications:read', 'notifications:write', 'notifications:*',
+  'dns:read', 'dns:write', 'dns:*',
+  'tunnel:read', 'tunnel:write', 'tunnel:*',
+];
+
 export const TENANT_KEY_SCOPE_GROUP_LABELS = {
   '*': 'All tenant services',
   iam: 'Identity & access',
@@ -10,10 +33,10 @@ export const TENANT_KEY_SCOPE_GROUP_LABELS = {
   faststore: 'SynapseFaststore',
   queue: 'SynapseQueue',
   stream: 'SynapseStream',
-  storage: 'Storage',
+  storage: 'Object storage (OCS & legacy)',
   dns: 'SynapseDNS',
   tunnel: 'Synapse Tunnel',
-  ocs: 'SynapseOCS',
+  ocs: 'SynapseOCS buckets & objects',
   warehouse: 'SynapseWarehouse',
   lakehouse: 'SynapseLakehouse',
   workflow: 'Workflow',
@@ -35,6 +58,11 @@ export function normalizeTenantKeyScopes(scopes) {
     result.push(scope);
   }
   return result;
+}
+
+export function availableTenantKeyScopes(scopes) {
+  return normalizeTenantKeyScopes(scopes)
+    .filter((scope) => !scope.startsWith('search:') && !scope.startsWith('ocs:'));
 }
 
 export function groupTenantKeyScopes(scopes) {
@@ -72,6 +100,8 @@ export function tenantKeyScopeDescription(scope) {
   if (scope === '*:read') return 'Read access across tenant services';
   if (scope === '*:write') return 'Read and write access across tenant services';
   if (scope === 'workflow:Execute') return 'Execute workflows';
+  if (scope === 'base:query') return 'Query SynapseBase collections';
+  if (scope === 'base:vector-search') return 'Run SynapseBase vector search';
   if (scope === 'inference:Invoke') return 'Invoke inference';
   if (scope === 'ai:Invoke') return 'Invoke AI';
   const action = scope.split(':')[1];
