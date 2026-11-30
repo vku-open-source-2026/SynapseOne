@@ -225,6 +225,11 @@ export function resolveTenant(req: express.Request): string | null {
   return null;
 }
 
+function quotaTenantOf(req: express.Request, tenant: string): string {
+  const value = (req as any).quotaTenant;
+  return typeof value === 'string' && value ? value : tenant;
+}
+
 function verifyInternal(req: express.Request): boolean {
   const secret = process.env.SYNAPSEONE_INTERNAL_SECRET;
   if (!secret) return false;
@@ -308,7 +313,8 @@ export function createApp(backend: Backend = createBackend()): express.Express {
       const raw = req.headers[name] ?? req.headers[name.replace('x-synapseone-', 'x-synapsedx-')];
       return String(Array.isArray(raw) ? raw[0] : raw || '').trim();
     };
-    const quotaOrg = headerValue('x-synapseone-quota-org') || headerValue('x-synapseone-owner-org') || headerValue('x-synapseone-org');
+    const quotaOrgRaw = headerValue('x-synapseone-quota-org') || headerValue('x-synapseone-owner-org') || headerValue('x-synapseone-org');
+    const quotaOrg = /^[A-Za-z0-9_-]{1,64}$/.test(quotaOrgRaw) ? quotaOrgRaw : '';
     (req as any).tenant = tenant;
     (req as any).quotaTenant = quotaOrg ? `org:${quotaOrg}` : tenant;
     next();
@@ -341,7 +347,7 @@ export function createApp(backend: Backend = createBackend()): express.Express {
     }
     try {
       const existing = await backend.head(tenant, key);
-      const admission = await admitStorageWrite(backend, tenant, (req as any).quotaTenant || tenant, existing?.size || 0, body.length);
+      const admission = await admitStorageWrite(backend, tenant, quotaTenantOf(req, tenant), existing?.size || 0, body.length);
       try {
         const meta = await backend.put(tenant, key, body, contentType, actual);
         res.setHeader('ETag', `"${meta.etag}"`);
@@ -409,7 +415,7 @@ export function createApp(backend: Backend = createBackend()): express.Express {
     try {
       const existing = await backend.head(tenant, key);
       if (!existing) return res.status(404).json({ error: 'not_found' });
-      const quotaTenant = (req as any).quotaTenant || tenant;
+      const quotaTenant = quotaTenantOf(req, tenant);
       await releaseStorageWrite(backend, tenant, quotaTenant, existing.size);
       const ok = await backend.delete(tenant, key);
       if (!ok) {
@@ -506,7 +512,7 @@ export function createApp(backend: Backend = createBackend()): express.Express {
       const existing = await backend.head(tenant, String(key));
       let admission: StorageWriteAdmission;
       try {
-        admission = await admitStorageWrite(backend, tenant, (req as any).quotaTenant || tenant, existing?.size || 0, finalSize);
+        admission = await admitStorageWrite(backend, tenant, quotaTenantOf(req, tenant), existing?.size || 0, finalSize);
       } catch (e: any) {
         if (e?.code === 'quota_exceeded') {
           await backend.abortMultipart?.(tenant, uploadId, String(key)).catch(() => undefined);

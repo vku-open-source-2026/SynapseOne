@@ -146,7 +146,8 @@ function tenantOf(req: Request): string {
 }
 
 function quotaTenantOf(req: Request): string {
-  return String((req as any).quotaTenant || tenantOf(req));
+  const value = (req as any).quotaTenant;
+  return typeof value === 'string' && value ? value : tenantOf(req);
 }
 
 function internalKey(bucket: string, key: string): string {
