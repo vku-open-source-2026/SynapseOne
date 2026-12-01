@@ -9,6 +9,7 @@ import ReactDOM from 'react-dom/client';
 import { BrowserRouter } from 'react-router-dom';
 import App from './App.jsx';
 import { AuthProvider } from './lib/auth.jsx';
+import { clearChunkReloadFlag } from './lib/lazy.js';
 import './index.css';
 
 ReactDOM.createRoot(document.getElementById('root')).render(
@@ -23,6 +24,7 @@ ReactDOM.createRoot(document.getElementById('root')).render(
 
 // Fade out the boot splash (index.html) once React has mounted.
 requestAnimationFrame(() => {
+  clearChunkReloadFlag();
   const el = document.getElementById('boot-splash');
   if (!el) return;
   el.classList.add('done');
