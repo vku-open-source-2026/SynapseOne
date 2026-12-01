@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 VKU.VIC
-FROM node:20-alpine
+FROM node:25-alpine
 WORKDIR /app
 COPY apps/workflow-service/package.json apps/workflow-service/package-lock.json ./
 RUN npm ci
