@@ -7,7 +7,7 @@
 # The default command runs the control plane and public ingress together. The
 # same image can run the outbound-only connector with:
 #   docker run --rm synapseone/tunnel-service:<tag> node dist/connector.js
-FROM node:20-alpine
+FROM node:25-alpine
 WORKDIR /app
 COPY apps/tunnel-service/package.json apps/tunnel-service/package-lock.json ./
 RUN npm ci
