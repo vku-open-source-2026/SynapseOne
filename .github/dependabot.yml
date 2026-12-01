@@ -70,7 +70,12 @@ updates:
     labels: [enhancement]
 
   - package-ecosystem: docker
-    directory: /
+    # Dockerfiles live in each service/infra directory, not at the repo root.
+    # Globs keep every image on the update schedule without a false root
+    # "No Dockerfiles nor Kubernetes YAML found in /" error.
+    directories:
+      - "/apps/*"
+      - "/infra/*"
     schedule:
       interval: monthly
     open-pull-requests-limit: 3
