@@ -4,6 +4,7 @@ Thanks for considering contributing. synapseone follows standard open-source pra
 
 ## Ground rules
 - License: Apache-2.0. By contributing you agree your contribution is under the same license (see `LICENSE`).
+- New first-party source files must carry `SPDX-License-Identifier: Apache-2.0` and `SPDX-FileCopyrightText` headers. Generated files are covered by the build that creates them.
 - Be respectful — see `CODE_OF_CONDUCT.md`.
 - Security issues: **do not** open public issues — see `SECURITY.md`.
 
@@ -17,7 +18,7 @@ Thanks for considering contributing. synapseone follows standard open-source pra
    first-party images and rejects copyleft/unknown licenses except the two
    reviewed MPL-2.0 Python exceptions documented in `THIRD-PARTY.md`. Point
    `PYTHON` at a clean service venv; the host Python may include OS packages.
-5. Open PR against `main` with: what/why, how tested, docs updated if API changed.
+6. Open PR against `main` with: what/why, how tested, docs updated if API changed.
 
 ## Dev loop
 ```bash
