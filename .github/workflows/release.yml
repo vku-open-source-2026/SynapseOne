@@ -117,25 +117,29 @@ jobs:
           set -euo pipefail
           OWNER="$(echo "${OWNER}" | tr '[:upper:]' '[:lower:]')"
           SEMVER="${TAG#v}"
+          # Every service Dockerfile copies repo-root paths (apps/*, LICENSE,
+          # licenses), so build from the root and select the Dockerfile with -f.
           for pair in \
-            "gateway:apps/gateway" "iam:apps/iam-service" "workflow:apps/workflow-service" \
-            "ai:apps/ai-service" "lds:apps/lds-service" "base:apps/base-service" \
-            "faststore:apps/faststore-service" "queue:apps/queue-service" "stream:apps/stream-service" \
-            "warehouse:apps/warehouse-service" \
-            "lakehouse:apps/lakehouse-service" \
-            "inference:apps/inference-service" "ocs:apps/ocs-service" \
-            "notifications:apps/notifications-service" "console:apps/console" \
-            "dns:apps/dns-service" "tunnel:apps/tunnel-service" \
-            "postgres:infra/postgres" "edge:infra/prod"; do
+            "gateway:apps/gateway/Dockerfile" "iam:apps/iam-service/Dockerfile" \
+            "workflow:apps/workflow-service/Dockerfile" "ai:apps/ai-service/Dockerfile" \
+            "lds:apps/lds-service/Dockerfile" "base:apps/base-service/Dockerfile" \
+            "faststore:apps/faststore-service/Dockerfile" "queue:apps/queue-service/Dockerfile" \
+            "stream:apps/stream-service/Dockerfile" "warehouse:apps/warehouse-service/Dockerfile" \
+            "lakehouse:apps/lakehouse-service/Dockerfile" "inference:apps/inference-service/Dockerfile" \
+            "ocs:apps/ocs-service/Dockerfile" "notifications:apps/notifications-service/Dockerfile" \
+            "console:apps/console/Dockerfile" "dns:apps/dns-service/Dockerfile" \
+            "tunnel:apps/tunnel-service/Dockerfile" "postgres:infra/postgres/Dockerfile" \
+            "edge:infra/prod/Dockerfile"; do
             name="${pair%%:*}"
-            context="${pair##*:}"
+            dockerfile="${pair##*:}"
             docker buildx build --push --provenance=true --sbom=true \
               --build-arg SOURCE_COMMIT="${SHA}" \
+              -f "${dockerfile}" \
               -t "ghcr.io/${OWNER}/synapseone-${name}:${TAG}" \
               -t "ghcr.io/${OWNER}/synapseone-${name}:${SEMVER}" \
               -t "ghcr.io/${OWNER}/synapseone-${name}:sha-${SHA}" \
               -t "ghcr.io/${OWNER}/synapseone-${name}:latest" \
-              "${context}"
+              .
           done
           # Self-hosted workflow runner: shares the workflow engine source and
           # bakes the inference model stack that the loop just pushed. Pass the
@@ -143,6 +147,7 @@ jobs:
           # see a tag made in the host Docker daemon.
           docker buildx build --push --provenance=true --sbom=true \
             --build-arg "MODEL_STACK_IMAGE=ghcr.io/${OWNER}/synapseone-inference:${TAG}" \
+            --build-arg "SOURCE_COMMIT=${SHA}" \
             -f apps/workflow-runner/Dockerfile \
             -t "ghcr.io/${OWNER}/synapseone-workflow-runner:${TAG}" \
             -t "ghcr.io/${OWNER}/synapseone-workflow-runner:${SEMVER}" \
