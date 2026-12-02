@@ -35,10 +35,10 @@
 
 ### Demo
 
-![SynapseOne API key + Faststore flow](docs/demos/synapseone.gif)
+![SynapseOne Core PaaS, API key, Faststore KV, Workflows & Queue demo](docs/demos/synapseone.gif)
 
-Short screen recording with real clicks (English captions): Admin Console → create an `demo-video-*` API key (secret redacted) → Faststore Set Key with TTL → open the key and verify its value → key revoked and demo data deleted afterwards.
-Full-quality video: [synapseone.mp4](docs/demos/synapseone.mp4). Recorded 2026-11-30 against the live demo.
+Short screen recording with real clicks and English captions: Core PaaS Overview (`acme` scope) → create a scoped `demo-video-*` API key (secret modal cut out) → store real-time state in Faststore KV (`city:alert:danang-flood` with 300s TTL) and inspect the live JSON & TTL countdown → inspect Tier-1 Workflow Engine (`SynapseFlow`) & Job Queue (`SynapseQueue`). Demo key and KV data were verified via API and cleaned up afterwards.
+Full-quality video: [synapseone.mp4](docs/demos/synapseone.mp4) (poster: [synapseone-poster.png](docs/demos/synapseone-poster.png)). Recorded 2026-12-02 against the live demo.
 
 ## Key Capabilities
 
