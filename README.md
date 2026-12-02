@@ -35,10 +35,10 @@
 
 ### Demo
 
-![SynapseOne Core PaaS, API key, Faststore KV, Workflows & Queue demo](docs/demos/synapseone.gif)
+![SynapseOne Developer CLI and Python SDK live workbench demo](docs/demos/synapseone.gif)
 
-Short screen recording with real clicks and English captions: Core PaaS Overview (`acme` scope) → create a scoped `demo-video-*` API key (secret modal cut out) → store real-time state in Faststore KV (`city:alert:danang-flood` with 300s TTL) and inspect the live JSON & TTL countdown → inspect Tier-1 Workflow Engine (`SynapseFlow`) & Job Queue (`SynapseQueue`). Demo key and KV data were verified via API and cleaned up afterwards.
-Full-quality video: [synapseone.mp4](docs/demos/synapseone.mp4) (poster: [synapseone-poster.png](docs/demos/synapseone-poster.png)). Recorded 2026-12-02 against the live demo.
+Live developer workbench recording against `https://api.synapseone.space` (`acme` tenant) with English captions: inspect 13/13 Tier-1 service readiness (`synapseone health --ready`) and IAM context (`whoami`, `orgs`) → write & read Valkey Faststore TTL state (`sensor:dn-pump-01`) and list active workflows via CLI → author `danang_ingest_worker.py` using `synapseone-sdk` (`SynapseBase`, `Faststore`, `SynapseQueue`, and `SynapseFlow` templates) → execute the live Python worker and verify immutable `synapseone audit --limit 5` entries. All temporary demo collections, queues, and KV keys were cleaned up and verified (`404`) afterwards.
+Full-quality video: [synapseone.mp4](docs/demos/synapseone.mp4) (poster: [synapseone-poster.png](docs/demos/synapseone-poster.png)). Recorded 2026-12-02 against the live production gateway.
 
 ## Key Capabilities
 
