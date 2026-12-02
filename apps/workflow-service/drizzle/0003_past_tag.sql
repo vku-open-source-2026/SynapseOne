@@ -1,3 +1,5 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 VKU.VIC
 CREATE TABLE "synapseone_secret_versions" (
 	"id" text PRIMARY KEY NOT NULL,
 	"secret_id" text NOT NULL,

@@ -1,3 +1,5 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 VKU.VIC
 CREATE TABLE "synapseone_human_tasks" (
 	"id" text PRIMARY KEY NOT NULL,
 	"execution_id" text,

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 VKU.VIC
 #Requires -Version 5.1
 # synapseone e2e smoke cho Windows PowerShell
 param([string]$Base = $env:SYNAPSEONE_BASE_URL)

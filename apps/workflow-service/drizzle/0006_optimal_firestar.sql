@@ -1,3 +1,5 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 VKU.VIC
 CREATE TABLE "synapseone_inference_jobs" (
 	"id" text PRIMARY KEY NOT NULL,
 	"type" text DEFAULT 'chat' NOT NULL,

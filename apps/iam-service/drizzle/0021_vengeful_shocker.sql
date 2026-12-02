@@ -1,3 +1,5 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 VKU.VIC
 CREATE TABLE "oidc_login_states" (
 	"id" uuid PRIMARY KEY NOT NULL,
 	"org_slug" text NOT NULL,

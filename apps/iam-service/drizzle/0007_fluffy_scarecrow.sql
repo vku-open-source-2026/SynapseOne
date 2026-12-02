@@ -1,3 +1,5 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 VKU.VIC
 -- Platform administrators and cross-tenant audit index.
 -- Idempotent on databases that already applied 0005/0006 (the generated
 -- snapshot includes those tables; we keep the statements safe for both fresh

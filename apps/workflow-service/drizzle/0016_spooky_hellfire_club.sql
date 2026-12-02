@@ -1,3 +1,5 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 VKU.VIC
 CREATE TABLE "synapseone_workflow_reservations" (
 	"kind" text NOT NULL,
 	"reservation_key" text NOT NULL,

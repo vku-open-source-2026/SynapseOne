@@ -1,3 +1,5 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 VKU.VIC
 -- One-time platform step-up proofs (bound to a platform session + action).
 CREATE TABLE IF NOT EXISTS "platform_step_ups" (
 	"jti" uuid PRIMARY KEY NOT NULL,

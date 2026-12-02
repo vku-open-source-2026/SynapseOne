@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 VKU.VIC
 #Requires -Version 5.1
 # synapseone quickstart for Windows PowerShell (equivalent of examples/quickstart/demo.sh)
 param([string]$Base = "http://localhost:8080")

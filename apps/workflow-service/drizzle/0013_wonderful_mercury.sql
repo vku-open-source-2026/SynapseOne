@@ -1,3 +1,5 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 VKU.VIC
 CREATE TABLE IF NOT EXISTS "synapseone_workflow_cron_claims" (
 	"workflow_id" text PRIMARY KEY NOT NULL,
 	"slot_key" text NOT NULL,

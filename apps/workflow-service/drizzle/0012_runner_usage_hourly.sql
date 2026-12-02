@@ -1,3 +1,5 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 VKU.VIC
 CREATE TABLE IF NOT EXISTS "synapseone_runner_usage_hourly" (
   "instance_id" text NOT NULL,
   "runner_id" text NOT NULL,

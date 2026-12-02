@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 VKU.VIC
 .PHONY: help bootstrap build test test-rust lint license-check manifest-check compose-up compose-down compose-logs e2e sdk-check clean
 
 PYTHON ?= $(shell if [ -x apps/inference-service/.venv/bin/python ]; then echo apps/inference-service/.venv/bin/python; else echo python3; fi)

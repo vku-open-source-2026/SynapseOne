@@ -1,3 +1,5 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 VKU.VIC
 CREATE TABLE "synapseone_workflow_runner_instances" (
 	"id" text PRIMARY KEY NOT NULL,
 	"runner_id" text NOT NULL,

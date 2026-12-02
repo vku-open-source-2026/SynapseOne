@@ -1,3 +1,5 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 VKU.VIC
 CREATE TABLE IF NOT EXISTS "execution_delegations" (
 	"jti" uuid PRIMARY KEY NOT NULL,
 	"execution_id" text NOT NULL,

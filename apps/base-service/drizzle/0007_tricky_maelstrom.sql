@@ -1,3 +1,5 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: 2026 VKU.VIC
 CREATE TABLE "synapseone_base_outbox" (
 	"event_id" text PRIMARY KEY NOT NULL,
 	"org_id" text,
