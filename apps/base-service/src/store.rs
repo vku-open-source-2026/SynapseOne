@@ -156,6 +156,7 @@ pub struct MemoryState {
     pub collections: HashMap<String, StoredCollection>,
     pub documents: HashMap<(String, String), StoredDocument>,
     pub outbox: Vec<MemoryOutbox>,
+    pub protected_audit: Vec<Value>,
     pub search: HashMap<String, StoredSearchRecord>,
     pub graph_nodes: HashMap<(String, String), GraphNode>,
     pub graph_edges: HashMap<(String, String), GraphEdge>,
@@ -335,6 +336,23 @@ CREATE TABLE IF NOT EXISTS "synapseone_base_outbox" (
 );
 CREATE INDEX IF NOT EXISTS "idx_base_outbox_unpublished" ON "synapseone_base_outbox" USING btree ("published_at","occurred_at");
 CREATE INDEX IF NOT EXISTS "idx_base_outbox_collection" ON "synapseone_base_outbox" USING btree ("collection_id","occurred_at");
+CREATE TABLE IF NOT EXISTS "synapseone_base_protected_audit" (
+  "audit_id" text PRIMARY KEY NOT NULL,
+  "org_id" text,
+  "account_id" text,
+  "collection_id" text NOT NULL,
+  "document_id" text NOT NULL,
+  "operation_id" text NOT NULL,
+  "request_fingerprint" text NOT NULL,
+  "previous_version" integer NOT NULL,
+  "record_version" integer NOT NULL,
+  "occurred_at" timestamp with time zone DEFAULT now() NOT NULL,
+  "envelope" jsonb NOT NULL,
+  "before_state" jsonb,
+  "after_state" jsonb,
+  CONSTRAINT "uq_base_protected_audit_operation" UNIQUE ("collection_id","operation_id")
+);
+CREATE INDEX IF NOT EXISTS "idx_base_protected_audit_document" ON "synapseone_base_protected_audit" USING btree ("collection_id","document_id","occurred_at");
 "#;
 
 fn hex(bytes: &[u8]) -> String {
@@ -1635,7 +1653,7 @@ impl Store {
                 enqueue_outbox_tx(&mut transaction, collection_id, &document, "create", None)
                     .await?;
                 if let Some(audit) = options.audit.as_ref() {
-                    enqueue_audit_tx(&mut transaction, collection_id, &document, 0, audit).await?;
+                    enqueue_audit_tx(&mut transaction, collection_id, &document, 0, None, &document.data, audit).await?;
                 }
                 transaction
                     .commit()
@@ -1675,7 +1693,7 @@ impl Store {
             let document = document_from_row(&row)?;
             enqueue_outbox_tx(&mut transaction, collection_id, &document, "update", None).await?;
             if let Some(audit) = options.audit.as_ref() {
-                enqueue_audit_tx(&mut transaction, collection_id, &document, previous.version, audit).await?;
+                enqueue_audit_tx(&mut transaction, collection_id, &document, previous.version, Some(&previous.data), &document.data, audit).await?;
             }
             transaction
                 .commit()
@@ -1709,7 +1727,7 @@ impl Store {
             memory.documents.insert(key, document.clone());
             enqueue_outbox_mem(&mut memory, collection_id, &document, "create", None);
             if let Some(audit) = options.audit.as_ref() {
-                enqueue_audit_mem(&mut memory, collection_id, &document, 0, audit);
+                enqueue_audit_mem(&mut memory, collection_id, &document, 0, None, &document.data, audit)?;
             }
             return Ok(SetDocumentResult {
                 doc: document,
@@ -1739,7 +1757,7 @@ impl Store {
         memory.documents.insert(key, document.clone());
         enqueue_outbox_mem(&mut memory, collection_id, &document, "update", None);
         if let Some(audit) = options.audit.as_ref() {
-            enqueue_audit_mem(&mut memory, collection_id, &document, current.version, audit);
+            enqueue_audit_mem(&mut memory, collection_id, &document, current.version, Some(&current.data), &document.data, audit)?;
         }
         Ok(SetDocumentResult {
             doc: document,
@@ -2874,47 +2892,105 @@ fn outbox_payload(
     Value::Object(payload)
 }
 
-fn audit_payload(collection: Option<&StoredCollection>, document: &StoredDocument, previous_version: i32, audit: &Value) -> Value {
-    let mut payload = Map::new();
-    payload.insert("event_id".into(), Value::String(crate::util::random_id()));
-    payload.insert("schema_version".into(), json!(1));
-    payload.insert("source".into(), Value::String("synapsebase".into()));
-    payload.insert("operation".into(), Value::String("protected_audit".into()));
-    payload.insert("collection_id".into(), Value::String(document.collection_id.clone()));
-    payload.insert("document_id".into(), Value::String(document.id.clone()));
-    payload.insert("organization_id".into(), collection.and_then(|value| value.org_id.clone()).map(Value::String).unwrap_or(Value::Null));
-    payload.insert("account_id".into(), collection.and_then(|value| value.account_id.clone()).map(Value::String).unwrap_or(Value::Null));
-    payload.insert("previous_version".into(), json!(previous_version));
-    payload.insert("record_version".into(), json!(document.version));
-    payload.insert("occurred_at".into(), Value::String(now_iso()));
-    payload.insert("audit".into(), audit.clone());
-    Value::Object(payload)
+fn validate_protected_audit(audit: &Value) -> Result<Map<String, Value>, StoreError> {
+    let object = audit.as_object().ok_or_else(|| StoreError::invalid("protected audit must be an object"))?;
+    for key in ["operation_id", "request_fingerprint", "actor", "organization_id", "product", "action", "correlation_id"] {
+        let value = object.get(key).and_then(Value::as_str).unwrap_or("");
+        if value.trim().is_empty() {
+            return Err(StoreError::invalid(format!("protected audit requires non-empty {key}")));
+        }
+    }
+    let schema = object.get("schema_version").and_then(Value::as_i64).unwrap_or(1);
+    if schema != 1 {
+        return Err(StoreError::invalid("unsupported protected audit schema_version"));
+    }
+    if serde_json::to_vec(audit).map(|bytes| bytes.len()).unwrap_or(usize::MAX) > 65_536 {
+        return Err(StoreError::invalid("protected audit envelope exceeds 64 KiB"));
+    }
+    Ok(object.clone())
 }
-fn enqueue_audit_mem(memory: &mut MemoryState, collection_id: &str, document: &StoredDocument, previous_version: i32, audit: &Value) {
+
+fn protected_audit_record(
+    collection: Option<&StoredCollection>,
+    document: &StoredDocument,
+    previous_version: i32,
+    before: Option<&Value>,
+    after: &Value,
+    audit: &Value,
+) -> Result<Value, StoreError> {
+    let envelope = validate_protected_audit(audit)?;
+    let operation_id = envelope.get("operation_id").and_then(Value::as_str).unwrap_or_default();
+    let fingerprint = envelope.get("request_fingerprint").and_then(Value::as_str).unwrap_or_default();
+    Ok(json!({
+        "audit_id": crate::util::random_id(),
+        "org_id": collection.and_then(|value| value.org_id.clone()),
+        "account_id": collection.and_then(|value| value.account_id.clone()),
+        "collection_id": document.collection_id,
+        "document_id": document.id,
+        "operation_id": operation_id,
+        "request_fingerprint": fingerprint,
+        "previous_version": previous_version,
+        "record_version": document.version,
+        "occurred_at": now_iso(),
+        "envelope": Value::Object(envelope),
+        "before_state": before.cloned(),
+        "after_state": after.clone(),
+    }))
+}
+
+fn enqueue_audit_mem(memory: &mut MemoryState, collection_id: &str, document: &StoredDocument, previous_version: i32, before: Option<&Value>, after: &Value, audit: &Value) -> Result<(), StoreError> {
     let collection = memory.collections.get(collection_id).cloned();
-    let payload = audit_payload(collection.as_ref(), document, previous_version, audit);
-    let event_id = payload.get("event_id").and_then(Value::as_str).unwrap_or_default().to_string();
-    memory.outbox.push(MemoryOutbox { event_id, payload, published_at: None, attempts: 0, next_attempt_at: now_iso(), last_attempt_at: None, dead_lettered_at: None, last_error: None });
-}
-async fn enqueue_audit_tx(transaction: &mut sqlx::Transaction<'_, Postgres>, collection_id: &str, document: &StoredDocument, previous_version: i32, audit: &Value) -> Result<(), StoreError> {
-    let collection_row = sqlx::query("SELECT c.id, c.database_id, c.name, c.description, c.mapping, c.org_id, c.account_id, c.created_by, c.created_at, c.updated_at, d.name AS database_name FROM synapseone_base_collections c JOIN synapseone_base_databases d ON d.id = c.database_id WHERE c.id = $1 LIMIT 1")
-        .bind(collection_id).fetch_optional(&mut **transaction).await.map_err(|error| StoreError::invalid(error.to_string()))?;
-    let collection = collection_row.as_ref().map(collection_from_row).transpose()?;
-    let payload = audit_payload(collection.as_ref(), document, previous_version, audit);
-    sqlx::query(r#"INSERT INTO synapseone_base_outbox (event_id, org_id, account_id, collection_id, collection_name, document_id, operation, version, occurred_at, payload) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb)"#)
-        .bind(payload.get("event_id").and_then(Value::as_str))
-        .bind(payload.get("organization_id").and_then(Value::as_str))
-        .bind(payload.get("account_id").and_then(Value::as_str))
-        .bind(collection_id)
-        .bind(collection.as_ref().map(|value| value.name.clone()).unwrap_or_default())
-        .bind(&document.id)
-        .bind("protected_audit")
-        .bind(document.version)
-        .bind(Utc::now())
-        .bind(&payload)
-        .execute(&mut **transaction).await.map_err(|error| StoreError::invalid(error.to_string()))?;
+    let record = protected_audit_record(collection.as_ref(), document, previous_version, before, after, audit)?;
+    memory.protected_audit.push(record);
     Ok(())
 }
+
+async fn enqueue_audit_tx(
+    transaction: &mut sqlx::Transaction<'_, Postgres>,
+    collection_id: &str,
+    document: &StoredDocument,
+    previous_version: i32,
+    before: Option<&Value>,
+    after: &Value,
+    audit: &Value,
+) -> Result<(), StoreError> {
+    let collection_row = sqlx::query(
+        "SELECT c.id, c.database_id, c.name, c.description, c.mapping, c.org_id, c.account_id, c.created_by, c.created_at, c.updated_at, d.name AS database_name FROM synapseone_base_collections c JOIN synapseone_base_databases d ON d.id = c.database_id WHERE c.id = $1 LIMIT 1",
+    )
+    .bind(collection_id).fetch_optional(&mut **transaction).await.map_err(|error| StoreError::invalid(error.to_string()))?;
+    let collection = collection_row.as_ref().map(collection_from_row).transpose()?;
+    let record = protected_audit_record(collection.as_ref(), document, previous_version, before, after, audit)?;
+    sqlx::query(
+        r#"INSERT INTO synapseone_base_protected_audit
+             (audit_id, org_id, account_id, collection_id, document_id,
+              operation_id, request_fingerprint, previous_version, record_version,
+              occurred_at, envelope, before_state, after_state)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::timestamptz,$11::jsonb,$12::jsonb,$13::jsonb)"#,
+    )
+    .bind(record.get("audit_id").and_then(Value::as_str))
+    .bind(record.get("org_id").and_then(Value::as_str))
+    .bind(record.get("account_id").and_then(Value::as_str))
+    .bind(record.get("collection_id").and_then(Value::as_str))
+    .bind(record.get("document_id").and_then(Value::as_str))
+    .bind(record.get("operation_id").and_then(Value::as_str))
+    .bind(record.get("request_fingerprint").and_then(Value::as_str))
+    .bind(previous_version)
+    .bind(document.version)
+    .bind(Utc::now())
+    .bind(record.get("envelope").cloned().unwrap_or(Value::Null))
+    .bind(record.get("before_state").cloned().unwrap_or(Value::Null))
+    .bind(record.get("after_state").cloned().unwrap_or(Value::Null))
+    .execute(&mut **transaction).await
+    .map_err(|error| {
+        if error.as_database_error().map(|value| value.is_unique_violation()).unwrap_or(false) {
+            StoreError::conflict("protected operation_id already committed")
+        } else {
+            StoreError::invalid(error.to_string())
+        }
+    })?;
+    Ok(())
+}
+
 fn enqueue_outbox_mem(
     memory: &mut MemoryState,
     collection_id: &str,
@@ -3047,7 +3123,9 @@ mod protected_audit_tests {
             "product": "sos",
             "action": "resource.reserve",
             "reason": "test",
-            "correlation_id": "corr-1"
+            "correlation_id": "corr-1",
+            "request_fingerprint": "sha256:synthetic",
+            "schema_version": 1
         });
         let result = store
             .set_document(
@@ -3064,16 +3142,14 @@ mod protected_audit_tests {
             .expect("protected mutation");
         assert!(result.created);
         let memory = store.memory().await.expect("memory state");
-        let audits: Vec<&MemoryOutbox> = memory
-            .outbox
-            .iter()
-            .filter(|event| event.payload.get("operation").and_then(Value::as_str) == Some("protected_audit"))
-            .collect();
-        assert_eq!(audits.len(), 1);
-        assert_eq!(audits[0].payload["document_id"], "resource-1");
-        assert_eq!(audits[0].payload["previous_version"], 0);
-        assert_eq!(audits[0].payload["record_version"], 1);
-        assert_eq!(audits[0].payload["audit"]["operation_id"], "operation-1");
+        assert_eq!(memory.protected_audit.len(), 1);
+        let audit = &memory.protected_audit[0];
+        assert_eq!(audit["document_id"], "resource-1");
+        assert_eq!(audit["previous_version"], 0);
+        assert_eq!(audit["record_version"], 1);
+        assert_eq!(audit["envelope"]["operation_id"], "operation-1");
+        assert_eq!(audit["after_state"]["status"], "reserved");
+        assert!(memory.outbox.iter().all(|event| event.payload.get("operation").and_then(Value::as_str) != Some("protected_audit")));
     }
 
     #[tokio::test]
@@ -3095,7 +3171,7 @@ mod protected_audit_tests {
         store.set_document("collection-1", "resource-1", json!({"status":"available"}), SetDocumentOptions::default()).await.unwrap();
         let before = {
             let memory = store.memory().await.unwrap();
-            memory.outbox.len()
+            memory.protected_audit.len()
         };
         let error = store.set_document(
             "collection-1", "resource-1", json!({"status":"reserved"}),
@@ -3103,6 +3179,6 @@ mod protected_audit_tests {
         ).await.unwrap_err();
         assert!(matches!(error.code, StoreErrorCode::VersionConflict));
         let memory = store.memory().await.unwrap();
-        assert_eq!(memory.outbox.len(), before, "no audit row may commit for a rejected mutation");
+        assert_eq!(memory.protected_audit.len(), before, "no audit row may commit for a rejected mutation");
     }
 }
