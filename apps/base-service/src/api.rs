@@ -1873,7 +1873,7 @@ async fn put_document(
             &collection.id,
             &id,
             data,
-            SetDocumentOptions { merge, if_version },
+            SetDocumentOptions { merge, if_version, audit: None },
         )
         .await
         .map_err(store_error)?;
@@ -1993,6 +1993,7 @@ async fn patch_document(
             SetDocumentOptions {
                 merge: false,
                 if_version: Some(current.version),
+                audit: None,
             },
         )
         .await
@@ -2367,6 +2368,7 @@ async fn batch_documents(
                             SetDocumentOptions {
                                 merge: op_name == "update",
                                 if_version: None,
+                                audit: None,
                             },
                         )
                         .await
