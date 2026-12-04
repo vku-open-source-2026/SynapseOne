@@ -1904,6 +1904,72 @@ fn valid_unset_path(path: &str) -> bool {
             .any(|segment| matches!(segment, "__proto__" | "prototype" | "constructor"))
 }
 
+async fn put_protected_document(
+    State(state): State<AppState>,
+    Path(path): Path<Params>,
+    Query(params): Query<Params>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Response, ApiError> {
+    let database = requested_database(&path, &params)?;
+    let collection_name = path_param(&path, "collection")?;
+    let collection = load_collection(&state, &headers, &params, &collection_name, database.as_deref()).await?;
+    let id = path_param(&path, "id")?;
+    let id = clean_doc_id(Some(&Value::String(id))).ok_or_else(|| ApiError::code(StatusCode::BAD_REQUEST, "invalid_document_id"))?;
+    let caller = resolve_caller(&headers);
+    let principal = match &caller {
+        Caller::Principal(value) => value.clone(),
+        _ => return Err(ApiError::auth_required()),
+    };
+    let body = parse_body(body)?;
+    let data = parse_data_body(&body, Some(&collection.mapping), false, state.config.max_document_bytes).map_err(mapping_api_error)?;
+    let product = header(&headers, "x-synapseone-product");
+    if product.is_empty() || product.chars().count() > 64 {
+        return Err(ApiError::code(StatusCode::BAD_REQUEST, "product_scope_required"));
+    }
+    let operation_id = body.get("operation_id").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let fingerprint = body.get("request_fingerprint").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let action = body.get("audit_action").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    if operation_id.is_empty() || operation_id.len() > 200 || fingerprint.is_empty() || fingerprint.len() > 200 || action.is_empty() || action.len() > 120 {
+        return Err(ApiError::code(StatusCode::BAD_REQUEST, "protected_envelope_required"));
+    }
+    if collection.org_id.is_some() && principal.org.is_some() && collection.org_id != principal.org {
+        return Err(ApiError::not_found(format!("collection '{collection_name}' not found")));
+    }
+    let if_version = etag_version(&headers, &body)?.ok_or_else(|| ApiError::code(StatusCode::PRECONDITION_REQUIRED, "protected_version_required"))?;
+    let correlation = header(&headers, "x-correlation-id");
+    let correlation = if correlation.is_empty() { body.get("correlation_id").and_then(Value::as_str).unwrap_or(&operation_id).to_string() } else { correlation };
+    let reason = body.get("reason").cloned().unwrap_or(Value::Null);
+    let audit = json!({
+        "schema_version": 1,
+        "operation_id": operation_id,
+        "request_fingerprint": fingerprint,
+        "actor": principal.sub,
+        "organization_id": collection.org_id.clone().or(principal.org.clone()),
+        "product": product,
+        "action": action,
+        "correlation_id": correlation,
+        "reason": reason,
+        "product_metadata": body.get("product_metadata").cloned().unwrap_or(Value::Null),
+    });
+    let result = state.store.set_document(
+        &collection.id,
+        &id,
+        data,
+        SetDocumentOptions { merge: false, if_version: Some(if_version), audit: Some(audit.clone()) },
+    ).await.map_err(store_error)?;
+    if let Err(error) = crate::search::upsert_document_index(&state.store, &state.config, &collection, &result.doc).await {
+        tracing::warn!("[base][search] protected document index upsert failed: {error}");
+    }
+    state.cache.delete_document(&headers, &collection.id, &id).await;
+    Ok(json_response(StatusCode::OK, json!({
+        "id": result.doc.id,
+        "version": result.doc.version,
+        "created": result.created,
+        "audit": { "operation_id": audit["operation_id"], "committed": true },
+    })))
+}
+
 async fn patch_document(
     State(state): State<AppState>,
     Path(path): Path<Params>,
@@ -3609,6 +3675,10 @@ fn collection_routes() -> Router<AppState> {
         .route(
             "/collections/{collection}/documents:batch",
             post(batch_documents),
+        )
+        .route(
+            "/collections/{collection}/documents/{id}/protected",
+            axum::routing::put(put_protected_document),
         )
         .route(
             "/collections/{collection}/documents/{id}",
