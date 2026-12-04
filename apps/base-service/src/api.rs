@@ -557,6 +557,9 @@ fn to_api_collection(collection: &StoredCollection) -> Value {
         out.insert("description".into(), Value::String(description.clone()));
     }
     out.insert("mapping".into(), collection.mapping.to_value());
+    if collection.protected {
+        out.insert("protected".into(), Value::Bool(true));
+    }
     if let Some(org_id) = &collection.org_id {
         out.insert("orgId".into(), Value::String(org_id.clone()));
     }
@@ -618,7 +621,12 @@ fn store_error(error: StoreError) -> ApiError {
             ApiError::new(StatusCode::CONFLICT, "version_conflict", error.message)
         }
         StoreErrorCode::Conflict => {
-            ApiError::new(StatusCode::CONFLICT, "document_exists", error.message)
+            let code = if error.message == "protected_mutation_required" {
+                "protected_mutation_required"
+            } else {
+                "document_exists"
+            };
+            ApiError::new(StatusCode::CONFLICT, code, error.message)
         }
         StoreErrorCode::NotFound => ApiError::not_found(error.message),
         StoreErrorCode::Invalid => ApiError::from(crate::error::InternalError(error.message)),
@@ -1517,6 +1525,17 @@ async fn create_collection(
                 )
             })?
     };
+    let protected = match object.get("protected") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_protected",
+                "protected must be a boolean",
+            ))
+        }
+    };
     let collection = state
         .store
         .create_collection(CreateCollectionInput {
@@ -1525,6 +1544,7 @@ async fn create_collection(
             name,
             description,
             mapping,
+            protected,
             org_id: database.org_id,
             account_id: database.account_id,
             created_by: principal.map(|principal| principal.sub.clone()),
@@ -1629,7 +1649,21 @@ async fn patch_collection(
     if let Some(value) = object.get("mapping") {
         patch.mapping = Some(normalize_mapping(Some(value)).map_err(invalid_mapping_error)?);
     }
-    if patch.name.is_none() && patch.description.is_none() && patch.mapping.is_none() {
+    if let Some(value) = object.get("protected") {
+        let protected = value.as_bool().ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_protected",
+                "protected must be a boolean",
+            )
+        })?;
+        patch.protected = Some(protected);
+    }
+    if patch.name.is_none()
+        && patch.description.is_none()
+        && patch.mapping.is_none()
+        && patch.protected.is_none()
+    {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "invalid_body",
@@ -2258,6 +2292,9 @@ async fn delete_document(
         .map_err(|error| match error.code {
             StoreErrorCode::VersionConflict => {
                 ApiError::new(StatusCode::CONFLICT, "version_conflict", error.message)
+            }
+            StoreErrorCode::Conflict if error.message == "protected_mutation_required" => {
+                ApiError::new(StatusCode::CONFLICT, "protected_mutation_required", error.message)
             }
             StoreErrorCode::NotFound => ApiError::not_found(error.message),
             _ => ApiError::from(crate::error::InternalError(error.message)),

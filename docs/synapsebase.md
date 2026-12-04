@@ -369,6 +369,11 @@ The server constructs the trusted actor, service actor, organization and target
 from verified gateway headers. Only a service credential may assert
 `x-synapseone-actor` / `x-synapseone-org` on behalf of a product user.
 
+A collection can be marked `"protected": true` on create/patch. Ordinary
+`PUT`/`PATCH`/`DELETE`/`increment`/batch mutations on that collection then fail
+with `409 protected_mutation_required`; callers must use the protected endpoint.
+Existing unprotected collections keep their original behaviour.
+
 Semantics:
 
 - `If-Match` (or `ifVersion`) is mandatory. Version `0` is create-only.

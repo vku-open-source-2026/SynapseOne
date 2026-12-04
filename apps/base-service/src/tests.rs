@@ -2296,6 +2296,7 @@ async fn large_collections_are_scanned_in_batches() {
             name: "bulk".into(),
             description: None,
             mapping: Default::default(),
+            protected: false,
             org_id: Some("bulk-org".into()),
             account_id: None,
             created_by: None,
@@ -4376,4 +4377,61 @@ async fn protected_http_machine_caller_can_assert_a_verified_delegated_actor() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["items"][0]["envelope"]["actor"], "human-operator-1");
     assert_eq!(body["items"][0]["envelope"]["service_actor"], "apikey:acct-1");
+}
+
+#[tokio::test]
+async fn protected_collections_reject_ordinary_mutations_but_accept_protected_writes() {
+    let app = build_app(test_state().await);
+    let headers = user_headers("org-a", "user-1");
+    let collection = create_collection(
+        &app,
+        &headers,
+        json!({"name": "locked_docs", "protected": true}),
+    )
+    .await;
+    assert_eq!(collection["protected"], true);
+    let name = collection["name"].as_str().unwrap();
+
+    let (status, _, body) = call(
+        &app,
+        "PUT",
+        &format!("/v1/base/collections/{name}/documents/locked-1"),
+        &headers,
+        Some(json!({"data": {"status": "available"}, "ifVersion": 0})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "protected_mutation_required", "{body}");
+
+    let protected = with_header(
+        headers.clone(),
+        "x-synapseone-product",
+        "synapsecitysos",
+    );
+    let (status, _, body) = call(
+        &app,
+        "PUT",
+        &format!("/v1/base/collections/{name}/documents/locked-1/protected"),
+        &protected,
+        Some(json!({
+            "data": {"status": "available"},
+            "ifVersion": 0,
+            "operation_id": "locked-op-1",
+            "request_fingerprint": "sha256:locked-1",
+            "audit_action": "resource.create"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, _, body) = call(
+        &app,
+        "DELETE",
+        &format!("/v1/base/collections/{name}/documents/locked-1"),
+        &headers,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "protected_mutation_required");
 }

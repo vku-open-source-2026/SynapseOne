@@ -40,6 +40,9 @@ pub struct StoredCollection {
     pub name: String,
     pub description: Option<String>,
     pub mapping: BaseMapping,
+    /// Ordinary mutations are rejected on this collection; callers must use
+    /// the protected mutation contract.
+    pub protected: bool,
     pub org_id: Option<String>,
     pub account_id: Option<String>,
     pub created_by: Option<String>,
@@ -209,6 +212,7 @@ pub struct CreateCollectionInput {
     pub name: String,
     pub description: Option<String>,
     pub mapping: BaseMapping,
+    pub protected: bool,
     pub org_id: Option<String>,
     pub account_id: Option<String>,
     pub created_by: Option<String>,
@@ -219,6 +223,7 @@ pub struct CollectionPatch {
     pub name: Option<String>,
     pub description: Option<Option<String>>,
     pub mapping: Option<BaseMapping>,
+    pub protected: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -329,6 +334,10 @@ pub(crate) const MIGRATIONS: &[(i64, &str)] = &[
     (
         1_799_000_000_001,
         include_str!("../drizzle/0012_protected_audit_hash_chain.sql"),
+    ),
+    (
+        1_799_000_000_002,
+        include_str!("../drizzle/0013_protected_collections.sql"),
     ),
 ];
 
@@ -1039,16 +1048,17 @@ impl Store {
         if let Some(pool) = self.pool() {
             let row = sqlx::query(
                 r#"INSERT INTO synapseone_base_collections
-                     (id, database_id, name, description, mapping, org_id, account_id, created_by)
-                   VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7,$8)
+                     (id, database_id, name, description, mapping, protected, org_id, account_id, created_by)
+                   VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7,$8,$9)
                    ON CONFLICT DO NOTHING
-                   RETURNING id, database_id, name, description, mapping, org_id, account_id, created_by, created_at, updated_at"#,
+                   RETURNING id, database_id, name, description, mapping, protected, org_id, account_id, created_by, created_at, updated_at"#,
             )
             .bind(&id)
             .bind(&input.database_id)
             .bind(&input.name)
             .bind(&input.description)
             .bind(input.mapping.to_value())
+            .bind(input.protected)
             .bind(&input.org_id)
             .bind(&input.account_id)
             .bind(&input.created_by)
@@ -1095,6 +1105,7 @@ impl Store {
             name: input.name,
             description: input.description,
             mapping: input.mapping,
+            protected: input.protected,
             org_id: input.org_id,
             account_id: input.account_id,
             created_by: input.created_by,
@@ -1119,7 +1130,7 @@ impl Store {
         };
         if let Some(pool) = self.pool() {
             let row = sqlx::query(
-                r#"SELECT c.id, c.database_id, c.name, c.description, c.mapping, c.org_id,
+                r#"SELECT c.id, c.database_id, c.name, c.description, c.mapping, c.protected, c.org_id,
                           c.account_id, c.created_by, c.created_at, c.updated_at,
                           d.name AS database_name
                    FROM synapseone_base_collections c
@@ -1145,7 +1156,7 @@ impl Store {
     pub async fn get_collection(&self, id: &str) -> Result<Option<StoredCollection>, StoreError> {
         if let Some(pool) = self.pool() {
             let row = sqlx::query(
-                r#"SELECT c.id, c.database_id, c.name, c.description, c.mapping, c.org_id,
+                r#"SELECT c.id, c.database_id, c.name, c.description, c.mapping, c.protected, c.org_id,
                           c.account_id, c.created_by, c.created_at, c.updated_at,
                           d.name AS database_name
                    FROM synapseone_base_collections c
@@ -1162,10 +1173,26 @@ impl Store {
         Ok(memory.collections.get(id).cloned())
     }
 
+    /// Whether this collection requires the protected mutation contract.
+    pub async fn collection_requires_protection(&self, id: &str) -> Result<bool, StoreError> {
+        if let Some(pool) = self.pool() {
+            let value: Option<bool> = sqlx::query_scalar(
+                "SELECT COALESCE(protected, false) FROM synapseone_base_collections WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|error| StoreError::invalid(error.to_string()))?;
+            return Ok(value.unwrap_or(false));
+        }
+        let memory = self.memory().await.expect("memory store");
+        Ok(memory.collections.get(id).map(|value| value.protected).unwrap_or(false))
+    }
+
     pub async fn list_collections(&self) -> Result<Vec<StoredCollection>, StoreError> {
         if let Some(pool) = self.pool() {
             let rows = sqlx::query(
-                r#"SELECT c.id, c.database_id, c.name, c.description, c.mapping, c.org_id,
+                r#"SELECT c.id, c.database_id, c.name, c.description, c.mapping, c.protected, c.org_id,
                           c.account_id, c.created_by, c.created_at, c.updated_at,
                           d.name AS database_name
                    FROM synapseone_base_collections c
@@ -1201,9 +1228,10 @@ impl Store {
                      name = CASE WHEN $2::boolean THEN $3::text ELSE name END,
                      description = CASE WHEN $4::boolean THEN $5::text ELSE description END,
                      mapping = CASE WHEN $6::boolean THEN $7::jsonb ELSE mapping END,
+                     protected = CASE WHEN $8::boolean THEN $9::boolean ELSE protected END,
                      updated_at = now()
                    WHERE id = $1
-                   RETURNING id, database_id, name, description, mapping, org_id, account_id, created_by, created_at, updated_at"#,
+                   RETURNING id, database_id, name, description, mapping, protected, org_id, account_id, created_by, created_at, updated_at"#,
             )
             .bind(id)
             .bind(patch.name.is_some())
@@ -1212,6 +1240,8 @@ impl Store {
             .bind(patch.description.clone().flatten())
             .bind(mapping_value.is_some())
             .bind(mapping_value)
+            .bind(patch.protected.is_some())
+            .bind(patch.protected)
             .fetch_optional(pool)
             .await;
             return match row {
@@ -1650,6 +1680,11 @@ impl Store {
         if envelope.is_some() && options.if_version.is_none() {
             return Err(StoreError::invalid(
                 "protected mutation requires an explicit expected version",
+            ));
+        }
+        if envelope.is_none() && self.collection_requires_protection(collection_id).await? {
+            return Err(StoreError::conflict(
+                "protected_mutation_required",
             ));
         }
         let operation = envelope
@@ -2163,6 +2198,9 @@ impl Store {
         id: &str,
         if_version: Option<i32>,
     ) -> Result<bool, StoreError> {
+        if self.collection_requires_protection(collection_id).await? {
+            return Err(StoreError::conflict("protected_mutation_required"));
+        }
         if let Some(pool) = self.pool() {
             let mut transaction = pool
                 .begin()
@@ -2253,6 +2291,9 @@ impl Store {
         by: f64,
         if_version: Option<i32>,
     ) -> Result<StoredDocument, StoreError> {
+        if self.collection_requires_protection(collection_id).await? {
+            return Err(StoreError::conflict("protected_mutation_required"));
+        }
         if let Some(pool) = self.pool() {
             let mut transaction = pool
                 .begin()
@@ -3184,6 +3225,7 @@ fn collection_from_row(row: &PgRow) -> Result<StoredCollection, StoreError> {
         name: row.try_get("name").unwrap_or_default(),
         description: row.try_get("description").ok().flatten(),
         mapping: BaseMapping::from_value(&mapping),
+        protected: row.try_get("protected").unwrap_or(false),
         org_id: row.try_get("org_id").ok().flatten(),
         account_id: row.try_get("account_id").ok().flatten(),
         created_by: row.try_get("created_by").ok().flatten(),
@@ -3598,7 +3640,7 @@ async fn enqueue_audit_tx(
     audit: &Value,
 ) -> Result<String, StoreError> {
     let collection_row = sqlx::query(
-        "SELECT c.id, c.database_id, c.name, c.description, c.mapping, c.org_id, c.account_id, c.created_by, c.created_at, c.updated_at, d.name AS database_name FROM synapseone_base_collections c JOIN synapseone_base_databases d ON d.id = c.database_id WHERE c.id = $1 LIMIT 1",
+        "SELECT c.id, c.database_id, c.name, c.description, c.mapping, c.protected, c.org_id, c.account_id, c.created_by, c.created_at, c.updated_at, d.name AS database_name FROM synapseone_base_collections c JOIN synapseone_base_databases d ON d.id = c.database_id WHERE c.id = $1 LIMIT 1",
     )
     .bind(collection_id).fetch_optional(&mut **transaction).await.map_err(|error| StoreError::invalid(error.to_string()))?;
     let collection = collection_row.as_ref().map(collection_from_row).transpose()?;
@@ -3691,7 +3733,7 @@ async fn enqueue_outbox_tx(
     event_id: Option<String>,
 ) -> Result<(), StoreError> {
     let collection_row = sqlx::query(
-        "SELECT c.id, c.database_id, c.name, c.description, c.mapping, c.org_id,
+        "SELECT c.id, c.database_id, c.name, c.description, c.mapping, c.protected, c.org_id,
                 c.account_id, c.created_by, c.created_at, c.updated_at,
                 d.name AS database_name
          FROM synapseone_base_collections c
@@ -3785,6 +3827,7 @@ mod protected_audit_tests {
                 name: "Synthetic protected collection".into(),
                 description: None,
                 mapping: crate::mapping::BaseMapping::default(),
+                protected: false,
                 org_id: Some("org-a".into()),
                 account_id: None,
                 created_by: Some("tester".into()),
@@ -3808,6 +3851,7 @@ mod protected_audit_tests {
                     name: "Synthetic protected collection".into(),
                     description: None,
                     mapping: crate::mapping::BaseMapping::default(),
+                    protected: false,
                     org_id: Some("org-a".into()),
                     account_id: None,
                     created_by: Some("tester".into()),
@@ -3862,7 +3906,7 @@ mod protected_audit_tests {
                 StoredCollection {
                     id: "collection-1".into(), database_id: "database-1".into(),
                     database_name: "synthetic".into(), name: "Synthetic".into(), description: None,
-                    mapping: crate::mapping::BaseMapping::default(), org_id: Some("org-a".into()),
+                    mapping: crate::mapping::BaseMapping::default(), protected: false, org_id: Some("org-a".into()),
                     account_id: None, created_by: Some("tester".into()),
                     created_at: now_iso(), updated_at: now_iso(),
                 },
@@ -4061,6 +4105,7 @@ mod protected_audit_tests {
                 name: format!("resources_{suffix}"),
                 description: None,
                 mapping: BaseMapping::default(),
+                protected: false,
                 org_id: Some(format!("org-{suffix}")),
                 account_id: None,
                 created_by: Some("tester".into()),

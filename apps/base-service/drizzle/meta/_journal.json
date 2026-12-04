@@ -92,6 +92,13 @@
       "when": 1799000000001,
       "tag": "0012_protected_audit_hash_chain",
       "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1799000000002,
+      "tag": "0013_protected_collections",
+      "breakpoints": true
     }
   ]
 }
