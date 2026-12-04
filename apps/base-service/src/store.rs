@@ -326,6 +326,10 @@ pub(crate) const MIGRATIONS: &[(i64, &str)] = &[
         1_799_000_000_000,
         include_str!("../drizzle/0011_protected_mutation.sql"),
     ),
+    (
+        1_799_000_000_001,
+        include_str!("../drizzle/0012_protected_audit_hash_chain.sql"),
+    ),
 ];
 
 /// Migration 0007 has no IF NOT EXISTS in Drizzle's output; the bootstrap
@@ -362,6 +366,8 @@ CREATE TABLE IF NOT EXISTS "synapseone_base_protected_audit" (
   "envelope" jsonb NOT NULL,
   "before_state" jsonb,
   "after_state" jsonb,
+  "previous_hash" text,
+  "entry_hash" text,
   CONSTRAINT "uq_base_protected_audit_operation" UNIQUE ("collection_id","operation_id")
 );
 CREATE INDEX IF NOT EXISTS "idx_base_protected_audit_document" ON "synapseone_base_protected_audit" USING btree ("collection_id","document_id","occurred_at");
@@ -1990,7 +1996,8 @@ impl Store {
             let rows = sqlx::query(
                 r#"SELECT audit_id, org_id, account_id, collection_id, document_id,
                           operation_id, request_fingerprint, previous_version,
-                          record_version, occurred_at, envelope, before_state, after_state
+                          record_version, occurred_at, envelope, before_state, after_state,
+                          previous_hash, entry_hash
                    FROM synapseone_base_protected_audit
                    WHERE collection_id = $1 AND document_id = $2
                    ORDER BY occurred_at ASC, audit_id ASC
@@ -2021,6 +2028,8 @@ impl Store {
                     "envelope": row.try_get::<Value, _>("envelope").map_err(|error| StoreError::invalid(error.to_string()))?,
                     "before_state": row.try_get::<Option<Value>, _>("before_state").ok().flatten(),
                     "after_state": row.try_get::<Option<Value>, _>("after_state").ok().flatten(),
+                    "previous_hash": row.try_get::<Option<String>, _>("previous_hash").ok().flatten(),
+                    "entry_hash": row.try_get::<Option<String>, _>("entry_hash").ok().flatten(),
                 }));
             }
             return Ok(items);
@@ -2042,6 +2051,110 @@ impl Store {
         });
         items.truncate(limit as usize);
         Ok(items)
+    }
+
+    /// Recompute the protected audit hash chain for one collection. Any
+    /// rewritten, reordered or deleted entry is detected.
+    pub async fn verify_protected_audit_chain(
+        &self,
+        collection_id: &str,
+    ) -> Result<Value, StoreError> {
+        let rows: Vec<Value> = if let Some(pool) = self.pool() {
+            let rows = sqlx::query(
+                r#"SELECT audit_id, collection_id, document_id, operation_id,
+                          request_fingerprint, previous_version, record_version,
+                          occurred_at, envelope, before_state, after_state,
+                          previous_hash, entry_hash
+                   FROM synapseone_base_protected_audit
+                   WHERE collection_id = $1
+                   ORDER BY occurred_at ASC, audit_id ASC"#,
+            )
+            .bind(collection_id)
+            .fetch_all(pool)
+            .await
+            .map_err(|error| StoreError::invalid(error.to_string()))?;
+            rows.into_iter()
+                .map(|row| {
+                    let occurred: DateTime<Utc> = row.try_get("occurred_at")?;
+                    Ok(json!({
+                        "audit_id": row.try_get::<String, _>("audit_id")?,
+                        "collection_id": row.try_get::<String, _>("collection_id")?,
+                        "document_id": row.try_get::<String, _>("document_id")?,
+                        "operation_id": row.try_get::<String, _>("operation_id")?,
+                        "request_fingerprint": row.try_get::<String, _>("request_fingerprint")?,
+                        "previous_version": row.try_get::<i32, _>("previous_version")?,
+                        "record_version": row.try_get::<i32, _>("record_version")?,
+                        "occurred_at": iso(&occurred),
+                        "envelope": row.try_get::<Value, _>("envelope")?,
+                        "before_state": row.try_get::<Option<Value>, _>("before_state")?,
+                        "after_state": row.try_get::<Option<Value>, _>("after_state")?,
+                        "previous_hash": row.try_get::<Option<String>, _>("previous_hash")?,
+                        "entry_hash": row.try_get::<Option<String>, _>("entry_hash")?,
+                    }))
+                })
+                .collect::<Result<Vec<_>, sqlx::Error>>()
+                .map_err(|error| StoreError::invalid(error.to_string()))?
+        } else {
+            let memory = self.memory().await.expect("memory store");
+            let mut items: Vec<Value> = memory
+                .protected_audit
+                .iter()
+                .filter(|row| row.get("collection_id").and_then(Value::as_str) == Some(collection_id))
+                .cloned()
+                .collect();
+            items.sort_by(|left, right| {
+                left.get("occurred_at")
+                    .and_then(Value::as_str)
+                    .cmp(&right.get("occurred_at").and_then(Value::as_str))
+            });
+            items
+        };
+        let mut previous = String::new();
+        for (index, row) in rows.iter().enumerate() {
+            let text = |key: &str| -> String {
+                row.get(key).and_then(Value::as_str).unwrap_or("").to_string()
+            };
+            let number = |key: &str| -> i32 {
+                row.get(key).and_then(Value::as_i64).unwrap_or(0) as i32
+            };
+            let null = Value::Null;
+            let expected = audit_entry_hash(
+                &text("audit_id"),
+                &text("collection_id"),
+                &text("document_id"),
+                &text("operation_id"),
+                &text("request_fingerprint"),
+                number("previous_version"),
+                number("record_version"),
+                &text("occurred_at"),
+                row.get("envelope").unwrap_or(&null),
+                row.get("before_state").unwrap_or(&null),
+                row.get("after_state").unwrap_or(&null),
+                &previous,
+            );
+            let stored_previous = row.get("previous_hash").and_then(Value::as_str).unwrap_or("");
+            let stored = row.get("entry_hash").and_then(Value::as_str).unwrap_or("");
+            if stored != expected || stored_previous != previous {
+                return Ok(json!({
+                    "valid": false,
+                    "entries": rows.len(),
+                    "first_invalid": {
+                        "index": index,
+                        "audit_id": text("audit_id"),
+                        "expected_hash": expected,
+                        "stored_hash": stored,
+                        "expected_previous": previous,
+                        "stored_previous": stored_previous,
+                    }
+                }));
+            }
+            previous = expected;
+        }
+        Ok(json!({
+            "valid": true,
+            "entries": rows.len(),
+            "head": previous,
+        }))
     }
 
     pub async fn delete_document(
@@ -3189,6 +3302,124 @@ fn validate_protected_audit(audit: &Value) -> Result<Map<String, Value>, StoreEr
     Ok(object.clone())
 }
 
+
+fn canonical_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(String, Value)> = map
+                .iter()
+                .map(|(key, value)| (key.clone(), canonical_json(value)))
+                .collect();
+            entries.sort_by(|left, right| left.0.cmp(&right.0));
+            let mut sorted = Map::new();
+            for (key, value) in entries {
+                sorted.insert(key, value);
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonical_json).collect()),
+        other => other.clone(),
+    }
+}
+
+fn audit_hash_material(
+    audit_id: &str,
+    collection_id: &str,
+    document_id: &str,
+    operation_id: &str,
+    request_fingerprint: &str,
+    previous_version: i32,
+    record_version: i32,
+    occurred_at: &str,
+    envelope: &Value,
+    before_state: &Value,
+    after_state: &Value,
+    previous_hash: &str,
+) -> Vec<u8> {
+    serde_json::to_vec(&canonical_json(&json!({
+        "audit_id": audit_id,
+        "collection_id": collection_id,
+        "document_id": document_id,
+        "operation_id": operation_id,
+        "request_fingerprint": request_fingerprint,
+        "previous_version": previous_version,
+        "record_version": record_version,
+        "occurred_at": occurred_at,
+        "envelope": envelope,
+        "before_state": before_state,
+        "after_state": after_state,
+        "previous_hash": previous_hash,
+    })))
+    .unwrap_or_default()
+}
+
+fn audit_entry_hash(
+    audit_id: &str,
+    collection_id: &str,
+    document_id: &str,
+    operation_id: &str,
+    request_fingerprint: &str,
+    previous_version: i32,
+    record_version: i32,
+    occurred_at: &str,
+    envelope: &Value,
+    before_state: &Value,
+    after_state: &Value,
+    previous_hash: &str,
+) -> String {
+    let digest = Sha256::digest(audit_hash_material(
+        audit_id,
+        collection_id,
+        document_id,
+        operation_id,
+        request_fingerprint,
+        previous_version,
+        record_version,
+        occurred_at,
+        envelope,
+        before_state,
+        after_state,
+        previous_hash,
+    ));
+    hex(&digest)
+}
+
+fn seal_audit_record(mut record: Value, previous_hash: String) -> Result<Value, StoreError> {
+    let text = |key: &str| -> String {
+        record
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let number = |key: &str| -> i32 {
+        record
+            .get(key)
+            .and_then(Value::as_i64)
+            .unwrap_or(0) as i32
+    };
+    let null = Value::Null;
+    let entry_hash = audit_entry_hash(
+        &text("audit_id"),
+        &text("collection_id"),
+        &text("document_id"),
+        &text("operation_id"),
+        &text("request_fingerprint"),
+        number("previous_version"),
+        number("record_version"),
+        &text("occurred_at"),
+        record.get("envelope").unwrap_or(&null),
+        record.get("before_state").unwrap_or(&null),
+        record.get("after_state").unwrap_or(&null),
+        &previous_hash,
+    );
+    if let Some(object) = record.as_object_mut() {
+        object.insert("previous_hash".into(), Value::String(previous_hash));
+        object.insert("entry_hash".into(), Value::String(entry_hash));
+    }
+    Ok(record)
+}
+
 fn protected_audit_record(
     collection: Option<&StoredCollection>,
     document: &StoredDocument,
@@ -3338,6 +3569,16 @@ async fn finish_protected_operation_tx(
 fn enqueue_audit_mem(memory: &mut MemoryState, collection_id: &str, document: &StoredDocument, previous_version: i32, before: Option<&Value>, after: &Value, audit: &Value) -> Result<String, StoreError> {
     let collection = memory.collections.get(collection_id).cloned();
     let record = protected_audit_record(collection.as_ref(), document, previous_version, before, after, audit)?;
+    let previous_hash = memory
+        .protected_audit
+        .iter()
+        .rev()
+        .find(|row| row.get("collection_id").and_then(Value::as_str) == Some(collection_id))
+        .and_then(|row| row.get("entry_hash"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let record = seal_audit_record(record, previous_hash)?;
     let audit_id = record
         .get("audit_id")
         .and_then(Value::as_str)
@@ -3362,12 +3603,29 @@ async fn enqueue_audit_tx(
     .bind(collection_id).fetch_optional(&mut **transaction).await.map_err(|error| StoreError::invalid(error.to_string()))?;
     let collection = collection_row.as_ref().map(collection_from_row).transpose()?;
     let record = protected_audit_record(collection.as_ref(), document, previous_version, before, after, audit)?;
+    // Serialize the hash chain per collection. The advisory lock is
+    // transaction-scoped and released automatically on commit/rollback.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(collection_id)
+        .execute(&mut **transaction)
+        .await
+        .map_err(|error| StoreError::invalid(error.to_string()))?;
+    let previous_hash: Option<String> = sqlx::query_scalar(
+        r#"SELECT COALESCE(entry_hash, '') FROM synapseone_base_protected_audit
+           WHERE collection_id = $1
+           ORDER BY occurred_at DESC, audit_id DESC LIMIT 1"#,
+    )
+    .bind(collection_id)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(|error| StoreError::invalid(error.to_string()))?;
+    let record = seal_audit_record(record, previous_hash.unwrap_or_default())?;
     sqlx::query(
         r#"INSERT INTO synapseone_base_protected_audit
              (audit_id, org_id, account_id, collection_id, document_id,
               operation_id, request_fingerprint, previous_version, record_version,
-              occurred_at, envelope, before_state, after_state)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::timestamptz,$11::jsonb,$12::jsonb,$13::jsonb)"#,
+              occurred_at, envelope, before_state, after_state, previous_hash, entry_hash)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::timestamptz,$11::jsonb,$12::jsonb,$13::jsonb,$14,$15)"#,
     )
     .bind(record.get("audit_id").and_then(Value::as_str))
     .bind(record.get("org_id").and_then(Value::as_str))
@@ -3376,12 +3634,14 @@ async fn enqueue_audit_tx(
     .bind(record.get("document_id").and_then(Value::as_str))
     .bind(record.get("operation_id").and_then(Value::as_str))
     .bind(record.get("request_fingerprint").and_then(Value::as_str))
-    .bind(previous_version)
-    .bind(document.version)
-    .bind(Utc::now())
+    .bind(record.get("previous_version").and_then(Value::as_i64))
+    .bind(record.get("record_version").and_then(Value::as_i64))
+    .bind(record.get("occurred_at").and_then(Value::as_str))
     .bind(record.get("envelope").cloned().unwrap_or(Value::Null))
     .bind(record.get("before_state").cloned().unwrap_or(Value::Null))
     .bind(record.get("after_state").cloned().unwrap_or(Value::Null))
+    .bind(record.get("previous_hash").and_then(Value::as_str))
+    .bind(record.get("entry_hash").and_then(Value::as_str))
     .execute(&mut **transaction).await
     .map_err(|error| {
         if error.as_database_error().map(|value| value.is_unique_violation()).unwrap_or(false) {
@@ -3725,6 +3985,54 @@ mod protected_audit_tests {
     }
 
     #[tokio::test]
+    async fn protected_audit_hash_chain_detects_a_rewritten_entry() {
+        let store = Store::connect(None).await.expect("memory store");
+        protected_collection(&store).await;
+        store
+            .set_document(
+                "collection-1",
+                "resource-1",
+                json!({"status": "reserved"}),
+                SetDocumentOptions {
+                    merge: false,
+                    if_version: Some(0),
+                    audit: Some(audit("chain-op-1", "sha256:chain-1")),
+                },
+            )
+            .await
+            .expect("create");
+        store
+            .set_document(
+                "collection-1",
+                "resource-1",
+                json!({"status": "allocated"}),
+                SetDocumentOptions {
+                    merge: false,
+                    if_version: Some(1),
+                    audit: Some(audit("chain-op-2", "sha256:chain-2")),
+                },
+            )
+            .await
+            .expect("update");
+        let valid = store
+            .verify_protected_audit_chain("collection-1")
+            .await
+            .expect("verify");
+        assert_eq!(valid["valid"], true);
+        assert_eq!(valid["entries"], 2);
+        {
+            let mut memory = store.memory().await.expect("memory state");
+            memory.protected_audit[0]["after_state"]["status"] = json!("tampered");
+        }
+        let invalid = store
+            .verify_protected_audit_chain("collection-1")
+            .await
+            .expect("verify after tamper");
+        assert_eq!(invalid["valid"], false);
+        assert_eq!(invalid["first_invalid"]["index"], 0);
+    }
+
+    #[tokio::test]
     async fn postgres_protected_operations_are_durable_idempotent_and_serialized() {
         let Ok(url) = std::env::var("BASE_TEST_DATABASE_URL") else {
             return;
@@ -3874,6 +4182,12 @@ mod protected_audit_tests {
                 .len(),
             2
         );
+        let chain = restarted
+            .verify_protected_audit_chain(&collection_id)
+            .await
+            .expect("verify chain");
+        assert_eq!(chain["valid"], true);
+        assert_eq!(chain["entries"], 2);
 
         // Force an audit uniqueness failure inside the same transaction: the
         // document mutation must roll back and no operation may be left.
@@ -3905,7 +4219,12 @@ mod protected_audit_tests {
             )
             .await
             .expect_err("audit uniqueness must abort the transaction");
-        assert!(matches!(failure.code, StoreErrorCode::Conflict));
+        assert!(
+            matches!(failure.code, StoreErrorCode::Conflict),
+            "unexpected failure: {:?} {}",
+            failure.code,
+            failure.message
+        );
         let document = store
             .get_document(&collection_id, "audit-rollback")
             .await

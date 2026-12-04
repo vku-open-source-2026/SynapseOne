@@ -101,6 +101,8 @@ export interface BaseProtectedHistoryEntry {
   envelope: Record<string, unknown>;
   before_state: unknown;
   after_state: unknown;
+  previous_hash?: string | null;
+  entry_hash?: string | null;
 }
 
 export interface BaseDatabaseInfo {
@@ -536,6 +538,21 @@ export class BaseService {
   }> {
     return this.http.req(
       `${this.collectionRoot}/${encodeURIComponent(collection)}/documents/${encodeURIComponent(id)}/protected-history${queryString({ limit: opts.limit })}`,
+    );
+  }
+
+  /** Recompute the protected audit hash chain for a collection. */
+  verifyProtectedAudit(collection: string): Promise<{
+    collection: string;
+    verification: {
+      valid: boolean;
+      entries: number;
+      head?: string;
+      first_invalid?: Record<string, unknown>;
+    };
+  }> {
+    return this.http.req(
+      `${this.collectionRoot}/${encodeURIComponent(collection)}/protected-audit/verify`,
     );
   }
 

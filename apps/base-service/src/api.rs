@@ -2063,6 +2063,43 @@ async fn get_protected_history(
     ))
 }
 
+async fn verify_protected_audit(
+    State(state): State<AppState>,
+    Path(path): Path<Params>,
+    Query(params): Query<Params>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let database = requested_database(&path, &params)?;
+    let collection_name = path_param(&path, "collection")?;
+    let collection = load_collection(
+        &state,
+        &headers,
+        &params,
+        &collection_name,
+        database.as_deref(),
+    )
+    .await?;
+    if !is_machine_caller(&headers) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "protected_history_forbidden",
+            "Protected audit verification requires a privileged service credential.",
+        ));
+    }
+    let result = state
+        .store
+        .verify_protected_audit_chain(&collection.id)
+        .await
+        .map_err(store_error)?;
+    Ok(json_response(
+        StatusCode::OK,
+        json!({
+            "collection": collection.name,
+            "verification": result,
+        }),
+    ))
+}
+
 async fn patch_document(
     State(state): State<AppState>,
     Path(path): Path<Params>,
@@ -3776,6 +3813,10 @@ fn collection_routes() -> Router<AppState> {
         .route(
             "/collections/{collection}/documents/{id}/protected-history",
             axum::routing::get(get_protected_history),
+        )
+        .route(
+            "/collections/{collection}/protected-audit/verify",
+            axum::routing::get(verify_protected_audit),
         )
         .route(
             "/collections/{collection}/documents/{id}",

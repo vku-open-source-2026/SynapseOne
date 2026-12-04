@@ -4318,6 +4318,15 @@ async fn protected_http_contract_replays_idempotently_and_restricts_history() {
     assert_eq!(body["items"].as_array().unwrap().len(), 1);
     assert_eq!(body["items"][0]["operation_id"], "http-op-1");
     assert_eq!(body["items"][0]["envelope"]["actor"], "user-1");
+    assert!(body["items"][0]["entry_hash"].as_str().is_some());
+
+    let verify_path = format!("/v1/base/collections/{name}/protected-audit/verify");
+    let (status, _, body) = call(&app, "GET", &verify_path, &headers, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, _, body) = call(&app, "GET", &verify_path, &machine, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["verification"]["valid"], true);
+    assert_eq!(body["verification"]["entries"], 1);
 }
 
 #[tokio::test]

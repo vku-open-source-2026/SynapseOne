@@ -382,6 +382,12 @@ Semantics:
 - `GET .../protected-history` returns the reconstructable before/after history.
   It requires a privileged service credential; ordinary collection readers are
   rejected.
+- Each audit row is sealed into a per-collection SHA-256 hash chain
+  (`previous_hash`, `entry_hash`). `GET .../protected-audit/verify` recomputes
+  the chain and reports the first rewritten, reordered or deleted entry. This
+  detects storage-level tampering; a database superuser can still delete the
+  whole collection, so the privileged-administrator trust assumption remains
+  explicit.
 
 The JavaScript SDK exposes `client.base.setProtectedDocument(...)` and
 `client.base.protectedHistory(...)`. The generic Tier-2 capability is
