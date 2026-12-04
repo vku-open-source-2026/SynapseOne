@@ -78,6 +78,13 @@
       "when": 1798000000000,
       "tag": "0010_misty_pretty_boy",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1799000000000,
+      "tag": "0011_protected_mutation",
+      "breakpoints": true
     }
   ]
 }

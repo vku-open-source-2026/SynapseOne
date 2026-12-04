@@ -157,6 +157,9 @@ pub struct MemoryState {
     pub documents: HashMap<(String, String), StoredDocument>,
     pub outbox: Vec<MemoryOutbox>,
     pub protected_audit: Vec<Value>,
+    /// Durable idempotency ledger for protected mutations. Entries are only
+    /// visible after the mutation and its audit row commit together.
+    pub protected_operations: HashMap<(String, String), Value>,
     pub search: HashMap<String, StoredSearchRecord>,
     pub graph_nodes: HashMap<(String, String), GraphNode>,
     pub graph_edges: HashMap<(String, String), GraphEdge>,
@@ -239,6 +242,11 @@ pub struct SetDocumentOptions {
 pub struct SetDocumentResult {
     pub doc: StoredDocument,
     pub created: bool,
+    /// True when the protected operation ledger returned a previously
+    /// committed outcome instead of applying a new mutation.
+    pub replayed: bool,
+    /// Authoritative audit row committed with this operation (new or replayed).
+    pub audit_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -314,6 +322,10 @@ pub(crate) const MIGRATIONS: &[(i64, &str)] = &[
         1_798_000_000_000,
         include_str!("../drizzle/0010_misty_pretty_boy.sql"),
     ),
+    (
+        1_799_000_000_000,
+        include_str!("../drizzle/0011_protected_mutation.sql"),
+    ),
 ];
 
 /// Migration 0007 has no IF NOT EXISTS in Drizzle's output; the bootstrap
@@ -353,6 +365,16 @@ CREATE TABLE IF NOT EXISTS "synapseone_base_protected_audit" (
   CONSTRAINT "uq_base_protected_audit_operation" UNIQUE ("collection_id","operation_id")
 );
 CREATE INDEX IF NOT EXISTS "idx_base_protected_audit_document" ON "synapseone_base_protected_audit" USING btree ("collection_id","document_id","occurred_at");
+CREATE TABLE IF NOT EXISTS "synapseone_base_protected_operations" (
+  "collection_id" text NOT NULL,
+  "operation_id" text NOT NULL,
+  "request_fingerprint" text NOT NULL,
+  "document_id" text NOT NULL,
+  "audit_id" text NOT NULL,
+  "outcome" jsonb NOT NULL,
+  "committed_at" timestamp with time zone DEFAULT now() NOT NULL,
+  CONSTRAINT "synapseone_base_protected_operations_pk" PRIMARY KEY ("collection_id","operation_id")
+);
 "#;
 
 fn hex(bytes: &[u8]) -> String {
@@ -1614,11 +1636,73 @@ impl Store {
         data: Value,
         options: SetDocumentOptions,
     ) -> Result<SetDocumentResult, StoreError> {
+        let envelope = options
+            .audit
+            .as_ref()
+            .map(validate_protected_audit)
+            .transpose()?;
+        if envelope.is_some() && options.if_version.is_none() {
+            return Err(StoreError::invalid(
+                "protected mutation requires an explicit expected version",
+            ));
+        }
+        let operation = envelope
+            .as_ref()
+            .map(protected_operation_identity)
+            .transpose()?;
         if let Some(pool) = self.pool() {
             let mut transaction = pool
                 .begin()
                 .await
                 .map_err(|error| StoreError::invalid(error.to_string()))?;
+            if let Some((operation_id, fingerprint)) = operation.as_ref() {
+                // Claim the durable operation before touching the document.
+                // A concurrent identical request blocks here, then observes
+                // the committed outcome instead of repeating the mutation.
+                let claimed = sqlx::query(
+                    r#"INSERT INTO synapseone_base_protected_operations
+                         (collection_id, operation_id, request_fingerprint, document_id, audit_id, outcome)
+                       VALUES ($1,$2,$3,$4,'','{}'::jsonb)
+                       ON CONFLICT (collection_id, operation_id) DO NOTHING
+                       RETURNING operation_id"#,
+                )
+                .bind(collection_id)
+                .bind(operation_id)
+                .bind(fingerprint)
+                .bind(id)
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(|error| StoreError::invalid(error.to_string()))?;
+                if claimed.is_none() {
+                    let existing = sqlx::query(
+                        r#"SELECT request_fingerprint, document_id, outcome
+                           FROM synapseone_base_protected_operations
+                           WHERE collection_id = $1 AND operation_id = $2 LIMIT 1"#,
+                    )
+                    .bind(collection_id)
+                    .bind(operation_id)
+                    .fetch_one(&mut *transaction)
+                    .await
+                    .map_err(|error| StoreError::invalid(error.to_string()))?;
+                    let existing_fingerprint: String = existing
+                        .try_get("request_fingerprint")
+                        .map_err(|error| StoreError::invalid(error.to_string()))?;
+                    let existing_document: String = existing
+                        .try_get("document_id")
+                        .map_err(|error| StoreError::invalid(error.to_string()))?;
+                    if existing_fingerprint != *fingerprint || existing_document != id {
+                        return Err(StoreError::conflict(
+                            "protected operation_id was already used for a different request",
+                        ));
+                    }
+                    let outcome: Value = existing
+                        .try_get("outcome")
+                        .map_err(|error| StoreError::invalid(error.to_string()))?;
+                    let result = protected_result_from_outcome(&outcome)?;
+                    let _ = transaction.rollback().await;
+                    return Ok(result);
+                }
+            }
             let current = sqlx::query(
                 r#"SELECT collection_id, id, data, version, created_at, updated_at
                    FROM synapseone_base_documents
@@ -1648,12 +1732,46 @@ impl Store {
                 .bind(&data)
                 .fetch_one(&mut *transaction)
                 .await
-                .map_err(|error| StoreError::invalid(error.to_string()))?;
+                .map_err(|error| {
+                    if error
+                        .as_database_error()
+                        .map(|value| value.is_unique_violation())
+                        .unwrap_or(false)
+                    {
+                        StoreError::conflict(format!("document '{id}' already exists"))
+                    } else {
+                        StoreError::invalid(error.to_string())
+                    }
+                })?;
                 let document = document_from_row(&row)?;
                 enqueue_outbox_tx(&mut transaction, collection_id, &document, "create", None)
                     .await?;
-                if let Some(audit) = options.audit.as_ref() {
-                    enqueue_audit_tx(&mut transaction, collection_id, &document, 0, None, &document.data, audit).await?;
+                let audit_id = if let Some(audit) = options.audit.as_ref() {
+                    Some(
+                        enqueue_audit_tx(
+                            &mut transaction,
+                            collection_id,
+                            &document,
+                            0,
+                            None,
+                            &document.data,
+                            audit,
+                        )
+                        .await?,
+                    )
+                } else {
+                    None
+                };
+                if let (Some((operation_id, _)), Some(audit_id)) = (&operation, &audit_id) {
+                    finish_protected_operation_tx(
+                        &mut transaction,
+                        collection_id,
+                        operation_id,
+                        audit_id,
+                        &document,
+                        true,
+                    )
+                    .await?;
                 }
                 transaction
                     .commit()
@@ -1662,6 +1780,8 @@ impl Store {
                 return Ok(SetDocumentResult {
                     doc: document,
                     created: true,
+                    replayed: false,
+                    audit_id,
                 });
             }
             let previous = document_from_row(current.as_ref().expect("row"))?;
@@ -1692,8 +1812,32 @@ impl Store {
             .map_err(|error| StoreError::invalid(error.to_string()))?;
             let document = document_from_row(&row)?;
             enqueue_outbox_tx(&mut transaction, collection_id, &document, "update", None).await?;
-            if let Some(audit) = options.audit.as_ref() {
-                enqueue_audit_tx(&mut transaction, collection_id, &document, previous.version, Some(&previous.data), &document.data, audit).await?;
+            let audit_id = if let Some(audit) = options.audit.as_ref() {
+                Some(
+                    enqueue_audit_tx(
+                        &mut transaction,
+                        collection_id,
+                        &document,
+                        previous.version,
+                        Some(&previous.data),
+                        &document.data,
+                        audit,
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+            if let (Some((operation_id, _)), Some(audit_id)) = (&operation, &audit_id) {
+                finish_protected_operation_tx(
+                    &mut transaction,
+                    collection_id,
+                    operation_id,
+                    audit_id,
+                    &document,
+                    false,
+                )
+                .await?;
             }
             transaction
                 .commit()
@@ -1702,10 +1846,35 @@ impl Store {
             return Ok(SetDocumentResult {
                 doc: document,
                 created: false,
+                replayed: false,
+                audit_id,
             });
         }
         let mut memory = self.memory().await.expect("memory store");
         let key = (collection_id.to_string(), id.to_string());
+        if let Some((operation_id, fingerprint)) = operation.as_ref() {
+            if let Some(existing) = memory
+                .protected_operations
+                .get(&(collection_id.to_string(), operation_id.clone()))
+            {
+                let existing_fingerprint = existing
+                    .get("request_fingerprint")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let existing_document = existing
+                    .get("document_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if existing_fingerprint != fingerprint || existing_document != id {
+                    return Err(StoreError::conflict(
+                        "protected operation_id was already used for a different request",
+                    ));
+                }
+                return protected_result_from_outcome(
+                    existing.get("outcome").unwrap_or(&Value::Null),
+                );
+            }
+        }
         let current = memory.documents.get(&key).cloned();
         let Some(current) = current else {
             if let Some(version) = options.if_version {
@@ -1726,12 +1895,36 @@ impl Store {
             };
             memory.documents.insert(key, document.clone());
             enqueue_outbox_mem(&mut memory, collection_id, &document, "create", None);
-            if let Some(audit) = options.audit.as_ref() {
-                enqueue_audit_mem(&mut memory, collection_id, &document, 0, None, &document.data, audit)?;
+            let audit_id = if let Some(audit) = options.audit.as_ref() {
+                Some(enqueue_audit_mem(
+                    &mut memory,
+                    collection_id,
+                    &document,
+                    0,
+                    None,
+                    &document.data,
+                    audit,
+                )?)
+            } else {
+                None
+            };
+            if let (Some((operation_id, fingerprint)), Some(audit_id)) = (&operation, &audit_id) {
+                memory.protected_operations.insert(
+                    (collection_id.to_string(), operation_id.clone()),
+                    protected_operation_record(
+                        fingerprint,
+                        id,
+                        audit_id,
+                        &document,
+                        true,
+                    ),
+                );
             }
             return Ok(SetDocumentResult {
                 doc: document,
                 created: true,
+                replayed: false,
+                audit_id,
             });
         };
         if let Some(version) = options.if_version {
@@ -1756,13 +1949,99 @@ impl Store {
         };
         memory.documents.insert(key, document.clone());
         enqueue_outbox_mem(&mut memory, collection_id, &document, "update", None);
-        if let Some(audit) = options.audit.as_ref() {
-            enqueue_audit_mem(&mut memory, collection_id, &document, current.version, Some(&current.data), &document.data, audit)?;
+        let audit_id = if let Some(audit) = options.audit.as_ref() {
+            Some(enqueue_audit_mem(
+                &mut memory,
+                collection_id,
+                &document,
+                current.version,
+                Some(&current.data),
+                &document.data,
+                audit,
+            )?)
+        } else {
+            None
+        };
+        if let (Some((operation_id, fingerprint)), Some(audit_id)) = (&operation, &audit_id) {
+            memory.protected_operations.insert(
+                (collection_id.to_string(), operation_id.clone()),
+                protected_operation_record(fingerprint, id, audit_id, &document, false),
+            );
         }
         Ok(SetDocumentResult {
             doc: document,
             created: false,
+            replayed: false,
+            audit_id,
         })
+    }
+
+    /// Restricted, reconstructable audit history for one protected document.
+    /// Callers must enforce the privileged-audit policy; this method only
+    /// scopes by collection/document and bounds the page.
+    pub async fn protected_history(
+        &self,
+        collection_id: &str,
+        document_id: &str,
+        limit: i64,
+    ) -> Result<Vec<Value>, StoreError> {
+        let limit = limit.clamp(1, 200);
+        if let Some(pool) = self.pool() {
+            let rows = sqlx::query(
+                r#"SELECT audit_id, org_id, account_id, collection_id, document_id,
+                          operation_id, request_fingerprint, previous_version,
+                          record_version, occurred_at, envelope, before_state, after_state
+                   FROM synapseone_base_protected_audit
+                   WHERE collection_id = $1 AND document_id = $2
+                   ORDER BY occurred_at ASC, audit_id ASC
+                   LIMIT $3"#,
+            )
+            .bind(collection_id)
+            .bind(document_id)
+            .bind(limit)
+            .fetch_all(pool)
+            .await
+            .map_err(|error| StoreError::invalid(error.to_string()))?;
+            let mut items = Vec::with_capacity(rows.len());
+            for row in rows {
+                let occurred: DateTime<Utc> = row
+                    .try_get("occurred_at")
+                    .map_err(|error| StoreError::invalid(error.to_string()))?;
+                items.push(json!({
+                    "audit_id": row.try_get::<String, _>("audit_id").map_err(|error| StoreError::invalid(error.to_string()))?,
+                    "org_id": row.try_get::<Option<String>, _>("org_id").ok().flatten(),
+                    "account_id": row.try_get::<Option<String>, _>("account_id").ok().flatten(),
+                    "collection_id": row.try_get::<String, _>("collection_id").map_err(|error| StoreError::invalid(error.to_string()))?,
+                    "document_id": row.try_get::<String, _>("document_id").map_err(|error| StoreError::invalid(error.to_string()))?,
+                    "operation_id": row.try_get::<String, _>("operation_id").map_err(|error| StoreError::invalid(error.to_string()))?,
+                    "request_fingerprint": row.try_get::<String, _>("request_fingerprint").map_err(|error| StoreError::invalid(error.to_string()))?,
+                    "previous_version": row.try_get::<i32, _>("previous_version").map_err(|error| StoreError::invalid(error.to_string()))?,
+                    "record_version": row.try_get::<i32, _>("record_version").map_err(|error| StoreError::invalid(error.to_string()))?,
+                    "occurred_at": iso(&occurred),
+                    "envelope": row.try_get::<Value, _>("envelope").map_err(|error| StoreError::invalid(error.to_string()))?,
+                    "before_state": row.try_get::<Option<Value>, _>("before_state").ok().flatten(),
+                    "after_state": row.try_get::<Option<Value>, _>("after_state").ok().flatten(),
+                }));
+            }
+            return Ok(items);
+        }
+        let memory = self.memory().await.expect("memory store");
+        let mut items: Vec<Value> = memory
+            .protected_audit
+            .iter()
+            .filter(|row| {
+                row.get("collection_id").and_then(Value::as_str) == Some(collection_id)
+                    && row.get("document_id").and_then(Value::as_str) == Some(document_id)
+            })
+            .cloned()
+            .collect();
+        items.sort_by(|left, right| {
+            left.get("occurred_at")
+                .and_then(Value::as_str)
+                .cmp(&right.get("occurred_at").and_then(Value::as_str))
+        });
+        items.truncate(limit as usize);
+        Ok(items)
     }
 
     pub async fn delete_document(
@@ -2938,11 +3217,134 @@ fn protected_audit_record(
     }))
 }
 
-fn enqueue_audit_mem(memory: &mut MemoryState, collection_id: &str, document: &StoredDocument, previous_version: i32, before: Option<&Value>, after: &Value, audit: &Value) -> Result<(), StoreError> {
+fn protected_operation_identity(
+    object: &Map<String, Value>,
+) -> Result<(String, String), StoreError> {
+    let operation_id = object
+        .get("operation_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let fingerprint = object
+        .get("request_fingerprint")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if operation_id.is_empty() || fingerprint.is_empty() {
+        return Err(StoreError::invalid(
+            "protected operation requires operation_id and request_fingerprint",
+        ));
+    }
+    Ok((operation_id, fingerprint))
+}
+
+fn protected_outcome(
+    document: &StoredDocument,
+    created: bool,
+    audit_id: &str,
+) -> Value {
+    json!({
+        "collection_id": document.collection_id,
+        "id": document.id,
+        "data": document.data,
+        "version": document.version,
+        "created_at": document.created_at,
+        "updated_at": document.updated_at,
+        "created": created,
+        "audit_id": audit_id,
+    })
+}
+
+fn protected_operation_record(
+    fingerprint: &str,
+    document_id: &str,
+    audit_id: &str,
+    document: &StoredDocument,
+    created: bool,
+) -> Value {
+    json!({
+        "request_fingerprint": fingerprint,
+        "document_id": document_id,
+        "audit_id": audit_id,
+        "outcome": protected_outcome(document, created, audit_id),
+        "committed_at": now_iso(),
+    })
+}
+
+fn protected_result_from_outcome(outcome: &Value) -> Result<SetDocumentResult, StoreError> {
+    let object = outcome
+        .as_object()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| StoreError::conflict("protected operation has no committed outcome"))?;
+    let text = |key: &str| -> Result<String, StoreError> {
+        object
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| StoreError::invalid(format!("protected outcome is missing {key}")))
+    };
+    let data = object
+        .get("data")
+        .cloned()
+        .ok_or_else(|| StoreError::invalid("protected outcome is missing data"))?;
+    let version = object
+        .get("version")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| StoreError::invalid("protected outcome is missing version"))? as i32;
+    Ok(SetDocumentResult {
+        doc: StoredDocument {
+            collection_id: text("collection_id")?,
+            id: text("id")?,
+            data,
+            version,
+            created_at: text("created_at")?,
+            updated_at: text("updated_at")?,
+        },
+        created: object.get("created").and_then(Value::as_bool).unwrap_or(false),
+        replayed: true,
+        audit_id: object
+            .get("audit_id")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    })
+}
+
+async fn finish_protected_operation_tx(
+    transaction: &mut sqlx::Transaction<'_, Postgres>,
+    collection_id: &str,
+    operation_id: &str,
+    audit_id: &str,
+    document: &StoredDocument,
+    created: bool,
+) -> Result<(), StoreError> {
+    let outcome = protected_outcome(document, created, audit_id);
+    sqlx::query(
+        r#"UPDATE synapseone_base_protected_operations
+           SET audit_id = $3, outcome = $4::jsonb, committed_at = now()
+           WHERE collection_id = $1 AND operation_id = $2"#,
+    )
+    .bind(collection_id)
+    .bind(operation_id)
+    .bind(audit_id)
+    .bind(outcome)
+    .execute(&mut **transaction)
+    .await
+    .map_err(|error| StoreError::invalid(error.to_string()))?;
+    Ok(())
+}
+
+fn enqueue_audit_mem(memory: &mut MemoryState, collection_id: &str, document: &StoredDocument, previous_version: i32, before: Option<&Value>, after: &Value, audit: &Value) -> Result<String, StoreError> {
     let collection = memory.collections.get(collection_id).cloned();
     let record = protected_audit_record(collection.as_ref(), document, previous_version, before, after, audit)?;
+    let audit_id = record
+        .get("audit_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     memory.protected_audit.push(record);
-    Ok(())
+    Ok(audit_id)
 }
 
 async fn enqueue_audit_tx(
@@ -2953,7 +3355,7 @@ async fn enqueue_audit_tx(
     before: Option<&Value>,
     after: &Value,
     audit: &Value,
-) -> Result<(), StoreError> {
+) -> Result<String, StoreError> {
     let collection_row = sqlx::query(
         "SELECT c.id, c.database_id, c.name, c.description, c.mapping, c.org_id, c.account_id, c.created_by, c.created_at, c.updated_at, d.name AS database_name FROM synapseone_base_collections c JOIN synapseone_base_databases d ON d.id = c.database_id WHERE c.id = $1 LIMIT 1",
     )
@@ -2988,7 +3390,11 @@ async fn enqueue_audit_tx(
             StoreError::invalid(error.to_string())
         }
     })?;
-    Ok(())
+    Ok(record
+        .get("audit_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string())
 }
 
 fn enqueue_outbox_mem(
@@ -3094,6 +3500,40 @@ fn bind_params<'a>(
 mod protected_audit_tests {
     use super::*;
 
+    fn audit(op: &str, fingerprint: &str) -> Value {
+        json!({
+            "operation_id": op,
+            "actor": "user-1",
+            "organization_id": "org-a",
+            "product": "sos",
+            "action": "resource.reserve",
+            "reason": "test",
+            "correlation_id": "corr-1",
+            "request_fingerprint": fingerprint,
+            "schema_version": 1
+        })
+    }
+
+    async fn protected_collection(store: &Store) {
+        let mut memory = store.memory().await.expect("memory state");
+        memory.collections.insert(
+            "collection-1".into(),
+            StoredCollection {
+                id: "collection-1".into(),
+                database_id: "database-1".into(),
+                database_name: "synthetic".into(),
+                name: "Synthetic protected collection".into(),
+                description: None,
+                mapping: crate::mapping::BaseMapping::default(),
+                org_id: Some("org-a".into()),
+                account_id: None,
+                created_by: Some("tester".into()),
+                created_at: now_iso(),
+                updated_at: now_iso(),
+            },
+        );
+    }
+
     #[tokio::test]
     async fn protected_mutation_writes_an_atomic_audit_outbox_row() {
         let store = Store::connect(None).await.expect("memory store");
@@ -3175,10 +3615,310 @@ mod protected_audit_tests {
         };
         let error = store.set_document(
             "collection-1", "resource-1", json!({"status":"reserved"}),
-            SetDocumentOptions { merge: false, if_version: Some(99), audit: Some(json!({"operation_id":"op-2"})) },
+            SetDocumentOptions { merge: false, if_version: Some(99), audit: Some(audit("op-2", "sha256:stale")) },
         ).await.unwrap_err();
         assert!(matches!(error.code, StoreErrorCode::VersionConflict));
         let memory = store.memory().await.unwrap();
         assert_eq!(memory.protected_audit.len(), before, "no audit row may commit for a rejected mutation");
+        assert!(memory.protected_operations.is_empty(), "a rejected mutation must not claim an operation");
+    }
+
+    #[tokio::test]
+    async fn identical_protected_retry_returns_the_committed_outcome_without_duplicating_state() {
+        let store = Store::connect(None).await.expect("memory store");
+        protected_collection(&store).await;
+        let first = store
+            .set_document(
+                "collection-1",
+                "resource-1",
+                json!({"status": "reserved"}),
+                SetDocumentOptions {
+                    merge: false,
+                    if_version: Some(0),
+                    audit: Some(audit("operation-1", "sha256:same")),
+                },
+            )
+            .await
+            .expect("first protected mutation");
+        assert!(!first.replayed);
+        let second = store
+            .set_document(
+                "collection-1",
+                "resource-1",
+                json!({"status": "reserved"}),
+                SetDocumentOptions {
+                    merge: false,
+                    if_version: Some(0),
+                    audit: Some(audit("operation-1", "sha256:same")),
+                },
+            )
+            .await
+            .expect("replayed protected mutation");
+        assert!(second.replayed);
+        assert_eq!(second.doc.version, 1);
+        assert_eq!(second.doc.data, first.doc.data);
+        assert_eq!(second.audit_id, first.audit_id);
+        let memory = store.memory().await.expect("memory state");
+        assert_eq!(memory.protected_audit.len(), 1);
+        assert_eq!(memory.protected_operations.len(), 1);
+        assert_eq!(memory.documents.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn conflicting_protected_fingerprint_is_rejected_without_mutation() {
+        let store = Store::connect(None).await.expect("memory store");
+        protected_collection(&store).await;
+        store
+            .set_document(
+                "collection-1",
+                "resource-1",
+                json!({"status": "reserved"}),
+                SetDocumentOptions {
+                    merge: false,
+                    if_version: Some(0),
+                    audit: Some(audit("operation-1", "sha256:first")),
+                },
+            )
+            .await
+            .expect("first protected mutation");
+        let error = store
+            .set_document(
+                "collection-1",
+                "resource-1",
+                json!({"status": "allocated"}),
+                SetDocumentOptions {
+                    merge: false,
+                    if_version: Some(1),
+                    audit: Some(audit("operation-1", "sha256:different")),
+                },
+            )
+            .await
+            .expect_err("conflicting fingerprint must fail");
+        assert!(matches!(error.code, StoreErrorCode::Conflict));
+        let memory = store.memory().await.expect("memory state");
+        assert_eq!(memory.documents.len(), 1);
+        assert_eq!(memory.documents.values().next().unwrap().version, 1);
+        assert_eq!(memory.protected_audit.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn protected_mutation_requires_an_expected_version() {
+        let store = Store::connect(None).await.expect("memory store");
+        protected_collection(&store).await;
+        let error = store
+            .set_document(
+                "collection-1",
+                "resource-1",
+                json!({"status": "reserved"}),
+                SetDocumentOptions {
+                    merge: false,
+                    if_version: None,
+                    audit: Some(audit("operation-1", "sha256:same")),
+                },
+            )
+            .await
+            .expect_err("unconditional protected writes must fail closed");
+        assert!(matches!(error.code, StoreErrorCode::Invalid));
+        let memory = store.memory().await.expect("memory state");
+        assert!(memory.documents.is_empty());
+        assert!(memory.protected_audit.is_empty());
+    }
+
+    #[tokio::test]
+    async fn postgres_protected_operations_are_durable_idempotent_and_serialized() {
+        let Ok(url) = std::env::var("BASE_TEST_DATABASE_URL") else {
+            return;
+        };
+        if url.trim().is_empty() {
+            return;
+        }
+        let store = Store::connect_with_direct(Some(&url), Some(&url))
+            .await
+            .expect("postgres connect");
+        let suffix: String = crate::util::random_id().chars().take(8).collect();
+        let database = store
+            .create_database(CreateDatabaseInput {
+                name: format!("protected_{suffix}"),
+                description: None,
+                org_id: Some(format!("org-{suffix}")),
+                account_id: None,
+                created_by: Some("tester".into()),
+            })
+            .await
+            .expect("database");
+        let collection = store
+            .create_collection(CreateCollectionInput {
+                database_id: database.id.clone(),
+                database_name: database.name,
+                name: format!("resources_{suffix}"),
+                description: None,
+                mapping: BaseMapping::default(),
+                org_id: Some(format!("org-{suffix}")),
+                account_id: None,
+                created_by: Some("tester".into()),
+            })
+            .await
+            .expect("collection");
+        let collection_id = collection.id.clone();
+
+        let create_audit = audit("pg-create", "sha256:create");
+        let first = store.clone();
+        let second = store.clone();
+        let (left, right) = tokio::join!(
+            first.set_document(
+                &collection_id,
+                "resource-1",
+                json!({"status": "reserved", "quantity": 1}),
+                SetDocumentOptions {
+                    merge: false,
+                    if_version: Some(0),
+                    audit: Some(create_audit.clone()),
+                },
+            ),
+            second.set_document(
+                &collection_id,
+                "resource-1",
+                json!({"status": "reserved", "quantity": 1}),
+                SetDocumentOptions {
+                    merge: false,
+                    if_version: Some(0),
+                    audit: Some(create_audit),
+                },
+            )
+        );
+        let left = left.expect("concurrent identical create");
+        let right = right.expect("concurrent identical create replay");
+        assert_eq!(
+            usize::from(left.replayed) + usize::from(right.replayed),
+            1,
+            "exactly one concurrent create applies and the other replays"
+        );
+        assert_eq!(left.doc.version, 1);
+        assert_eq!(right.doc.version, 1);
+        let history = store
+            .protected_history(&collection_id, "resource-1", 10)
+            .await
+            .expect("history");
+        assert_eq!(history.len(), 1, "concurrent identical requests emit one audit row");
+
+        let update_audit = audit("pg-update", "sha256:update");
+        let first = store.clone();
+        let second = store.clone();
+        let (left, right) = tokio::join!(
+            first.set_document(
+                &collection_id,
+                "resource-1",
+                json!({"status": "allocated", "quantity": 1}),
+                SetDocumentOptions {
+                    merge: false,
+                    if_version: Some(1),
+                    audit: Some(update_audit.clone()),
+                },
+            ),
+            second.set_document(
+                &collection_id,
+                "resource-1",
+                json!({"status": "allocated", "quantity": 1}),
+                SetDocumentOptions {
+                    merge: false,
+                    if_version: Some(1),
+                    audit: Some(update_audit),
+                },
+            )
+        );
+        let left = left.expect("concurrent identical update");
+        let right = right.expect("concurrent identical update replay");
+        assert_eq!(usize::from(left.replayed) + usize::from(right.replayed), 1);
+        assert_eq!(left.doc.version, 2);
+        assert_eq!(right.doc.version, 2);
+
+        let conflict = store
+            .set_document(
+                &collection_id,
+                "resource-1",
+                json!({"status": "released"}),
+                SetDocumentOptions {
+                    merge: false,
+                    if_version: Some(2),
+                    audit: Some(audit("pg-update", "sha256:different")),
+                },
+            )
+            .await
+            .expect_err("conflicting operation fingerprint must fail");
+        assert!(matches!(conflict.code, StoreErrorCode::Conflict));
+
+        // A restart must not lose the durable operation outcome.
+        let restarted = Store::connect_with_direct(Some(&url), Some(&url))
+            .await
+            .expect("restart connect");
+        let replay = restarted
+            .set_document(
+                &collection_id,
+                "resource-1",
+                json!({"status": "allocated", "quantity": 1}),
+                SetDocumentOptions {
+                    merge: false,
+                    if_version: Some(1),
+                    audit: Some(audit("pg-update", "sha256:update")),
+                },
+            )
+            .await
+            .expect("durable replay after restart");
+        assert!(replay.replayed);
+        assert_eq!(replay.doc.version, 2);
+        assert_eq!(
+            restarted
+                .protected_history(&collection_id, "resource-1", 10)
+                .await
+                .expect("history after restart")
+                .len(),
+            2
+        );
+
+        // Force an audit uniqueness failure inside the same transaction: the
+        // document mutation must roll back and no operation may be left.
+        sqlx::query(
+            r#"INSERT INTO synapseone_base_protected_audit
+                 (audit_id, collection_id, document_id, operation_id,
+                  request_fingerprint, previous_version, record_version,
+                  envelope, before_state, after_state)
+               VALUES ($1,$2,$3,$4,$5,0,1,'{}'::jsonb,NULL,NULL)"#,
+        )
+        .bind(crate::util::random_id())
+        .bind(&collection_id)
+        .bind("audit-rollback")
+        .bind("pg-rollback")
+        .bind("sha256:rollback")
+        .execute(store.pool().expect("pg pool"))
+        .await
+        .expect("seed conflicting audit");
+        let failure = store
+            .set_document(
+                &collection_id,
+                "audit-rollback",
+                json!({"status": "reserved"}),
+                SetDocumentOptions {
+                    merge: false,
+                    if_version: Some(0),
+                    audit: Some(audit("pg-rollback", "sha256:rollback")),
+                },
+            )
+            .await
+            .expect_err("audit uniqueness must abort the transaction");
+        assert!(matches!(failure.code, StoreErrorCode::Conflict));
+        let document = store
+            .get_document(&collection_id, "audit-rollback")
+            .await
+            .expect("document lookup");
+        assert!(document.is_none(), "document insert must roll back with the audit");
+
+        store
+            .delete_collection(&collection.id)
+            .await
+            .expect("cleanup collection");
+        store
+            .delete_database(&database.id, true)
+            .await
+            .expect("cleanup database");
     }
 }

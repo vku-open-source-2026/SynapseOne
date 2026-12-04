@@ -343,6 +343,50 @@ Unknown id → `404 not_found`; stale version → `409 version_conflict`.
 - `limit` 1..1000 (default 100), `offset` ≥ 0 (default 0).
 - Returns an array of data-view documents in id order.
 
+## Protected mutations
+
+Some products need a document write that is atomically coupled to an
+authoritative audit record. Use the protected endpoint instead of the ordinary
+`PUT` when the write is a material business operation:
+
+```http
+PUT /v1/base/collections/{collection}/documents/{id}/protected
+x-synapseone-product: synapsecitysos
+If-Match: "3"
+
+{
+  "data": { "status": "reserved" },
+  "operation_id": "resource.reserve:boat-1:3:sha256:...",
+  "request_fingerprint": "sha256:...",
+  "audit_action": "resource.reserve",
+  "reason": "Flood response",
+  "correlation_id": "corr-1",
+  "product_metadata": { "dispatch_order_id": "d-1" }
+}
+```
+
+The server constructs the trusted actor, service actor, organization and target
+from verified gateway headers. Only a service credential may assert
+`x-synapseone-actor` / `x-synapseone-org` on behalf of a product user.
+
+Semantics:
+
+- `If-Match` (or `ifVersion`) is mandatory. Version `0` is create-only.
+- A document mutation and its audit row commit in one PostgreSQL transaction.
+- `(collection_id, operation_id)` is durable. Retrying the same operation with
+  the same `request_fingerprint` returns the previously committed document
+  version and audit id with `"replayed": true`; a different fingerprint returns
+  `409`.
+- The audit journal is separate from the ordinary document outbox/change feed.
+  Ordinary consumers never receive protected-audit events.
+- `GET .../protected-history` returns the reconstructable before/after history.
+  It requires a privileged service credential; ordinary collection readers are
+  rejected.
+
+The JavaScript SDK exposes `client.base.setProtectedDocument(...)` and
+`client.base.protectedHistory(...)`. The generic Tier-2 capability is
+`PUT /v1/capabilities/datasets/:id/records/:recordId/protected`.
+
 ## Queries
 
 `POST /v1/base/collections/:collection/query`

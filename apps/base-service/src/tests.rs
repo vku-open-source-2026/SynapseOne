@@ -4217,3 +4217,154 @@ fn runtime_multidb_repair_follows_the_applied_0008_timestamp() {
             .position(|(when, _)| *when == 1_797_000_000_001)
             .unwrap());
 }
+
+#[tokio::test]
+async fn protected_http_contract_replays_idempotently_and_restricts_history() {
+    let app = build_app(test_state().await);
+    let headers = user_headers("org-a", "user-1");
+    let collection = create_collection(
+        &app,
+        &headers,
+        json!({"name": "protected_docs"}),
+    )
+    .await;
+    let name = collection["name"].as_str().unwrap();
+    let path = format!("/v1/base/collections/{name}/documents/res-1/protected");
+    let payload = json!({
+        "data": {"status": "reserved", "quantity": 1},
+        "ifVersion": 0,
+        "operation_id": "http-op-1",
+        "request_fingerprint": "sha256:http-1",
+        "audit_action": "resource.reserve",
+        "reason": "test reservation",
+        "correlation_id": "corr-1"
+    });
+    let protected_headers = with_header(
+        headers.clone(),
+        "x-synapseone-product",
+        "synapsecitysos",
+    );
+    let (status, _, body) = call(
+        &app,
+        "PUT",
+        &path,
+        &protected_headers,
+        Some(payload.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["version"], 1);
+    assert_eq!(body["created"], true);
+    assert_eq!(body["replayed"], false);
+    assert_eq!(body["audit"]["operation_id"], "http-op-1");
+    assert!(body["audit"]["audit_id"].as_str().is_some());
+
+    // A lost response is retried with the original (now stale) version. The
+    // durable operation ledger must return the committed outcome, not a
+    // version conflict and not a duplicate mutation.
+    let (status, _, body) = call(&app, "PUT", &path, &protected_headers, Some(payload)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["version"], 1);
+    assert_eq!(body["replayed"], true);
+
+    let conflict = json!({
+        "data": {"status": "allocated"},
+        "ifVersion": 1,
+        "operation_id": "http-op-1",
+        "request_fingerprint": "sha256:different",
+        "audit_action": "resource.allocate"
+    });
+    let (status, _, body) = call(&app, "PUT", &path, &protected_headers, Some(conflict)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    let (status, _, body) = call(
+        &app,
+        "PUT",
+        &format!("/v1/base/collections/{name}/documents/res-2/protected"),
+        &headers,
+        Some(json!({
+            "data": {"status": "reserved"},
+            "ifVersion": 0,
+            "operation_id": "http-op-2",
+            "request_fingerprint": "sha256:http-2",
+            "audit_action": "resource.reserve"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let (status, _, body) = call(
+        &app,
+        "PUT",
+        &format!("/v1/base/collections/{name}/documents/res-2/protected"),
+        &protected_headers,
+        Some(json!({
+            "data": {"status": "reserved"},
+            "operation_id": "http-op-2",
+            "request_fingerprint": "sha256:http-2",
+            "audit_action": "resource.reserve"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PRECONDITION_REQUIRED, "{body}");
+
+    let history_path = format!("/v1/base/collections/{name}/documents/res-1/protected-history");
+    let (status, _, body) = call(&app, "GET", &history_path, &headers, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    let machine = with_header(key_headers("acct-1"), "x-synapseone-org", "org-a");
+    let (status, _, body) = call(&app, "GET", &history_path, &machine, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["items"].as_array().unwrap().len(), 1);
+    assert_eq!(body["items"][0]["operation_id"], "http-op-1");
+    assert_eq!(body["items"][0]["envelope"]["actor"], "user-1");
+}
+
+#[tokio::test]
+async fn protected_http_machine_caller_can_assert_a_verified_delegated_actor() {
+    let app = build_app(test_state().await);
+    let machine = with_header(key_headers("acct-1"), "x-synapseone-org", "org-a");
+    let collection = create_collection(
+        &app,
+        &machine,
+        json!({"name": "delegated_docs"}),
+    )
+    .await;
+    let name = collection["name"].as_str().unwrap();
+    let headers = with_header(
+        with_header(
+            machine,
+            "x-synapseone-product",
+            "synapsecitysos",
+        ),
+        "x-synapseone-actor",
+        "human-operator-1",
+    );
+    let (status, _, body) = call(
+        &app,
+        "PUT",
+        &format!("/v1/base/collections/{name}/documents/res-1/protected"),
+        &headers,
+        Some(json!({
+            "data": {"status": "reserved"},
+            "ifVersion": 0,
+            "operation_id": "delegated-op-1",
+            "request_fingerprint": "sha256:delegated",
+            "audit_action": "resource.reserve"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let history = with_header(key_headers("acct-1"), "x-synapseone-org", "org-a");
+    let (status, _, body) = call(
+        &app,
+        "GET",
+        &format!("/v1/base/collections/{name}/documents/res-1/protected-history"),
+        &history,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["items"][0]["envelope"]["actor"], "human-operator-1");
+    assert_eq!(body["items"][0]["envelope"]["service_actor"], "apikey:acct-1");
+}

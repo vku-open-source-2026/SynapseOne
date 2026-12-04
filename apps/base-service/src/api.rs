@@ -1924,9 +1924,39 @@ async fn put_protected_document(
     let body = parse_body(body)?;
     let data = parse_data_body(&body, Some(&collection.mapping), false, state.config.max_document_bytes).map_err(mapping_api_error)?;
     let product = header(&headers, "x-synapseone-product");
-    if product.is_empty() || product.chars().count() > 64 {
+    if product.is_empty()
+        || product.chars().count() > 64
+        || !product
+            .chars()
+            .all(|value| value.is_ascii_alphanumeric() || matches!(value, '-' | '_' | '.'))
+    {
         return Err(ApiError::code(StatusCode::BAD_REQUEST, "product_scope_required"));
     }
+    let machine_caller = is_machine_caller(&headers);
+    let asserted_actor = clean_header_value(&header(&headers, "x-synapseone-actor"))
+        .filter(|value| value != &principal.sub);
+    if asserted_actor.is_some() && !machine_caller {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "actor_assertion_not_allowed",
+            "Only a verified service credential may assert a delegated actor.",
+        ));
+    }
+    let asserted_org = clean_header_value(&header(&headers, "x-synapseone-org"))
+        .filter(|value| principal.org.as_deref() != Some(value.as_str()));
+    if asserted_org.is_some() && !machine_caller {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "organization_assertion_not_allowed",
+            "Only a verified service credential may assert a delegated organization.",
+        ));
+    }
+    let actor = asserted_actor.unwrap_or_else(|| principal.sub.clone());
+    let organization_id = collection
+        .org_id
+        .clone()
+        .or(asserted_org)
+        .or(principal.org.clone());
     let operation_id = body.get("operation_id").and_then(Value::as_str).unwrap_or("").trim().to_string();
     let fingerprint = body.get("request_fingerprint").and_then(Value::as_str).unwrap_or("").trim().to_string();
     let action = body.get("audit_action").and_then(Value::as_str).unwrap_or("").trim().to_string();
@@ -1944,10 +1974,14 @@ async fn put_protected_document(
         "schema_version": 1,
         "operation_id": operation_id,
         "request_fingerprint": fingerprint,
-        "actor": principal.sub,
-        "organization_id": collection.org_id.clone().or(principal.org.clone()),
+        "actor": actor,
+        "service_actor": if machine_caller { Some(principal.sub.clone()) } else { None },
+        "organization_id": organization_id,
+        "account_id": principal.account.clone().or_else(|| collection.account_id.clone()),
         "product": product,
         "action": action,
+        "target": { "collection": collection_name, "document_id": id.clone() },
+        "expected_version": if_version,
         "correlation_id": correlation,
         "reason": reason,
         "product_metadata": body.get("product_metadata").cloned().unwrap_or(Value::Null),
@@ -1966,8 +2000,67 @@ async fn put_protected_document(
         "id": result.doc.id,
         "version": result.doc.version,
         "created": result.created,
-        "audit": { "operation_id": audit["operation_id"], "committed": true },
+        "replayed": result.replayed,
+        "audit": {
+            "operation_id": audit["operation_id"],
+            "audit_id": result.audit_id,
+            "committed": true,
+            "replayed": result.replayed,
+        },
     })))
+}
+
+async fn get_protected_history(
+    State(state): State<AppState>,
+    Path(path): Path<Params>,
+    Query(params): Query<Params>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let database = requested_database(&path, &params)?;
+    let collection_name = path_param(&path, "collection")?;
+    let collection = load_collection(
+        &state,
+        &headers,
+        &params,
+        &collection_name,
+        database.as_deref(),
+    )
+    .await?;
+    let caller = resolve_caller(&headers);
+    if matches!(caller, Caller::Anon) {
+        return Err(ApiError::auth_required());
+    }
+    // Protected history is privileged evidence, not ordinary collection read
+    // data. Only an operator/machine credential may retrieve it in Base; the
+    // Tier-2 product gateway exposes a separately authorized admin view.
+    if !is_machine_caller(&headers) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "protected_history_forbidden",
+            "Protected history requires a privileged service credential.",
+        ));
+    }
+    let id = path_param(&path, "id")?;
+    let id = clean_doc_id(Some(&Value::String(id)))
+        .ok_or_else(|| ApiError::code(StatusCode::BAD_REQUEST, "invalid_document_id"))?;
+    let limit = params
+        .get("limit")
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(100)
+        .clamp(1, 200);
+    let items = state
+        .store
+        .protected_history(&collection.id, &id, limit)
+        .await
+        .map_err(store_error)?;
+    Ok(json_response(
+        StatusCode::OK,
+        json!({
+            "collection": collection.name,
+            "document_id": id,
+            "items": items,
+        }),
+    ))
 }
 
 async fn patch_document(
@@ -3679,6 +3772,10 @@ fn collection_routes() -> Router<AppState> {
         .route(
             "/collections/{collection}/documents/{id}/protected",
             axum::routing::put(put_protected_document),
+        )
+        .route(
+            "/collections/{collection}/documents/{id}/protected-history",
+            axum::routing::get(get_protected_history),
         )
         .route(
             "/collections/{collection}/documents/{id}",

@@ -60,3 +60,6 @@ Desktop.ini
 
 # server-local database dumps must never be committed
 backups/
+
+# Worktree-local task build output
+.task-target/

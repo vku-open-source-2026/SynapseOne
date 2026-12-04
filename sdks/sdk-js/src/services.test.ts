@@ -86,6 +86,15 @@ function payload(method: string, path: string, body: any): unknown {
       metric: 'cosine',
     };
   }
+  if (method === 'PUT' && p.endsWith('/protected')) {
+    return {
+      id: 'p1',
+      version: 2,
+      created: false,
+      replayed: true,
+      audit: { operation_id: 'op-1', audit_id: 'audit-1', committed: true, replayed: true },
+    };
+  }
   if (method !== 'GET' && p.startsWith('/v1/base/collections/parks/documents') && !p.endsWith(':batch')) {
     return {
       id: 'p1',
@@ -289,6 +298,31 @@ describe('SynapseBase', () => {
     await c.base.setDocument('parks', 'p1', { data: { a: 1 }, ifVersion: 2, merge: true });
     assert.equal(lastMethod, 'PUT');
     assert.deepEqual(JSON.parse(lastBody), { data: { a: 1 }, ifVersion: 2, merge: true });
+
+    const protectedResult = await c.base.setProtectedDocument('parks', 'p1', {
+      data: { status: 'reserved' },
+      ifVersion: 1,
+      operationId: 'op-1',
+      requestFingerprint: 'sha256:abc',
+      action: 'resource.reserve',
+      product: 'synapsecitysos',
+      reason: 'exercise',
+      correlationId: 'corr-1',
+    });
+    assert.equal(lastMethod, 'PUT');
+    assert.equal(lastPath, '/v1/base/collections/parks/documents/p1/protected');
+    assert.equal(lastHeaders['x-synapseone-product'], 'synapsecitysos');
+    assert.deepEqual(JSON.parse(lastBody), {
+      data: { status: 'reserved' },
+      ifVersion: 1,
+      operation_id: 'op-1',
+      request_fingerprint: 'sha256:abc',
+      audit_action: 'resource.reserve',
+      correlation_id: 'corr-1',
+      reason: 'exercise',
+    });
+    assert.equal(protectedResult.replayed, true);
+    assert.equal(protectedResult.audit.operation_id, 'op-1');
 
     await c.base.updateDocument('parks', 'p1', {
       data: { b: 2 },

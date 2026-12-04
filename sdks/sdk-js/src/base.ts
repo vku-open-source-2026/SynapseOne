@@ -77,6 +77,32 @@ export interface BaseDocument<T = Record<string, unknown>> {
   collection?: string;
 }
 
+export interface BaseProtectedMutationResult {
+  id: string;
+  version: number;
+  created: boolean;
+  replayed: boolean;
+  audit: {
+    operation_id: string;
+    audit_id: string | null;
+    committed: boolean;
+    replayed: boolean;
+  };
+}
+
+export interface BaseProtectedHistoryEntry {
+  audit_id: string;
+  operation_id: string;
+  request_fingerprint: string;
+  document_id: string;
+  previous_version: number;
+  record_version: number;
+  occurred_at: string;
+  envelope: Record<string, unknown>;
+  before_state: unknown;
+  after_state: unknown;
+}
+
 export interface BaseDatabaseInfo {
   id: string;
   name: string;
@@ -445,6 +471,72 @@ export class BaseService {
         ...(body.merge ? { merge: true } : {}),
       }),
     });
+  }
+
+  /**
+   * Authoritative protected document write.
+   *
+   * The server constructs the audit actor and tenant from the verified
+   * gateway identity; this method only supplies the caller-visible operation
+   * identity, request fingerprint, product scope and action. Reusing the same
+   * `operationId` with the same fingerprint returns the committed outcome;
+   * reusing it with a different fingerprint fails with a conflict.
+   *
+   * `product` is sent as the trusted `x-synapseone-product` header. It must be
+   * the product's registered stable id (for example `synapsecitysos`).
+   */
+  setProtectedDocument<T = Record<string, unknown>>(
+    collection: string,
+    id: string,
+    body: {
+      data?: Record<string, unknown>;
+      object?: T;
+      ifVersion: number;
+      operationId: string;
+      requestFingerprint: string;
+      action: string;
+      product: string;
+      correlationId?: string;
+      reason?: string;
+      productMetadata?: Record<string, unknown>;
+      /** Trusted service-to-service actor/tenant headers. Never accept these from a browser. */
+      headers?: Record<string, string>;
+    },
+  ): Promise<BaseProtectedMutationResult> {
+    if (!Number.isInteger(body.ifVersion) || body.ifVersion < 0) {
+      throw new Error('protected writes require a non-negative ifVersion');
+    }
+    if (!body.operationId?.trim() || !body.requestFingerprint?.trim() || !body.action?.trim() || !body.product?.trim()) {
+      throw new Error('protected writes require operationId, requestFingerprint, action and product');
+    }
+    return this.http.req(
+      `${this.collectionRoot}/${encodeURIComponent(collection)}/documents/${encodeURIComponent(id)}/protected`,
+      {
+        method: 'PUT',
+        headers: { ...(body.headers || {}), 'x-synapseone-product': body.product },
+        body: JSON.stringify({
+          ...writeBody(body),
+          ifVersion: body.ifVersion,
+          operation_id: body.operationId,
+          request_fingerprint: body.requestFingerprint,
+          audit_action: body.action,
+          ...(body.correlationId ? { correlation_id: body.correlationId } : {}),
+          ...(body.reason ? { reason: body.reason } : {}),
+          ...(body.productMetadata ? { product_metadata: body.productMetadata } : {}),
+        }),
+      },
+    );
+  }
+
+  /** Privileged reconstructable history for a protected document. */
+  protectedHistory(collection: string, id: string, opts: { limit?: number } = {}): Promise<{
+    collection: string;
+    document_id: string;
+    items: BaseProtectedHistoryEntry[];
+  }> {
+    return this.http.req(
+      `${this.collectionRoot}/${encodeURIComponent(collection)}/documents/${encodeURIComponent(id)}/protected-history${queryString({ limit: opts.limit })}`,
+    );
   }
 
   updateDocument<T = Record<string, unknown>>(
