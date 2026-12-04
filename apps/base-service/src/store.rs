@@ -2088,6 +2088,89 @@ impl Store {
         Ok(items)
     }
 
+    /// Bounded protected-audit journal listing used by historical
+    /// reconstruction. Callers must enforce privileged access.
+    pub async fn protected_audit_entries(
+        &self,
+        collection_id: &str,
+        before: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<Value>, StoreError> {
+        let limit = limit.clamp(1, 5_000);
+        if let Some(pool) = self.pool() {
+            let rows = sqlx::query(
+                r#"SELECT audit_id, org_id, account_id, collection_id, document_id,
+                          operation_id, request_fingerprint, previous_version,
+                          record_version, occurred_at, envelope, before_state, after_state,
+                          previous_hash, entry_hash
+                   FROM synapseone_base_protected_audit
+                   WHERE collection_id = $1
+                     AND ($2::timestamptz IS NULL OR occurred_at <= $2::timestamptz)
+                   ORDER BY occurred_at ASC, audit_id ASC
+                   LIMIT $3"#,
+            )
+            .bind(collection_id)
+            .bind(before)
+            .bind(limit)
+            .fetch_all(pool)
+            .await
+            .map_err(|error| StoreError::invalid(error.to_string()))?;
+            let mut items = Vec::with_capacity(rows.len());
+            for row in rows {
+                let occurred: DateTime<Utc> = row
+                    .try_get("occurred_at")
+                    .map_err(|error| StoreError::invalid(error.to_string()))?;
+                items.push(json!({
+                    "audit_id": row.try_get::<String, _>("audit_id").map_err(|error| StoreError::invalid(error.to_string()))?,
+                    "org_id": row.try_get::<Option<String>, _>("org_id").ok().flatten(),
+                    "collection_id": row.try_get::<String, _>("collection_id").map_err(|error| StoreError::invalid(error.to_string()))?,
+                    "document_id": row.try_get::<String, _>("document_id").map_err(|error| StoreError::invalid(error.to_string()))?,
+                    "operation_id": row.try_get::<String, _>("operation_id").map_err(|error| StoreError::invalid(error.to_string()))?,
+                    "occurred_at": iso(&occurred),
+                    "envelope": row.try_get::<Value, _>("envelope").map_err(|error| StoreError::invalid(error.to_string()))?,
+                    "after_state": row.try_get::<Option<Value>, _>("after_state").ok().flatten(),
+                    "entry_hash": row.try_get::<Option<String>, _>("entry_hash").ok().flatten(),
+                }));
+            }
+            return Ok(items);
+        }
+        let memory = self.memory().await.expect("memory store");
+        let before_ms = before.and_then(parse_js_date);
+        let mut items: Vec<Value> = memory
+            .protected_audit
+            .iter()
+            .filter(|row| row.get("collection_id").and_then(Value::as_str) == Some(collection_id))
+            .filter(|row| {
+                before_ms.is_none()
+                    || row
+                        .get("occurred_at")
+                        .and_then(Value::as_str)
+                        .and_then(parse_js_date)
+                        .map(|at| at <= before_ms.unwrap())
+                        .unwrap_or(false)
+            })
+            .map(|row| {
+                json!({
+                    "audit_id": row.get("audit_id"),
+                    "org_id": row.get("org_id"),
+                    "collection_id": row.get("collection_id"),
+                    "document_id": row.get("document_id"),
+                    "operation_id": row.get("operation_id"),
+                    "occurred_at": row.get("occurred_at"),
+                    "envelope": row.get("envelope"),
+                    "after_state": row.get("after_state"),
+                    "entry_hash": row.get("entry_hash"),
+                })
+            })
+            .collect();
+        items.sort_by(|left, right| {
+            left.get("occurred_at").and_then(Value::as_str)
+                .cmp(&right.get("occurred_at").and_then(Value::as_str))
+        });
+        items.truncate(limit as usize);
+        Ok(items)
+    }
+
     /// Recompute the protected audit hash chain for one collection. Any
     /// rewritten, reordered or deleted entry is detected.
     pub async fn verify_protected_audit_chain(
