@@ -78,6 +78,8 @@ reads which key (audited from source):
 | `IAM_API_KEY_PEPPER` | — (plain SHA-256) | HMAC pepper for API-key/refresh-token hashes at rest; keys created before the pepper still verify (legacy fallback) |
 | `IAM_MFA_ENCRYPTION_KEY` | — (HKDF of `IAM_JWT_SECRET`) | 32-byte key (hex/base64) sealing TOTP secrets with AES-256-GCM. Set it explicitly in production. Existing seals made with the legacy HKDF key remain readable (fallback); new seals use this key. Keep the old key available until all users re-enrol. |
 | `IAM_MFA_ISSUER` | `SynapseOne` | issuer label in the `otpauth://` URL shown by authenticator apps |
+| `SIGNING_KEY_ENCRYPTION_KEY` | — (MFA/JWT fallback for dev) | 32-byte key (hex/base64) sealing detached-signing private keys with AES-256-GCM; set explicitly in production and keep it outside database backups |
+| `SIGNING_TSA_URL` / `SIGNING_TSA_CA_FILE` / `SIGNING_TSA_CA_PEM` | — | RFC 3161 TSA endpoint (HTTPS) and its CA chain; when set, every signature requests a trusted timestamp. `SIGNING_TSA_REQUIRED=true` fails signing if no valid token is obtained. See `docs/signing-tsa-phase2.md`. |
 | `IAM_LOGIN_MAX_FAILURES` / `IAM_LOGIN_LOCKOUT_SECONDS` | `5` / `900` | consecutive wrong passwords or MFA codes before a temporary lock (`429 account_locked` + `Retry-After`); org admins can `POST /v1/users/:id/unlock` |
 | `IAM_LOGIN_RATE_LIMIT_PER_MIN` / `IAM_MFA_RATE_LIMIT_PER_MIN` | `60` / `60` | per-IP request ceiling on `POST /v1/auth/login` and on the MFA, MFA-reset and unlock routes (`429 rate_limited`); complements the per-user lockout |
 | `AUDIT_RETENTION_DAYS` | `0` (disabled) | hourly purge of `audit_log` rows older than N days (batched, clamped 1–3650); prod e.g. `180` |

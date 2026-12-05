@@ -62,9 +62,26 @@ export interface SignatureEnvelope {
   signer: SigningSigner;
   keyFingerprint: string;
   signature: string;
+  /**
+   * RFC 3161 token over the raw signature bytes. It is deliberately outside
+   * the signed header so envelopes without a timestamp (and independent
+   * verifiers) remain compatible.
+   */
+  timestamp?: {
+    type: 'RFC3161';
+    status: 'none' | 'valid' | 'invalid' | 'failed';
+    token?: string;
+    genTime?: string;
+    tsa?: string;
+    hashAlgorithm?: string;
+    messageImprint?: string;
+    verifiedAt?: string;
+    error?: string;
+    certChainPem?: string;
+  };
 }
 
-export type SignatureEnvelopeHeader = Omit<SignatureEnvelope, 'signature'>;
+export type SignatureEnvelopeHeader = Omit<SignatureEnvelope, 'signature' | 'timestamp'>;
 
 export interface GeneratedKeyMaterial {
   algorithm: SigningAlgorithm;
@@ -335,6 +352,17 @@ export function validateEnvelope(raw: unknown): { envelope: SignatureEnvelope } 
   try { normalizePayloadHash(value.payloadHash); } catch { return { error: 'invalid payloadHash' }; }
   if (typeof value.signedAt !== 'string' || !Number.isFinite(Date.parse(value.signedAt))) return { error: 'invalid signedAt' };
   if (!value.signer || typeof value.signer !== 'object') return { error: 'invalid signer' };
+  if (value.timestamp !== undefined) {
+    const timestamp = value.timestamp;
+    if (!timestamp || typeof timestamp !== 'object' || Array.isArray(timestamp)) return { error: 'invalid timestamp' };
+    const ts = timestamp as Record<string, unknown>;
+    if (ts.type !== 'RFC3161') return { error: 'unsupported timestamp type' };
+    if (!['none', 'valid', 'invalid', 'failed'].includes(String(ts.status))) return { error: 'invalid timestamp status' };
+    if (ts.token !== undefined && typeof ts.token !== 'string') return { error: 'invalid timestamp token' };
+    if (ts.genTime !== undefined && (typeof ts.genTime !== 'string' || !Number.isFinite(Date.parse(ts.genTime)))) {
+      return { error: 'invalid timestamp genTime' };
+    }
+  }
   return { envelope: value as unknown as SignatureEnvelope };
 }
 
@@ -348,7 +376,7 @@ export function verifyEnvelope(
     try { expected = normalizePayloadHash(options.payloadHash); } catch { return { valid: false, reason: 'invalid_payload_hash' }; }
     if (expected !== envelope.payloadHash) return { valid: false, reason: 'payload_mismatch' };
   }
-  const { signature, ...header } = envelope;
+  const { signature, timestamp: _timestamp, ...header } = envelope;
   const ok = verifyDigest(header.algorithm, publicKeyPem, signingInput(header as SignatureEnvelopeHeader), signature);
   return ok ? { valid: true } : { valid: false, reason: 'signature_invalid' };
 }

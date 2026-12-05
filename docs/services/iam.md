@@ -50,8 +50,12 @@ logs a warning. `ed25519` is the default; RSA-PSS-3072 and ECDSA P-256 are
 available for interoperability. JSON is canonicalised with RFC 8785 (JCS), and
 large artifacts submit a `sha256:<hex>` digest. Rotation retires the previous
 version without invalidating history; revocation marks all envelopes from that
-key untrusted. The local provider is intentionally replaceable by a KMS/HSM
-adapter; envelopes stay provider-neutral.
+key untrusted unless a valid RFC 3161 timestamp proves the signature predates
+the revocation. Set `SIGNING_TSA_URL` and the TSA CA (`SIGNING_TSA_CA_PEM` or
+`SIGNING_TSA_CA_FILE`) to enable timestamps; `SIGNING_TSA_REQUIRED=true` makes
+them mandatory. The local provider is intentionally replaceable by a KMS/HSM
+adapter; envelopes stay provider-neutral. See
+[the phase-2 guide](../signing-tsa-phase2.md).
 
 ## Important semantics and limits
 

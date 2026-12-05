@@ -66,6 +66,10 @@ export const signingSignatures = pgTable(
     purpose: text('purpose'),
     envelope: jsonb('envelope').$type<Record<string, unknown>>().notNull(),
     signedAt: timestamp('signed_at', { withTimezone: true }).notNull(),
+    /** none | valid | invalid | failed (RFC 3161). */
+    timestampStatus: text('timestamp_status').notNull().default('none'),
+    timestampGenTime: timestamp('timestamp_gen_time', { withTimezone: true }),
+    timestampTsa: text('timestamp_tsa'),
     signerUserId: text('signer_user_id'),
     signerAccountId: text('signer_account_id'),
     signerKind: text('signer_kind').notNull(),

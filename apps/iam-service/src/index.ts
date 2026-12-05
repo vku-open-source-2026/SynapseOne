@@ -62,8 +62,12 @@ import {
 import {
   buildEnvelope, describePayload, generateKeyMaterial, newSignatureId, normalizePayloadHash,
   sealPrivateKey, validateEnvelope, verifyEnvelope,
-  type SignaturePayloadType, type SigningAlgorithm,
+  type SignatureEnvelope, type SignaturePayloadType, type SigningAlgorithm,
 } from './signing';
+import {
+  requestTimestamp, tsaConfigured, tsaRequired, verifyTimestamp,
+  TimestampError, type TimestampInfo,
+} from './timestamp';
 import { decideForPrincipal, managedPolicyList, MANAGED_POLICIES, type PrincipalInput } from './authz';
 import { secretsEqual, hashCandidates, withTransaction } from './db';
 import {
@@ -3723,6 +3727,9 @@ async function auditMutation(req: express.Request, action: string, resource: str
     payloadHash: record.payload_hash,
     ...(record.purpose ? { purpose: record.purpose } : {}),
     signedAt: record.signed_at,
+    timestampStatus: record.timestamp_status || 'none',
+    ...(record.timestamp_gen_time ? { timestampGenTime: record.timestamp_gen_time } : {}),
+    ...(record.timestamp_tsa ? { timestampTsa: record.timestamp_tsa } : {}),
     signerKind: record.signer_kind,
     ...(record.signer_user_id ? { signerUserId: record.signer_user_id } : {}),
     ...(record.signer_account_id ? { signerAccountId: record.signer_account_id } : {}),
@@ -3926,28 +3933,48 @@ async function auditMutation(req: express.Request, action: string, resource: str
         payload: payload as { payloadType: SignaturePayloadType; payloadHash: string },
         purpose,
       });
+      let timestamp: TimestampInfo = { type: 'RFC3161', status: 'none' };
+      if (tsaRequired() && !tsaConfigured()) {
+        return res.status(503).json({ error: 'timestamp_required', message: 'SIGNING_TSA_REQUIRED is enabled but SIGNING_TSA_URL is not configured' });
+      }
+      if (tsaConfigured()) {
+        try {
+          timestamp = await requestTimestamp(envelope.signature);
+        } catch (error: any) {
+          const code = error instanceof TimestampError ? error.code : 'tsa_unavailable';
+          timestamp = { type: 'RFC3161', status: 'failed', error: code };
+          if (tsaRequired()) {
+            return res.status(503).json({ error: 'timestamp_required', message: 'a trusted timestamp could not be obtained', code });
+          }
+        }
+      }
+      const stampedEnvelope: SignatureEnvelope = { ...envelope, timestamp };
       await createSigningSignatureRecord({
         id: signatureId,
         org_id: org,
         key_id: key.id,
-        payload_type: envelope.payloadType,
-        payload_hash: envelope.payloadHash,
-        ...(envelope.purpose ? { purpose: envelope.purpose } : {}),
-        envelope: envelope as unknown as Record<string, unknown>,
-        signed_at: envelope.signedAt,
+        payload_type: stampedEnvelope.payloadType,
+        payload_hash: stampedEnvelope.payloadHash,
+        ...(stampedEnvelope.purpose ? { purpose: stampedEnvelope.purpose } : {}),
+        envelope: stampedEnvelope as unknown as Record<string, unknown>,
+        signed_at: stampedEnvelope.signedAt,
+        timestamp_status: timestamp.status,
+        ...(timestamp.genTime ? { timestamp_gen_time: timestamp.genTime } : {}),
+        ...(timestamp.tsa ? { timestamp_tsa: timestamp.tsa } : {}),
         ...(signerUserId ? { signer_user_id: signerUserId } : {}),
         ...(signerAccount ? { signer_account_id: signerAccount } : {}),
-        signer_kind: envelope.signer.kind,
+        signer_kind: stampedEnvelope.signer.kind,
         created_at: new Date().toISOString(),
       });
       await auditMutation(req, 'signing:sign', `signature:${signatureId}`, {
-        org, keyId: key.id, keyVersion: key.version, payloadType: envelope.payloadType,
-        payloadHash: envelope.payloadHash, purpose,
+        org, keyId: key.id, keyVersion: key.version, payloadType: stampedEnvelope.payloadType,
+        payloadHash: stampedEnvelope.payloadHash, purpose, timestampStatus: timestamp.status,
+        ...(timestamp.genTime ? { timestampGenTime: timestamp.genTime } : {}),
       });
       noStore(res);
       // The sign response is the envelope itself: clients can POST it straight
       // back to /verify. The immutable audit record is available by id.
-      res.status(201).json(envelope);
+      res.status(201).json(stampedEnvelope);
     } catch (error: any) {
       console.error('[iam][signing] sign failed:', error?.message || error);
       return res.status(500).json({ error: 'signing_failed', message: 'the signature could not be produced' });
@@ -3984,12 +4011,47 @@ async function auditMutation(req: express.Request, action: string, resource: str
     const verdict = verifyEnvelope(envelope, key.public_key_pem, {
       ...(suppliedHash ? { payloadHash: suppliedHash } : {}),
     });
-    // Without an external trusted timestamp we cannot prove a signature
-    // predates a key revocation, so a revoked key makes every envelope
-    // untrusted even though the historical math still verifies.
-    const trusted = verdict.valid && key.status !== 'revoked';
+    let timestamp: TimestampInfo;
+    try {
+      timestamp = await verifyTimestamp(envelope.signature, envelope.timestamp);
+    } catch (error: any) {
+      timestamp = {
+        type: 'RFC3161',
+        status: 'invalid',
+        error: error instanceof TimestampError ? error.code : 'tsa_invalid_token',
+      };
+    }
+    const timestampValid = timestamp.status === 'valid';
+    const timestampMs = timestamp.genTime ? Date.parse(timestamp.genTime) : Number.NaN;
+    const revokedMs = key.revoked_at ? Date.parse(key.revoked_at) : Number.NaN;
+    const skewMs = Math.max(0, Math.floor(Number(process.env.SIGNING_TSA_CLOCK_SKEW_MS) || 300_000));
+    let trusted = false;
     let reason = verdict.reason;
-    if (!reason && key.status === 'revoked') reason = 'key_revoked';
+    if (!verdict.valid) {
+      // Cryptographic failure wins over timestamp policy.
+    } else if (key.status === 'revoked') {
+      // A revoked key is only historically trustworthy when a valid TSA token
+      // proves the signature existed before the revocation moment.
+      if (!timestampValid || !Number.isFinite(timestampMs)) {
+        reason = 'key_revoked_without_valid_timestamp';
+      } else if (!Number.isFinite(revokedMs)) {
+        reason = 'key_revoked_without_revocation_time';
+      } else if (timestampMs > revokedMs + skewMs) {
+        reason = 'timestamp_after_revocation';
+      } else {
+        trusted = true;
+      }
+    } else if (timestamp.status === 'invalid') {
+      // A token exists but does not verify against the signature. Treat that
+      // as evidence tampering, even when timestamps are optional.
+      reason = 'timestamp_invalid';
+    } else if (tsaRequired() && !timestampValid) {
+      reason = 'timestamp_required';
+    } else {
+      // Optional TSA: a network outage leaves the signature valid but without
+      // trusted time; a revoked key still requires a valid token above.
+      trusted = true;
+    }
     noStore(res);
     res.json({
       valid: verdict.valid,
@@ -4001,6 +4063,12 @@ async function auditMutation(req: express.Request, action: string, resource: str
       payloadHash: envelope.payloadHash,
       signedAt: envelope.signedAt,
       signer: envelope.signer,
+      timestampStatus: timestamp.status,
+      timestampValid,
+      ...(timestamp.genTime ? { timestampGenTime: timestamp.genTime } : {}),
+      ...(timestamp.tsa ? { timestampTsa: timestamp.tsa } : {}),
+      ...(timestamp.messageImprint ? { timestampMessageImprint: timestamp.messageImprint } : {}),
+      ...(timestamp.error ? { timestampError: timestamp.error } : {}),
     });
   });
 
@@ -4019,7 +4087,12 @@ async function auditMutation(req: express.Request, action: string, resource: str
     if (!Number.isInteger(limit) || limit < 1 || limit > 200 || !Number.isInteger(offset) || offset < 0 || offset > 100_000) {
       return res.status(400).json({ error: 'invalid_page' });
     }
-    const result = await listSigningSignatureRecords(org, { keyId, payloadHash, limit, offset });
+    const timestampStatus = typeof req.query.timestampStatus === 'string' && req.query.timestampStatus
+      ? req.query.timestampStatus.toLowerCase() : undefined;
+    if (timestampStatus && !['none', 'valid', 'invalid', 'failed'].includes(timestampStatus)) {
+      return res.status(400).json({ error: 'invalid_timestampStatus' });
+    }
+    const result = await listSigningSignatureRecords(org, { keyId, payloadHash, timestampStatus, limit, offset });
     noStore(res);
     res.json({ items: result.items.map(signingSignatureView), total: result.total, limit, offset });
   });

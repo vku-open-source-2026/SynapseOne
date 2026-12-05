@@ -242,22 +242,26 @@ envelope beside that artifact.
 - `GET /v1/signing/keys/:id` → public key and lifecycle metadata.
 - `POST /v1/signing/keys/:id/rotate {algorithm?}` → `201` successor version;
   the previous key becomes `retired` but historical envelopes still verify.
-- `POST /v1/signing/keys/:id/revoke {reason}` → revokes a key; every envelope
-  from that key is thereafter reported as `trusted:false` (no trusted timestamp
-  is available, so revocation is conservative).
+- `POST /v1/signing/keys/:id/revoke {reason}` → revokes a key. Without a valid
+  RFC 3161 timestamp every envelope from that key is `trusted:false`. With a
+  valid token whose `genTime` predates the revocation (5-minute skew by
+  default), historical envelopes remain `trusted:true`; a token issued after
+  revocation is rejected as `timestamp_after_revocation`.
 - `POST /v1/signing/sign {keyId|keyName, payload|payloadText|payloadBase64|payloadHash, payloadType?, purpose?}`
   → `201` envelope. JSON payloads are canonicalised with RFC 8785 (JCS); large
   objects (files, snapshots) should send their `sha256:<hex>` digest as
   `payloadHash` instead of the bytes.
 - `POST /v1/signing/verify {envelope, payloadHash?|payload?}` →
-  `{valid, trusted, keyStatus, reason?, payloadHash, signedAt, signer}`.
-  `valid` is cryptographic validity; `trusted` additionally requires a
-  non-revoked key.
-- `GET /v1/signing/signatures?keyId=&payloadHash=&limit=&offset=` → immutable
-  envelope audit records for the caller's organization.
+  `{valid, trusted, keyStatus, reason?, payloadHash, signedAt, signer,
+  timestampStatus, timestampValid, timestampGenTime?, timestampTsa?}`.
+  `valid` is cryptographic validity; `trusted` applies the key-revocation and
+  timestamp policy.
+- `GET /v1/signing/signatures?keyId=&payloadHash=&timestampStatus=&limit=&offset=`
+  → immutable envelope audit records for the caller's organization.
 - `GET /v1/signing/signatures/:id` → one envelope record.
 
-Envelope (all fields except `signature` are covered by the signature):
+Envelope (all fields except `signature` and `timestamp` are covered by the
+signature; `timestamp` is a detached RFC 3161 token over the signature bytes):
 
 ```json
 {
@@ -274,7 +278,18 @@ Envelope (all fields except `signature` are covered by the signature):
   "signedAt": "2026-12-05T18:00:00.000Z",
   "signer": {"kind": "user", "orgId": "<uuid>", "userId": "<uuid>"},
   "keyFingerprint": "sha256:<64 hex>",
-  "signature": "<base64url>"
+  "signature": "<base64url>",
+  "timestamp": {
+    "type": "RFC3161",
+    "status": "valid",
+    "token": "<base64 DER TimeStampResp>",
+    "genTime": "2026-12-05T18:00:01.000Z",
+    "tsa": "CN=...,O=...",
+    "hashAlgorithm": "sha256",
+    "messageImprint": "sha256:<64 hex>",
+    "verifiedAt": "2026-12-05T18:00:02.000Z",
+    "certChainPem": "-----BEGIN CERTIFICATE-----..."
+  }
 }
 ```
 
@@ -286,8 +301,18 @@ Operational notes:
 - The local provider is suitable for a single-node deployment; for regulated
   signing, implement the KMS/HSM adapter (`SIGNING_PROVIDER=kms`) and keep the
   private key non-exportable. Envelopes are provider-neutral.
-- No RFC 3161 timestamp is produced. For long-term legal validation, add a TSA
-  token to the envelope in Tier-2 or enable a KMS/TSA adapter.
+- RFC 3161 is optional. Set `SIGNING_TSA_URL` (HTTPS) and either
+  `SIGNING_TSA_CA_PEM` or `SIGNING_TSA_CA_FILE` to request a token after every
+  signature. `SIGNING_TSA_REQUIRED=true` fails the signing request when no
+  valid token can be obtained; with the default `false`, the envelope is
+  stamped `timestamp.status=failed` but remains usable for non-revoked keys.
+  Basic auth is supported with `SIGNING_TSA_USERNAME`/`SIGNING_TSA_PASSWORD`.
+- The timestamp is over the raw signature value. It is outside the signed
+  header, so envelopes without a timestamp continue to verify. `genTime` is
+  compared with `revokedAt` (default clock skew 5 minutes,
+  `SIGNING_TSA_CLOCK_SKEW_MS`). See
+  [the phase-2 production guide](signing-tsa-phase2.md) for a licensed
+  TSA/HSM/LTV rollout.
 - Keys and signatures are tenant-scoped by organization id; a valid envelope
   cannot be read or verified by another organization.
 

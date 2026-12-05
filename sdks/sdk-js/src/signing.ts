@@ -42,6 +42,18 @@ export interface SignatureEnvelope {
   signer: { kind: 'user' | 'service'; orgId: string; userId?: string; accountId?: string };
   keyFingerprint: string;
   signature: string;
+  timestamp?: {
+    type: 'RFC3161';
+    status: 'none' | 'valid' | 'invalid' | 'failed';
+    token?: string;
+    genTime?: string;
+    tsa?: string;
+    hashAlgorithm?: string;
+    messageImprint?: string;
+    verifiedAt?: string;
+    error?: string;
+    certChainPem?: string;
+  };
 }
 
 export interface SignInput {
@@ -73,6 +85,12 @@ export interface SignatureVerification {
   payloadHash: string;
   signedAt: string;
   signer: SignatureEnvelope['signer'];
+  timestampStatus?: 'none' | 'valid' | 'invalid' | 'failed';
+  timestampValid?: boolean;
+  timestampGenTime?: string;
+  timestampTsa?: string;
+  timestampMessageImprint?: string;
+  timestampError?: string;
 }
 
 export class SigningService {
@@ -124,10 +142,11 @@ export class SigningService {
     });
   }
 
-  listSignatures(query: { keyId?: string; payloadHash?: string; limit?: number; offset?: number } = {}) {
+  listSignatures(query: { keyId?: string; payloadHash?: string; timestampStatus?: string; limit?: number; offset?: number } = {}) {
     const search = new URLSearchParams();
     if (query.keyId) search.set('keyId', query.keyId);
     if (query.payloadHash) search.set('payloadHash', query.payloadHash);
+    if (query.timestampStatus) search.set('timestampStatus', query.timestampStatus);
     if (query.limit !== undefined) search.set('limit', String(query.limit));
     if (query.offset !== undefined) search.set('offset', String(query.offset));
     const suffix = search.toString() ? `?${search.toString()}` : '';

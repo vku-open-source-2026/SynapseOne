@@ -2415,6 +2415,9 @@ export interface SigningSignatureRecord {
   purpose?: string;
   envelope: Record<string, unknown>;
   signed_at: string;
+  timestamp_status: string;
+  timestamp_gen_time?: string;
+  timestamp_tsa?: string;
   signer_user_id?: string;
   signer_account_id?: string;
   signer_kind: string;
@@ -2452,6 +2455,9 @@ function signingSignatureRow(r: any): SigningSignatureRecord {
     ...(r.purpose ? { purpose: r.purpose } : {}),
     envelope: (r.envelope || {}) as Record<string, unknown>,
     signed_at: iso(r.signedAt) || new Date().toISOString(),
+    timestamp_status: r.timestampStatus || 'none',
+    ...(r.timestampGenTime ? { timestamp_gen_time: iso(r.timestampGenTime) } : {}),
+    ...(r.timestampTsa ? { timestamp_tsa: r.timestampTsa } : {}),
     ...(r.signerUserId ? { signer_user_id: r.signerUserId } : {}),
     ...(r.signerAccountId ? { signer_account_id: r.signerAccountId } : {}),
     signer_kind: r.signerKind || 'service',
@@ -2673,6 +2679,9 @@ export async function createSigningSignatureRecord(input: SigningSignatureRecord
       purpose: input.purpose || null,
       envelope: input.envelope,
       signedAt: new Date(input.signed_at),
+      timestampStatus: input.timestamp_status || 'none',
+      timestampGenTime: input.timestamp_gen_time ? new Date(input.timestamp_gen_time) : null,
+      timestampTsa: input.timestamp_tsa || null,
       signerUserId: input.signer_user_id || null,
       signerAccountId: input.signer_account_id || null,
       signerKind: input.signer_kind,
@@ -2696,7 +2705,7 @@ export async function getSigningSignatureRecord(orgId: string, id: string): Prom
 
 export async function listSigningSignatureRecords(
   orgId: string,
-  opts: { keyId?: string; payloadHash?: string; limit?: number; offset?: number } = {},
+  opts: { keyId?: string; payloadHash?: string; timestampStatus?: string; limit?: number; offset?: number } = {},
 ): Promise<{ items: SigningSignatureRecord[]; total: number }> {
   const limit = Math.min(Math.max(Math.floor(Number(opts.limit) || 50), 1), 200);
   const offset = Math.min(Math.max(Math.floor(Number(opts.offset) || 0), 0), 100_000);
@@ -2705,6 +2714,7 @@ export async function listSigningSignatureRecords(
     const conditions = [eq(schema.signingSignatures.orgId, orgId)];
     if (opts.keyId) conditions.push(eq(schema.signingSignatures.keyId, opts.keyId));
     if (opts.payloadHash) conditions.push(eq(schema.signingSignatures.payloadHash, opts.payloadHash));
+    if (opts.timestampStatus) conditions.push(eq(schema.signingSignatures.timestampStatus, opts.timestampStatus));
     const where = and(...conditions);
     const totalRows = await db.select({ n: sql<number>`count(*)::int` }).from(schema.signingSignatures).where(where);
     const rows = await db.select().from(schema.signingSignatures).where(where)
@@ -2715,6 +2725,7 @@ export async function listSigningSignatureRecords(
     .filter((row) => row.org_id === orgId)
     .filter((row) => !opts.keyId || row.key_id === opts.keyId)
     .filter((row) => !opts.payloadHash || row.payload_hash === opts.payloadHash)
+    .filter((row) => !opts.timestampStatus || row.timestamp_status === opts.timestampStatus)
     .sort((a, b) => String(b.signed_at).localeCompare(String(a.signed_at)));
   return { items: rows.slice(offset, offset + limit), total: rows.length };
 }

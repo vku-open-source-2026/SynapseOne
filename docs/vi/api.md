@@ -129,6 +129,11 @@ envelope công khai cạnh tệp/báo cáo.
 - `POST /v1/signing/verify {envelope,payloadHash?|payload?}` →
   `{valid,trusted,keyStatus,reason?}`. `valid` là kiểm tra mật mã; `trusted`
   yêu cầu khóa chưa bị thu hồi.
+- Envelope có thể mang `timestamp` RFC 3161 (`type`, `status`, `genTime`,
+  `tsa`, `token`). Đặt `SIGNING_TSA_URL` + CA (`SIGNING_TSA_CA_PEM` hoặc
+  `SIGNING_TSA_CA_FILE`) để bật. `trusted` của khóa đã thu hồi chỉ true khi
+  timestamp hợp lệ có `genTime` trước `revoked_at` (sai lệch mặc định 5 phút).
+  Xem [hướng dẫn giai đoạn 2](../signing-tsa-phase2.md).
 - `GET /v1/signing/signatures` / `GET /v1/signing/signatures/:id` → nhật ký
   envelope theo tenant.
 

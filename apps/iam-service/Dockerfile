@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 VKU.VIC
 FROM node:20-alpine
+# RFC 3161 timestamp request/verify uses the audited openssl ts CLI.
+RUN apk add --no-cache openssl
 WORKDIR /app
 COPY apps/iam-service/package.json apps/iam-service/package-lock.json ./
 RUN npm ci

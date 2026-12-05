@@ -8,6 +8,13 @@ Format based on Keep a Changelog; versioning follows SemVer.
 ## [Unreleased]
 
 ### Added
+- **RFC 3161 trusted timestamps for signatures.** IAM can request and verify an
+  RFC 3161 token over each detached signature, store it in the envelope and
+  expose `timestampStatus`. Revoked keys now keep historical trust only when a
+  valid token predates `revokedAt`; without one the conservative
+  `trusted:false` behavior remains. Local OpenSSL TSA tests cover request,
+  verification, tampering and revocation cutoffs; see
+  `docs/signing-tsa-phase2.md` for the licensed TSA/HSM/LTV rollout.
 - **Tier-1 detached digital signatures.** IAM now owns signing-key lifecycle and
   detached Ed25519/RSA-PSS/ECDSA envelopes over RFC 8785 canonical JSON or a
   SHA-256 file digest. Private keys are AES-256-GCM sealed before persistence;
