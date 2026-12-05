@@ -3693,10 +3693,10 @@ async function auditMutation(req: express.Request, action: string, resource: str
   // write authority within the caller's organization. Rate-limit the whole
   // namespace: verify is a hot path for receiving products and sign is an
   // authorization-bearing mutation.
-  app.use('/v1/signing', rateLimit(
+  const signingLimiter = rateLimit(
     Math.max(1, Math.floor(Number(process.env.IAM_SIGNING_RATE_LIMIT_PER_MIN) || 600)),
     60_000,
-  ));
+  );
   const signingKeyView = (key: SigningKeyRecord) => ({
     id: key.id,
     name: key.name,
@@ -3749,7 +3749,7 @@ async function auditMutation(req: express.Request, action: string, resource: str
       || scopes.includes('signing:write') || scopes.includes('signing:*');
   }
 
-  app.post('/v1/signing/keys', async (req, res) => {
+  app.post('/v1/signing/keys', signingLimiter, async (req, res) => {
     const org = await signingOrg(req, res);
     if (!org) return;
     if (!(await callerManagesSigning(req, org))) {
@@ -3796,7 +3796,7 @@ async function auditMutation(req: express.Request, action: string, resource: str
     }
   });
 
-  app.get('/v1/signing/keys', async (req, res) => {
+  app.get('/v1/signing/keys', signingLimiter, async (req, res) => {
     const org = await signingOrg(req, res);
     if (!org) return;
     const status = typeof req.query.status === 'string' && req.query.status ? req.query.status.toLowerCase() : undefined;
@@ -3814,7 +3814,7 @@ async function auditMutation(req: express.Request, action: string, resource: str
     res.json({ items: result.items.map(signingKeyView), total: result.total, limit, offset });
   });
 
-  app.get('/v1/signing/keys/:id', async (req, res) => {
+  app.get('/v1/signing/keys/:id', signingLimiter, async (req, res) => {
     const org = await signingOrg(req, res);
     if (!org) return;
     if (!isUuid(req.params.id)) return res.status(400).json({ error: 'invalid_id', message: 'key id must be a UUID' });
@@ -3824,7 +3824,7 @@ async function auditMutation(req: express.Request, action: string, resource: str
     res.json(signingKeyView(key));
   });
 
-  app.post('/v1/signing/keys/:id/rotate', async (req, res) => {
+  app.post('/v1/signing/keys/:id/rotate', signingLimiter, async (req, res) => {
     const org = await signingOrg(req, res);
     if (!org) return;
     if (!(await callerManagesSigning(req, org))) {
@@ -3861,7 +3861,7 @@ async function auditMutation(req: express.Request, action: string, resource: str
     res.status(201).json(signingKeyView(rotated));
   });
 
-  app.post('/v1/signing/keys/:id/revoke', async (req, res) => {
+  app.post('/v1/signing/keys/:id/revoke', signingLimiter, async (req, res) => {
     const org = await signingOrg(req, res);
     if (!org) return;
     if (!(await callerManagesSigning(req, org))) {
@@ -3883,7 +3883,7 @@ async function auditMutation(req: express.Request, action: string, resource: str
     res.json(signingKeyView(revoked));
   });
 
-  app.post('/v1/signing/sign', async (req, res) => {
+  app.post('/v1/signing/sign', signingLimiter, async (req, res) => {
     const org = await signingOrg(req, res);
     if (!org) return;
     if (!(await callerWritesSigning(req))) {
@@ -3951,7 +3951,7 @@ async function auditMutation(req: express.Request, action: string, resource: str
     }
   });
 
-  app.post('/v1/signing/verify', async (req, res) => {
+  app.post('/v1/signing/verify', signingLimiter, async (req, res) => {
     const org = await signingOrg(req, res);
     if (!org) return;
     const body = (req.body || {}) as Record<string, unknown>;
@@ -4001,7 +4001,7 @@ async function auditMutation(req: express.Request, action: string, resource: str
     });
   });
 
-  app.get('/v1/signing/signatures', async (req, res) => {
+  app.get('/v1/signing/signatures', signingLimiter, async (req, res) => {
     const org = await signingOrg(req, res);
     if (!org) return;
     const keyId = typeof req.query.keyId === 'string' && req.query.keyId ? req.query.keyId : undefined;
@@ -4021,7 +4021,7 @@ async function auditMutation(req: express.Request, action: string, resource: str
     res.json({ items: result.items.map(signingSignatureView), total: result.total, limit, offset });
   });
 
-  app.get('/v1/signing/signatures/:id', async (req, res) => {
+  app.get('/v1/signing/signatures/:id', signingLimiter, async (req, res) => {
     const org = await signingOrg(req, res);
     if (!org) return;
     if (!/^sig_[A-Za-z0-9-]{1,80}$/.test(req.params.id)) return res.status(400).json({ error: 'invalid_id' });
