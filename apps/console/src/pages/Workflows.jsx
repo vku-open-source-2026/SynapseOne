@@ -540,24 +540,26 @@ export default function Workflows() {
           )}
         </Card>
         <Card>
-          <h3 className="font-semibold text-main-text mb-2">SynapseFlow Workflows</h3>
+          <h3 className="font-semibold text-main-text mb-2">SynapseFlow Workflows ({list.length})</h3>
           {flows === null ? (
             <ListSkeleton rows={4} />
           ) : list.length ? (
-            <Table head={['Name', 'Active']}>
-              {list.map((w) => (
-                <tr
-                  key={w.id}
-                  onClick={() => select(w.id)}
-                  className={`border-t border-slate-100 cursor-pointer hover:bg-background ${sel === w.id ? 'bg-main-blue/5' : ''}`}
-                >
-                  <td className="py-2 pr-4 font-medium text-main-text">{w.name}</td>
-                  <td className="py-2 pr-4">
-                    <Badge tone={w.active ? 'green' : 'gray'}>{w.active ? 'active' : 'off'}</Badge>
-                  </td>
-                </tr>
-              ))}
-            </Table>
+            <div className="max-h-[420px] overflow-y-auto pr-1 -mr-1">
+              <Table head={['Name', 'Active']}>
+                {list.map((w) => (
+                  <tr
+                    key={w.id}
+                    onClick={() => select(w.id)}
+                    className={`border-t border-slate-100 cursor-pointer hover:bg-background ${sel === w.id ? 'bg-main-blue/5' : ''}`}
+                  >
+                    <td className="py-2 pr-4 font-medium text-main-text">{w.name}</td>
+                    <td className="py-2 pr-4">
+                      <Badge tone={w.active ? 'green' : 'gray'}>{w.active ? 'active' : 'off'}</Badge>
+                    </td>
+                  </tr>
+                ))}
+              </Table>
+            </div>
           ) : (
             <Empty text={flows?.note || 'No workflows yet'} />
           )}
