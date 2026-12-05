@@ -192,6 +192,7 @@ export const en = {
     submit: 'Sign in',
     or: 'or',
     sso: 'Continue with SSO',
+    ssoWithProvider: 'Continue with {provider}',
     redirecting: 'Redirecting…',
     mfaCode: 'Authenticator code',
     recoveryCode: 'Recovery code',

@@ -323,6 +323,7 @@ export async function createOrganizationWithAdmin(
   display_name: string,
   adminEmail: string,
   adminDisplayName?: string,
+  externalSub?: string,
 ): Promise<{ organization: Organization; admin: User }> {
   if (db) {
     await ensureTables();
@@ -342,6 +343,7 @@ export async function createOrganizationWithAdmin(
           orgId: org.id,
           email: adminEmail,
           displayName: adminDisplayName || adminEmail,
+          externalSub: externalSub || null,
           isOrgAdmin: true,
         })
         .returning({
@@ -358,7 +360,7 @@ export async function createOrganizationWithAdmin(
     });
   }
   const organization = await createOrganization(slug, display_name);
-  const admin = await upsertUser(organization.id, adminEmail, adminDisplayName);
+  const admin = await upsertUser(organization.id, adminEmail, adminDisplayName, externalSub);
   const updated = (await setOrgAdmin(admin.id, true)) || admin;
   return { organization, admin: updated };
 }
@@ -498,7 +500,11 @@ export async function upsertUser(orgId: string, email: string, displayName?: str
       .values({ orgId, email, displayName: displayName || email, externalSub: externalSub || null })
       .onConflictDoUpdate({
         target: [schema.users.orgId, schema.users.email],
-        set: { displayName: sql`excluded.display_name` },
+        set: {
+          displayName: sql`excluded.display_name`,
+          // Keep the existing sub when an IdP omits it; refresh it when present.
+          externalSub: sql`coalesce(excluded.external_sub, ${schema.users.externalSub})`,
+        },
       })
       .returning({
         id: schema.users.id,
@@ -516,7 +522,11 @@ export async function upsertUser(orgId: string, email: string, displayName?: str
     return userRow(rows[0]);
   }
   const existing = [...mem.users.values()].find((u) => u.org_id === orgId && u.email === email);
-  if (existing) { existing.display_name = displayName || existing.display_name; return existing; }
+  if (existing) {
+    existing.display_name = displayName || existing.display_name;
+    if (externalSub) existing.external_sub = externalSub;
+    return existing;
+  }
   const u: User = { id: randomUUID(), org_id: orgId, email, display_name: displayName, external_sub: externalSub, is_org_admin: false, must_change_password: false };
   mem.users.set(u.id, u);
   return u;

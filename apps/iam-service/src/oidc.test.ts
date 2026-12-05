@@ -220,6 +220,24 @@ describe('oidc authorization code flow (stub IdP)', () => {
     }
   });
 
+  it('makes the first OIDC identity of a new organization its administrator', async () => {
+    const slug = `sso-admin-${Date.now()}`;
+    const email = `sso-admin-${Date.now()}@example.com`;
+    const sub = `sso-admin-sub-${Date.now()}`;
+    const stub = await startStubIdp('RS256', { email, sub });
+    try {
+      setIdp(stub.url);
+      const start = await begin(stub, slug);
+      const cb = await call('POST', '/v1/auth/oidc/callback', { code: 'opaque-code', state: start.data.state }, start.cookie);
+      assert.equal(cb.status, 200, JSON.stringify(cb.data));
+      assert.equal(cb.data.user.email, email);
+      assert.equal(cb.data.user.is_org_admin, true);
+      assert.equal(cb.data.user.external_sub, sub);
+    } finally {
+      await stub.close();
+    }
+  });
+
   it('keeps OIDC sessions exempt for a pending local-password user', async () => {
     const slug = `sso-pending-${Date.now()}`;
     const email = `pending-${Date.now()}@example.com`;

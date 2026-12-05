@@ -842,7 +842,9 @@ async function resolveOidcIdentity(
       return { error: 'reserved_org_slug', message: 'This organization slug is reserved for platform administration.' };
     }
     try {
-      org = await createOrganization(slug, slug);
+      // The first identity that creates an organization is its administrator.
+      const created = await createOrganizationWithAdmin(slug, slug, email, displayName, externalSub);
+      return { user: created.admin };
     } catch (e: any) {
       // Lost a concurrent-create race → fall back to the membership rule.
       org = await getOrgBySlug(slug);

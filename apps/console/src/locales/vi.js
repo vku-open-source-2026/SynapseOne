@@ -192,6 +192,7 @@ export const vi = {
     submit: 'Đăng nhập',
     or: 'hoặc',
     sso: 'Tiếp tục với SSO',
+    ssoWithProvider: 'Tiếp tục với {provider}',
     redirecting: 'Đang chuyển hướng…',
     mfaCode: 'Mã xác thực',
     recoveryCode: 'Mã khôi phục',
