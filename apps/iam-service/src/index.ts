@@ -3690,7 +3690,13 @@ async function auditMutation(req: express.Request, action: string, resource: str
   // ---------- Digital signatures (Tier-1 platform primitive) ----------
   // Private keys stay inside IAM; Tier-2/3 call this API to sign a payload or
   // a SHA-256 digest. Key lifecycle is administrative, signing is ordinary
-  // write authority within the caller's organization.
+  // write authority within the caller's organization. Rate-limit the whole
+  // namespace: verify is a hot path for receiving products and sign is an
+  // authorization-bearing mutation.
+  app.use('/v1/signing', rateLimit(
+    Math.max(1, Math.floor(Number(process.env.IAM_SIGNING_RATE_LIMIT_PER_MIN) || 600)),
+    60_000,
+  ));
   const signingKeyView = (key: SigningKeyRecord) => ({
     id: key.id,
     name: key.name,
@@ -3917,7 +3923,7 @@ async function auditMutation(req: express.Request, action: string, resource: str
         payload: payload as { payloadType: SignaturePayloadType; payloadHash: string },
         purpose,
       });
-      const record = await createSigningSignatureRecord({
+      await createSigningSignatureRecord({
         id: signatureId,
         org_id: org,
         key_id: key.id,
@@ -3936,7 +3942,9 @@ async function auditMutation(req: express.Request, action: string, resource: str
         payloadHash: envelope.payloadHash, purpose,
       });
       noStore(res);
-      res.status(201).json({ ...signingSignatureView(record), ...envelope });
+      // The sign response is the envelope itself: clients can POST it straight
+      // back to /verify. The immutable audit record is available by id.
+      res.status(201).json(envelope);
     } catch (error: any) {
       console.error('[iam][signing] sign failed:', error?.message || error);
       return res.status(500).json({ error: 'signing_failed', message: 'the signature could not be produced' });
