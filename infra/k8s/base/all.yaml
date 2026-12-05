@@ -62,6 +62,7 @@ spec:
             - { name: OIDC_REDIRECT_URI, value: "https://console.example.com/oidc/callback" }
             - { name: IAM_JWT_EXPIRES_IN, value: "3600" }
             - { name: IAM_MFA_ENCRYPTION_KEY, valueFrom: { secretKeyRef: { name: synapseone-secrets, key: mfa-encryption-key, optional: true } } }
+            - { name: SIGNING_KEY_ENCRYPTION_KEY, valueFrom: { secretKeyRef: { name: synapseone-secrets, key: signing-key-encryption-key, optional: true } } }
             # Production hardening (flip from dev defaults):
             - { name: NODE_ENV, value: "production" }
             - { name: IAM_ALLOW_DEV_LOGIN, value: "false" }

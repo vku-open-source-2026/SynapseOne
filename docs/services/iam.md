@@ -36,6 +36,22 @@ See [API reference](../api.md), [IAM model](../iam-model.md), and
 | GET/POST/DELETE | `/v1/scim/tokens[/:id]` | Manage SCIM bearer tokens. |
 | GET/POST/PUT/PATCH/DELETE | `/scim/v2/Users`, `/scim/v2/Groups` | SCIM 2.0 provisioning surface. |
 | GET | `/v1/audit`, `/v1/usage/summary`, `/v1/usage/events` | Tenant-scoped audit and usage reads. |
+| POST/GET | `/v1/signing/keys`, `/v1/signing/keys/:id` | Create/list/inspect detached signing keys. |
+| POST | `/v1/signing/keys/:id/rotate`, `/v1/signing/keys/:id/revoke` | Rotate or revoke a signing key. |
+| POST | `/v1/signing/sign`, `/v1/signing/verify` | Produce or verify a JCS detached envelope. |
+| GET | `/v1/signing/signatures[/:id]` | Envelope audit records (tenant-scoped). |
+
+## Digital signatures
+
+Signing private keys are generated inside IAM and sealed with AES-256-GCM before
+they reach Postgres. `SIGNING_KEY_ENCRYPTION_KEY` should be set in production;
+without it the service derives a development key from the MFA/JWT secret and
+logs a warning. `ed25519` is the default; RSA-PSS-3072 and ECDSA P-256 are
+available for interoperability. JSON is canonicalised with RFC 8785 (JCS), and
+large artifacts submit a `sha256:<hex>` digest. Rotation retires the previous
+version without invalidating history; revocation marks all envelopes from that
+key untrusted. The local provider is intentionally replaceable by a KMS/HSM
+adapter; envelopes stay provider-neutral.
 
 ## Important semantics and limits
 
