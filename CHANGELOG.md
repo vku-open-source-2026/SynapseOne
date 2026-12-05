@@ -8,6 +8,11 @@ Format based on Keep a Changelog; versioning follows SemVer.
 ## [Unreleased]
 
 ### Added
+- **Authentik sign-in and registration:** Console labels the configured OIDC
+  provider (Authentik or Keycloak) on both login and registration, and `/register`
+  can start an OIDC sign-up for a new organization. The first OIDC identity that
+  creates an organization is now its organization administrator; joining an
+  existing organization still requires an activation code from an administrator.
 - **Data-service organization quotas:** SynapseBase, SynapseOCS/storage and
   SynapseFaststore now use the central minute/5-hour/day request quota control
   plane. OCS enforces IAM/Valkey-backed per-org `storageQuotaBytes` and
