@@ -82,6 +82,20 @@ KID=$(echo "$KEY_JSON" | jq -r .id); KVAL=$(echo "$KEY_JSON" | jq -r .apiKey)
 curl -s -XDELETE "$BASE/v1/keys/$KID" -H"$H" | grep -q '"ok":true' && ok key-revoke || bad key-revoke ""
 [ "$(verify_key_internal "$KVAL")" = "false" ] && ok key-dead || bad key-dead ""
 
+# Tier-1 detached signatures: create -> sign JSON -> verify -> tamper -> revoke.
+SIGKEY=$(curl -s -XPOST "$BASE/v1/signing/keys" -H'Content-Type: application/json' -H"$H" -d"{\"name\":\"e2e-sign-$$-$RANDOM\",\"algorithm\":\"ed25519\"}")
+SIGKEY_ID=$(echo "$SIGKEY" | jq -r .id)
+[ -n "$SIGKEY_ID" ] && [ "$SIGKEY_ID" != "null" ] && ok signing-key-create || bad signing-key-create "$SIGKEY"
+SIG=$(curl -s -XPOST "$BASE/v1/signing/sign" -H'Content-Type: application/json' -H"$H" -d"{\"keyId\":\"$SIGKEY_ID\",\"payload\":{\"period\":\"2026-12\",\"rows\":2},\"purpose\":\"e2e\"}")
+SIG_ID=$(echo "$SIG" | jq -r .id)
+[ -n "$SIG_ID" ] && [ "$SIG_ID" != "null" ] && ok signing-sign || bad signing-sign "$SIG"
+SIG_OK=$(curl -s -XPOST "$BASE/v1/signing/verify" -H'Content-Type: application/json' -H"$H" -d"{\"envelope\":$SIG,\"payload\":{\"rows\":2,\"period\":\"2026-12\"}}")
+[ "$(echo "$SIG_OK" | jq -r .valid)" = "true" ] && [ "$(echo "$SIG_OK" | jq -r .trusted)" = "true" ] && ok signing-verify || bad signing-verify "$SIG_OK"
+SIG_BAD=$(curl -s -XPOST "$BASE/v1/signing/verify" -H'Content-Type: application/json' -H"$H" -d"{\"envelope\":$SIG,\"payload\":{\"period\":\"2026-12\",\"rows\":3}}")
+[ "$(echo "$SIG_BAD" | jq -r .valid)" = "false" ] && ok signing-tamper || bad signing-tamper "$SIG_BAD"
+curl -s -XPOST "$BASE/v1/signing/keys/$SIGKEY_ID/revoke" -H'Content-Type: application/json' -H"$H" -d'{"reason":"e2e cleanup"}' | grep -q '"status":"revoked"' && ok signing-revoke || bad signing-revoke ""
+[ "$(curl -s -XPOST "$BASE/v1/signing/verify" -H'Content-Type: application/json' -H"$H" -d"{\"envelope\":$SIG}" | jq -r .trusted)" = "false" ] && ok signing-revoked-untrusted || bad signing-revoked-untrusted ""
+
 # service account token + refresh rotation + logout
 SA=$(curl -s -XPOST "$BASE/v1/accounts/$ACC/service-accounts" -H'Content-Type: application/json' -H"$H" -d'{"slug":"sa"}' | jq -r .id)
 [ "$(curl -s -XPOST "$BASE/v1/service-accounts/$SA/token" -H'Content-Type: application/json' -H"$H" -d'{}' | jq -r .accessToken | cut -c1-10)" != "null" ] && ok sa-token || bad sa-token ""

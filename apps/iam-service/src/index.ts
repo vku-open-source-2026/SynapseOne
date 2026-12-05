@@ -31,6 +31,10 @@ import {
   listPlatformOrganizations, getPlatformOrganization, getPlatformOrganizationResources, listPlatformUsers, getPlatformOverviewCounts, platformAuditStats,
   setOrganizationStatus, setAccountStatus, listUserRowsByEmail, revokeServiceAccount, listPlatformAccounts,
   updateOrganization, updateAccount, updateRole, updatePolicy,
+  createSigningKeyRecord, getSigningKeyRecord, findActiveSigningKeyByName, listSigningKeyRecords,
+  rotateSigningKeyRecord, revokeSigningKeyRecord, createSigningSignatureRecord,
+  getSigningSignatureRecord, listSigningSignatureRecords,
+  type SigningKeyRecord, type SigningSignatureRecord,
   type PlatformAdmin, type User,
 } from './db';
 import {
@@ -55,6 +59,11 @@ import {
   otpauthUrl, recordLoginFailure, regenerateRecoveryCodes, removeMfa, signMfaChallenge, verifyMfaChallenge,
   TOTP_DIGITS, TOTP_PERIOD,
 } from './mfa';
+import {
+  buildEnvelope, describePayload, generateKeyMaterial, newSignatureId, normalizePayloadHash,
+  sealPrivateKey, validateEnvelope, verifyEnvelope,
+  type SignaturePayloadType, type SigningAlgorithm,
+} from './signing';
 import { decideForPrincipal, managedPolicyList, MANAGED_POLICIES, type PrincipalInput } from './authz';
 import { secretsEqual, hashCandidates, withTransaction } from './db';
 import {
@@ -3676,6 +3685,342 @@ async function auditMutation(req: express.Request, action: string, resource: str
     res.setHeader('x-audit-digest', `hmac-sha256=${digest}`);
     res.setHeader('x-audit-count', String(rows.length));
     res.send(ndjson);
+  });
+
+  // ---------- Digital signatures (Tier-1 platform primitive) ----------
+  // Private keys stay inside IAM; Tier-2/3 call this API to sign a payload or
+  // a SHA-256 digest. Key lifecycle is administrative, signing is ordinary
+  // write authority within the caller's organization.
+  const signingKeyView = (key: SigningKeyRecord) => ({
+    id: key.id,
+    name: key.name,
+    version: key.version,
+    algorithm: key.algorithm,
+    status: key.status,
+    publicKeyPem: key.public_key_pem,
+    fingerprint: key.fingerprint,
+    metadata: key.metadata,
+    ...(key.created_by ? { createdBy: key.created_by } : {}),
+    createdAt: key.created_at,
+    ...(key.rotated_at ? { rotatedAt: key.rotated_at } : {}),
+    ...(key.revoked_at ? { revokedAt: key.revoked_at } : {}),
+    ...(key.revoked_by ? { revokedBy: key.revoked_by } : {}),
+    ...(key.revoke_reason ? { revokeReason: key.revoke_reason } : {}),
+  });
+  const signingSignatureView = (record: SigningSignatureRecord) => ({
+    id: record.id,
+    keyId: record.key_id,
+    payloadType: record.payload_type,
+    payloadHash: record.payload_hash,
+    ...(record.purpose ? { purpose: record.purpose } : {}),
+    signedAt: record.signed_at,
+    signerKind: record.signer_kind,
+    ...(record.signer_user_id ? { signerUserId: record.signer_user_id } : {}),
+    ...(record.signer_account_id ? { signerAccountId: record.signer_account_id } : {}),
+    envelope: record.envelope,
+    createdAt: record.created_at,
+  });
+  async function signingOrg(req: express.Request, res: express.Response): Promise<string | null> {
+    const org = await resolveCallerOrg(req, TRUST_STAMPED);
+    if (!org) {
+      res.status(403).json({ error: 'org_required', message: 'an organization-scoped credential is required' });
+      return null;
+    }
+    return org;
+  }
+  async function callerManagesSigning(req: express.Request, org: string): Promise<boolean> {
+    if (await callerIsOrgAdmin(req, TRUST_STAMPED, org)) return true;
+    // A process credential scoped to the org may provision/rotate keys during
+    // automated deployment. Ordinary user JWTs (which also carry `*`) do not
+    // qualify: they must be an organization administrator.
+    if (!callerIsMachineCredential(req, TRUST_STAMPED)) return false;
+    const scopes = await resolveCallerScopes(req, TRUST_STAMPED);
+    return scopes.includes('*') || scopes.includes('signing:admin');
+  }
+  async function callerWritesSigning(req: express.Request): Promise<boolean> {
+    const scopes = await resolveCallerScopes(req, TRUST_STAMPED);
+    return scopes.includes('*') || scopes.includes('write') || scopes.includes('*:write')
+      || scopes.includes('signing:write') || scopes.includes('signing:*');
+  }
+
+  app.post('/v1/signing/keys', async (req, res) => {
+    const org = await signingOrg(req, res);
+    if (!org) return;
+    if (!(await callerManagesSigning(req, org))) {
+      return res.status(403).json({ error: 'org_admin_required', message: 'signing key lifecycle requires an organization administrator' });
+    }
+    const body = (req.body || {}) as Record<string, unknown>;
+    const name = typeof body.name === 'string' ? body.name.trim() : '';
+    if (!/^[A-Za-z0-9._:-]{1,64}$/.test(name)) {
+      return res.status(400).json({ error: 'invalid_name', message: 'name must match ^[A-Za-z0-9._:-]{1,64}$' });
+    }
+    let material;
+    try {
+      material = generateKeyMaterial(body.algorithm ?? 'ed25519');
+    } catch (error: any) {
+      return res.status(400).json({ error: 'invalid_algorithm', message: error?.message || 'unsupported algorithm' });
+    }
+    const metadata = body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)
+      ? body.metadata as Record<string, unknown> : {};
+    if (JSON.stringify(metadata).length > 4096) {
+      return res.status(400).json({ error: 'metadata_too_large', message: 'metadata must be at most 4 KB' });
+    }
+    const id = randomUUID();
+    const createdBy = (await resolveCallerUser(req, TRUST_STAMPED)) || undefined;
+    try {
+      const key = await withTransaction(async () => {
+        const record = await createSigningKeyRecord({
+          id, orgId: org, name, algorithm: material.algorithm,
+          publicKeyPem: material.publicKeyPem,
+          encryptedPrivateKey: sealPrivateKey(material.privateKeyPem, id),
+          fingerprint: material.fingerprint, metadata, createdBy,
+        });
+        await auditMutation(req, 'signing:key:create', `signing-key:${record.id}`, {
+          org, name, algorithm: record.algorithm, version: record.version, fingerprint: record.fingerprint,
+        });
+        return record;
+      });
+      noStore(res);
+      res.status(201).json(signingKeyView(key));
+    } catch (error: any) {
+      if (error?.status === 409 || /duplicate key|unique/i.test(String(error?.message || ''))) {
+        return res.status(409).json({ error: 'key_name_conflict', message: 'an active key with this name already exists; rotate it instead' });
+      }
+      throw error;
+    }
+  });
+
+  app.get('/v1/signing/keys', async (req, res) => {
+    const org = await signingOrg(req, res);
+    if (!org) return;
+    const status = typeof req.query.status === 'string' && req.query.status ? req.query.status.toLowerCase() : undefined;
+    if (status && !['active', 'retired', 'revoked'].includes(status)) {
+      return res.status(400).json({ error: 'invalid_status', message: 'status must be active, retired or revoked' });
+    }
+    const name = typeof req.query.name === 'string' && req.query.name ? req.query.name.trim().slice(0, 64) : undefined;
+    const limit = Number(req.query.limit || 50);
+    const offset = Number(req.query.offset || 0);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200 || !Number.isInteger(offset) || offset < 0 || offset > 100_000) {
+      return res.status(400).json({ error: 'invalid_page', message: 'invalid limit/offset' });
+    }
+    const result = await listSigningKeyRecords(org, { name, status, limit, offset });
+    noStore(res);
+    res.json({ items: result.items.map(signingKeyView), total: result.total, limit, offset });
+  });
+
+  app.get('/v1/signing/keys/:id', async (req, res) => {
+    const org = await signingOrg(req, res);
+    if (!org) return;
+    if (!isUuid(req.params.id)) return res.status(400).json({ error: 'invalid_id', message: 'key id must be a UUID' });
+    const key = await getSigningKeyRecord(org, req.params.id);
+    if (!key) return res.status(404).json({ error: 'key_not_found' });
+    noStore(res);
+    res.json(signingKeyView(key));
+  });
+
+  app.post('/v1/signing/keys/:id/rotate', async (req, res) => {
+    const org = await signingOrg(req, res);
+    if (!org) return;
+    if (!(await callerManagesSigning(req, org))) {
+      return res.status(403).json({ error: 'org_admin_required', message: 'signing key lifecycle requires an organization administrator' });
+    }
+    if (!isUuid(req.params.id)) return res.status(400).json({ error: 'invalid_id', message: 'key id must be a UUID' });
+    const existing = await getSigningKeyRecord(org, req.params.id);
+    if (!existing) return res.status(404).json({ error: 'key_not_found' });
+    const body = (req.body || {}) as Record<string, unknown>;
+    let material;
+    try {
+      material = generateKeyMaterial(body.algorithm ?? existing.algorithm);
+    } catch (error: any) {
+      return res.status(400).json({ error: 'invalid_algorithm', message: error?.message || 'unsupported algorithm' });
+    }
+    const newKeyId = randomUUID();
+    const createdBy = (await resolveCallerUser(req, TRUST_STAMPED)) || undefined;
+    const rotated = await withTransaction(async () => {
+      const record = await rotateSigningKeyRecord({
+        orgId: org, id: existing.id, newKeyId, algorithm: material.algorithm,
+        publicKeyPem: material.publicKeyPem,
+        encryptedPrivateKey: sealPrivateKey(material.privateKeyPem, newKeyId),
+        fingerprint: material.fingerprint, createdBy,
+      });
+      if (record) {
+        await auditMutation(req, 'signing:key:rotate', `signing-key:${record.id}`, {
+          org, name: record.name, version: record.version, rotatedFrom: existing.id, fingerprint: record.fingerprint,
+        });
+      }
+      return record;
+    });
+    if (!rotated) return res.status(409).json({ error: 'key_not_active', message: 'only an active key can be rotated' });
+    noStore(res);
+    res.status(201).json(signingKeyView(rotated));
+  });
+
+  app.post('/v1/signing/keys/:id/revoke', async (req, res) => {
+    const org = await signingOrg(req, res);
+    if (!org) return;
+    if (!(await callerManagesSigning(req, org))) {
+      return res.status(403).json({ error: 'org_admin_required', message: 'signing key lifecycle requires an organization administrator' });
+    }
+    if (!isUuid(req.params.id)) return res.status(400).json({ error: 'invalid_id', message: 'key id must be a UUID' });
+    const body = (req.body || {}) as Record<string, unknown>;
+    const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 500) : 'revoked by operator';
+    const actor = (await resolveCallerUser(req, TRUST_STAMPED)) || 'service';
+    const revoked = await withTransaction(async () => {
+      const record = await revokeSigningKeyRecord(org, req.params.id, actor, reason);
+      if (record) {
+        await auditMutation(req, 'signing:key:revoke', `signing-key:${record.id}`, { org, reason });
+      }
+      return record;
+    });
+    if (!revoked) return res.status(409).json({ error: 'key_not_revocable', message: 'key is missing or already revoked' });
+    noStore(res);
+    res.json(signingKeyView(revoked));
+  });
+
+  app.post('/v1/signing/sign', async (req, res) => {
+    const org = await signingOrg(req, res);
+    if (!org) return;
+    if (!(await callerWritesSigning(req))) {
+      return res.status(403).json({ error: 'insufficient_scope', message: 'signing requires write authority' });
+    }
+    const body = (req.body || {}) as Record<string, unknown>;
+    const keyId = body.keyId === undefined ? undefined : String(body.keyId);
+    const keyName = body.keyName === undefined ? undefined : String(body.keyName).trim();
+    if (keyId && !isUuid(keyId)) return res.status(400).json({ error: 'invalid_keyId', message: 'keyId must be a UUID' });
+    if (keyId && keyName) return res.status(400).json({ error: 'invalid_request', message: 'provide keyId or keyName, not both' });
+    const key = keyId
+      ? await getSigningKeyRecord(org, keyId)
+      : await findActiveSigningKeyByName(org, keyName || 'default');
+    if (!key) return res.status(404).json({ error: 'key_not_found', message: 'signing key not found' });
+    if (key.status === 'revoked') return res.status(409).json({ error: 'key_revoked', message: 'signing key is revoked' });
+    if (key.status !== 'active') return res.status(409).json({ error: 'key_not_active', message: 'signing key is retired; use its successor' });
+    let payload;
+    try {
+      payload = describePayload(body);
+    } catch (error: any) {
+      return res.status(400).json({ error: 'invalid_payload', message: error?.message || 'invalid payload' });
+    }
+    const purpose = body.purpose === undefined ? undefined : String(body.purpose).trim().slice(0, 300);
+    const signerUserId = (await resolveCallerUser(req, TRUST_STAMPED)) || undefined;
+    const signerAccount = (await resolveCallerAccounts(req, TRUST_STAMPED))?.[0];
+    const signatureId = newSignatureId();
+    try {
+      const envelope = buildEnvelope({
+        id: signatureId,
+        key,
+        signer: {
+          kind: signerUserId ? 'user' : 'service',
+          orgId: org,
+          ...(signerUserId ? { userId: signerUserId } : {}),
+          ...(signerAccount ? { accountId: signerAccount } : {}),
+        },
+        payload: payload as { payloadType: SignaturePayloadType; payloadHash: string },
+        purpose,
+      });
+      const record = await createSigningSignatureRecord({
+        id: signatureId,
+        org_id: org,
+        key_id: key.id,
+        payload_type: envelope.payloadType,
+        payload_hash: envelope.payloadHash,
+        ...(envelope.purpose ? { purpose: envelope.purpose } : {}),
+        envelope: envelope as unknown as Record<string, unknown>,
+        signed_at: envelope.signedAt,
+        ...(signerUserId ? { signer_user_id: signerUserId } : {}),
+        ...(signerAccount ? { signer_account_id: signerAccount } : {}),
+        signer_kind: envelope.signer.kind,
+        created_at: new Date().toISOString(),
+      });
+      await auditMutation(req, 'signing:sign', `signature:${signatureId}`, {
+        org, keyId: key.id, keyVersion: key.version, payloadType: envelope.payloadType,
+        payloadHash: envelope.payloadHash, purpose,
+      });
+      noStore(res);
+      res.status(201).json({ ...signingSignatureView(record), ...envelope });
+    } catch (error: any) {
+      console.error('[iam][signing] sign failed:', error?.message || error);
+      return res.status(500).json({ error: 'signing_failed', message: 'the signature could not be produced' });
+    }
+  });
+
+  app.post('/v1/signing/verify', async (req, res) => {
+    const org = await signingOrg(req, res);
+    if (!org) return;
+    const body = (req.body || {}) as Record<string, unknown>;
+    const rawEnvelope = body.envelope ?? body;
+    const parsed = validateEnvelope(rawEnvelope);
+    if ('error' in parsed) {
+      return res.status(400).json({ valid: false, error: 'invalid_envelope', message: parsed.error });
+    }
+    const envelope = parsed.envelope;
+    const key = await getSigningKeyRecord(org, envelope.keyId);
+    if (!key) return res.status(404).json({ valid: false, error: 'key_not_found' });
+    if (key.algorithm !== envelope.algorithm) {
+      return res.json({ valid: false, trusted: false, reason: 'algorithm_mismatch', keyStatus: key.status });
+    }
+    const record = await getSigningSignatureRecord(org, envelope.id);
+    if (!record || record.key_id !== envelope.keyId || record.payload_hash !== envelope.payloadHash) {
+      return res.status(404).json({ valid: false, error: 'signature_not_found' });
+    }
+    let suppliedHash: string | undefined;
+    if (body.payload !== undefined || body.payloadText !== undefined || body.payloadBase64 !== undefined || body.payloadHash !== undefined) {
+      try {
+        suppliedHash = describePayload(body).payloadHash;
+      } catch (error: any) {
+        return res.status(400).json({ valid: false, error: 'invalid_payload', message: error?.message || 'invalid payload' });
+      }
+    }
+    const verdict = verifyEnvelope(envelope, key.public_key_pem, {
+      ...(suppliedHash ? { payloadHash: suppliedHash } : {}),
+    });
+    // Without an external trusted timestamp we cannot prove a signature
+    // predates a key revocation, so a revoked key makes every envelope
+    // untrusted even though the historical math still verifies.
+    const trusted = verdict.valid && key.status !== 'revoked';
+    let reason = verdict.reason;
+    if (!reason && key.status === 'revoked') reason = 'key_revoked';
+    noStore(res);
+    res.json({
+      valid: verdict.valid,
+      trusted,
+      ...(reason ? { reason } : {}),
+      keyId: envelope.keyId,
+      keyStatus: key.status,
+      keyFingerprint: key.fingerprint,
+      payloadHash: envelope.payloadHash,
+      signedAt: envelope.signedAt,
+      signer: envelope.signer,
+    });
+  });
+
+  app.get('/v1/signing/signatures', async (req, res) => {
+    const org = await signingOrg(req, res);
+    if (!org) return;
+    const keyId = typeof req.query.keyId === 'string' && req.query.keyId ? req.query.keyId : undefined;
+    if (keyId && !isUuid(keyId)) return res.status(400).json({ error: 'invalid_keyId' });
+    let payloadHash: string | undefined;
+    if (typeof req.query.payloadHash === 'string' && req.query.payloadHash) {
+      try { payloadHash = normalizePayloadHash(req.query.payloadHash); }
+      catch { return res.status(400).json({ error: 'invalid_payloadHash' }); }
+    }
+    const limit = Number(req.query.limit || 50);
+    const offset = Number(req.query.offset || 0);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200 || !Number.isInteger(offset) || offset < 0 || offset > 100_000) {
+      return res.status(400).json({ error: 'invalid_page' });
+    }
+    const result = await listSigningSignatureRecords(org, { keyId, payloadHash, limit, offset });
+    noStore(res);
+    res.json({ items: result.items.map(signingSignatureView), total: result.total, limit, offset });
+  });
+
+  app.get('/v1/signing/signatures/:id', async (req, res) => {
+    const org = await signingOrg(req, res);
+    if (!org) return;
+    if (!/^sig_[A-Za-z0-9-]{1,80}$/.test(req.params.id)) return res.status(400).json({ error: 'invalid_id' });
+    const record = await getSigningSignatureRecord(org, req.params.id);
+    if (!record) return res.status(404).json({ error: 'signature_not_found' });
+    noStore(res);
+    res.json(signingSignatureView(record));
   });
 
   app.get('/v1/audit', async (req, res) => {

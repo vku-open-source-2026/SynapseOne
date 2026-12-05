@@ -224,6 +224,73 @@ for `AUTHZ_CACHE_TTL_MS` (default 30 s). `reason` is one of `org-admin`,
 - Key listings include `user_id` (owner, null for account-level keys) and `last_used_at`
   (stamped on verification, at most once per minute)
 
+## Digital signatures (`iam-service`, gateway `/v1/signing`)
+
+Tier-1 detached signatures for evidence that must survive a database or object
+store change. The private key is generated and sealed inside IAM with
+AES-256-GCM; it is never returned by any route. Tier-2 products (for example
+SynapseDX) own the business decision about *what* to sign and store the public
+envelope beside that artifact.
+
+- `POST /v1/signing/keys {name, algorithm?, metadata?}` → `201` key view
+  (`id`, `name`, `version`, `algorithm`, `status`, `publicKeyPem`, `fingerprint`).
+  Algorithms: `ed25519` (default), `rsa-pss-sha256`, `ecdsa-p256-sha256`.
+  Key lifecycle requires an organization administrator or a process credential
+  with `signing:admin`/`*`; ordinary member JWTs are rejected with
+  `403 org_admin_required`.
+- `GET /v1/signing/keys?name=&status=&limit=&offset=` → key versions in the caller's organization.
+- `GET /v1/signing/keys/:id` → public key and lifecycle metadata.
+- `POST /v1/signing/keys/:id/rotate {algorithm?}` → `201` successor version;
+  the previous key becomes `retired` but historical envelopes still verify.
+- `POST /v1/signing/keys/:id/revoke {reason}` → revokes a key; every envelope
+  from that key is thereafter reported as `trusted:false` (no trusted timestamp
+  is available, so revocation is conservative).
+- `POST /v1/signing/sign {keyId|keyName, payload|payloadText|payloadBase64|payloadHash, payloadType?, purpose?}`
+  → `201` envelope. JSON payloads are canonicalised with RFC 8785 (JCS); large
+  objects (files, snapshots) should send their `sha256:<hex>` digest as
+  `payloadHash` instead of the bytes.
+- `POST /v1/signing/verify {envelope, payloadHash?|payload?}` →
+  `{valid, trusted, keyStatus, reason?, payloadHash, signedAt, signer}`.
+  `valid` is cryptographic validity; `trusted` additionally requires a
+  non-revoked key.
+- `GET /v1/signing/signatures?keyId=&payloadHash=&limit=&offset=` → immutable
+  envelope audit records for the caller's organization.
+- `GET /v1/signing/signatures/:id` → one envelope record.
+
+Envelope (all fields except `signature` are covered by the signature):
+
+```json
+{
+  "version": 1,
+  "id": "sig_<uuid>",
+  "keyId": "<uuid>",
+  "keyName": "synapsedx-evidence",
+  "keyVersion": 1,
+  "algorithm": "ed25519",
+  "canonicalization": "JCS",
+  "payloadType": "hash",
+  "payloadHash": "sha256:<64 hex>",
+  "purpose": "dss-period-close:2026-12",
+  "signedAt": "2026-12-05T18:00:00.000Z",
+  "signer": {"kind": "user", "orgId": "<uuid>", "userId": "<uuid>"},
+  "keyFingerprint": "sha256:<64 hex>",
+  "signature": "<base64url>"
+}
+```
+
+Operational notes:
+
+- Set `SIGNING_KEY_ENCRYPTION_KEY` (32-byte hex/base64) in production. Without it
+  the service derives a development key from `IAM_MFA_ENCRYPTION_KEY` or
+  `IAM_JWT_SECRET` and logs a warning.
+- The local provider is suitable for a single-node deployment; for regulated
+  signing, implement the KMS/HSM adapter (`SIGNING_PROVIDER=kms`) and keep the
+  private key non-exportable. Envelopes are provider-neutral.
+- No RFC 3161 timestamp is produced. For long-term legal validation, add a TSA
+  token to the envelope in Tier-2 or enable a KMS/TSA adapter.
+- Keys and signatures are tenant-scoped by organization id; a valid envelope
+  cannot be read or verified by another organization.
+
 ## Service accounts (machine identity)
 
 - `POST /v1/accounts/:accountId/service-accounts {slug, description}` → service account

@@ -8,6 +8,13 @@ Format based on Keep a Changelog; versioning follows SemVer.
 ## [Unreleased]
 
 ### Added
+- **Tier-1 detached digital signatures.** IAM now owns signing-key lifecycle and
+  detached Ed25519/RSA-PSS/ECDSA envelopes over RFC 8785 canonical JSON or a
+  SHA-256 file digest. Private keys are AES-256-GCM sealed before persistence;
+  rotation preserves historical verification, revocation makes envelopes
+  untrusted, and every signature is tenant-scoped and audited. Gateway routes
+  `/v1/signing/*`, JS SDK exposes `client.signing`, and the compose E2E suite
+  covers sign/verify/tamper/revoke.
 - **Data-service organization quotas:** SynapseBase, SynapseOCS/storage and
   SynapseFaststore now use the central minute/5-hour/day request quota control
   plane. OCS enforces IAM/Valkey-backed per-org `storageQuotaBytes` and

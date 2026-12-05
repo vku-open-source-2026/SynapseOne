@@ -20,6 +20,64 @@ import {
   uuid,
 } from 'drizzle-orm/pg-core';
 
+/**
+ * Tier-1 detached signing keys. Private material is sealed with AES-256-GCM
+ * before it reaches Postgres; only the public key, fingerprint and lifecycle
+ * metadata are readable without the key-encryption secret.
+ */
+export const signingKeys = pgTable(
+  'signing_keys',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    orgId: uuid('org_id').notNull().references(() => organizations.id, { onDelete: 'cascade' }),
+    name: text('name').notNull(),
+    version: integer('version').notNull().default(1),
+    algorithm: text('algorithm').notNull(),
+    publicKeyPem: text('public_key_pem').notNull(),
+    encryptedPrivateKey: text('encrypted_private_key').notNull(),
+    fingerprint: text('fingerprint').notNull(),
+    /** active | retired | revoked */
+    status: text('status').notNull().default('active'),
+    metadata: jsonb('metadata').$type<Record<string, unknown>>().notNull().default(sql`'{}'::jsonb`),
+    createdBy: text('created_by'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    rotatedAt: timestamp('rotated_at', { withTimezone: true }),
+    revokedAt: timestamp('revoked_at', { withTimezone: true }),
+    revokedBy: text('revoked_by'),
+    revokeReason: text('revoke_reason'),
+  },
+  (t) => [
+    uniqueIndex('signing_keys_org_name_version_key').on(t.orgId, t.name, t.version),
+    uniqueIndex('signing_keys_org_name_active_key').on(t.orgId, t.name).where(sql`${t.status} = 'active'`),
+    index('idx_signing_keys_org').on(t.orgId),
+    index('idx_signing_keys_org_name').on(t.orgId, t.name, t.status),
+  ],
+);
+
+/** Immutable audit record of every envelope produced by the signing service. */
+export const signingSignatures = pgTable(
+  'signing_signatures',
+  {
+    id: text('id').primaryKey(),
+    orgId: uuid('org_id').notNull().references(() => organizations.id, { onDelete: 'cascade' }),
+    keyId: uuid('key_id').notNull().references(() => signingKeys.id, { onDelete: 'restrict' }),
+    payloadType: text('payload_type').notNull(),
+    payloadHash: text('payload_hash').notNull(),
+    purpose: text('purpose'),
+    envelope: jsonb('envelope').$type<Record<string, unknown>>().notNull(),
+    signedAt: timestamp('signed_at', { withTimezone: true }).notNull(),
+    signerUserId: text('signer_user_id'),
+    signerAccountId: text('signer_account_id'),
+    signerKind: text('signer_kind').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index('idx_signing_signatures_org').on(t.orgId),
+    index('idx_signing_signatures_key').on(t.keyId),
+    index('idx_signing_signatures_hash').on(t.orgId, t.payloadHash),
+  ],
+);
+
 export const organizations = pgTable(
   'organizations',
   {

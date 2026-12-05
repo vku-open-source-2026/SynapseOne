@@ -41,6 +41,7 @@ import { StorageService } from './storage';
 import { SearchService } from './search';
 import { OcsService } from './ocs';
 import { NotificationsService } from './notifications';
+import { SigningService } from './signing';
 
 export * from './_http';
 export * from './iam';
@@ -59,6 +60,7 @@ export * from './storage';
 export * from './search';
 export * from './ocs';
 export * from './notifications';
+export * from './signing';
 
 /** Legacy flat LDS signatures (the namespaced service drops the `lds` prefix). */
 export interface LdsLegacyMethods {
@@ -95,6 +97,8 @@ export class SynapseOneClient {
   /** SynapseOCS bucket/object API; `storage` remains the default-bucket alias. */
   readonly ocs: OcsService;
   readonly notifications: NotificationsService;
+  /** Tier-1 detached signatures: key lifecycle, sign, verify. */
+  readonly signing: SigningService;
   readonly health: HealthService;
   readonly readiness: HealthService;
 
@@ -115,6 +119,7 @@ export class SynapseOneClient {
     this.search = new SearchService(this.http);
     this.ocs = new OcsService(this.http);
     this.notifications = new NotificationsService(this.http);
+    this.signing = new SigningService(this.http);
     this.health = new HealthService(this.http);
     // Alias: `client.readiness.ready()` reads naturally; same instance.
     this.readiness = this.health;

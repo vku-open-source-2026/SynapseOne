@@ -172,6 +172,8 @@ const mem = {
   platformStepUps: new Map<string, { user_id: string; session_jti: string; action: string; expires_at: string; used_at: string | null }>(),
   usage: [] as any[], // request/feature usage events (schedule from gateway)
   orgQuotas: new Map<string, any>(), // `${orgId}:${service}` -> raw quota override
+  signingKeys: new Map<string, any>(), // key id -> signing key record
+  signingSignatures: new Map<string, any>(), // envelope id -> signature record
 };
 
 function seedMem() {
@@ -2379,6 +2381,342 @@ export async function getPlatformOverviewCounts(): Promise<{
     activeApiKeys: [...mem.apiKeys.values()].filter((k) => !k.revoked_at && accounts.some((a) => a.id === k.account_id)).length,
     serviceAccounts: [...mem.serviceAccounts.values()].filter((sa) => accounts.some((a) => a.id === sa.account_id)).length,
   };
+}
+
+/* ------------------------------------------------------------------ *
+ * Tier-1 digital signing keys and envelope audit records.
+ * ------------------------------------------------------------------ */
+
+export interface SigningKeyRecord {
+  id: string;
+  org_id: string;
+  name: string;
+  version: number;
+  algorithm: string;
+  public_key_pem: string;
+  encrypted_private_key: string;
+  fingerprint: string;
+  status: string;
+  metadata: Record<string, unknown>;
+  created_by?: string;
+  created_at: string;
+  rotated_at?: string;
+  revoked_at?: string;
+  revoked_by?: string;
+  revoke_reason?: string;
+}
+
+export interface SigningSignatureRecord {
+  id: string;
+  org_id: string;
+  key_id: string;
+  payload_type: string;
+  payload_hash: string;
+  purpose?: string;
+  envelope: Record<string, unknown>;
+  signed_at: string;
+  signer_user_id?: string;
+  signer_account_id?: string;
+  signer_kind: string;
+  created_at: string;
+}
+
+function signingKeyRow(r: any): SigningKeyRecord {
+  return {
+    id: r.id,
+    org_id: r.orgId,
+    name: r.name,
+    version: Number(r.version) || 1,
+    algorithm: r.algorithm,
+    public_key_pem: r.publicKeyPem,
+    encrypted_private_key: r.encryptedPrivateKey,
+    fingerprint: r.fingerprint,
+    status: r.status || 'active',
+    metadata: (r.metadata || {}) as Record<string, unknown>,
+    ...(r.createdBy ? { created_by: r.createdBy } : {}),
+    created_at: iso(r.createdAt) || new Date().toISOString(),
+    ...(r.rotatedAt ? { rotated_at: iso(r.rotatedAt) } : {}),
+    ...(r.revokedAt ? { revoked_at: iso(r.revokedAt) } : {}),
+    ...(r.revokedBy ? { revoked_by: r.revokedBy } : {}),
+    ...(r.revokeReason ? { revoke_reason: r.revokeReason } : {}),
+  };
+}
+
+function signingSignatureRow(r: any): SigningSignatureRecord {
+  return {
+    id: r.id,
+    org_id: r.orgId,
+    key_id: r.keyId,
+    payload_type: r.payloadType,
+    payload_hash: r.payloadHash,
+    ...(r.purpose ? { purpose: r.purpose } : {}),
+    envelope: (r.envelope || {}) as Record<string, unknown>,
+    signed_at: iso(r.signedAt) || new Date().toISOString(),
+    ...(r.signerUserId ? { signer_user_id: r.signerUserId } : {}),
+    ...(r.signerAccountId ? { signer_account_id: r.signerAccountId } : {}),
+    signer_kind: r.signerKind || 'service',
+    created_at: iso(r.createdAt) || new Date().toISOString(),
+  };
+}
+
+export async function createSigningKeyRecord(input: {
+  id: string;
+  orgId: string;
+  name: string;
+  algorithm: string;
+  publicKeyPem: string;
+  encryptedPrivateKey: string;
+  fingerprint: string;
+  metadata?: Record<string, unknown>;
+  createdBy?: string;
+}): Promise<SigningKeyRecord> {
+  if (db) {
+    await ensureTables();
+    const maxRows = await db.select({ n: sql<number>`coalesce(max(${schema.signingKeys.version}), 0)::int` })
+      .from(schema.signingKeys)
+      .where(and(eq(schema.signingKeys.orgId, input.orgId), eq(schema.signingKeys.name, input.name)));
+    const version = (Number(maxRows[0]?.n) || 0) + 1;
+    const rows = await db.insert(schema.signingKeys).values({
+      id: input.id,
+      orgId: input.orgId,
+      name: input.name,
+      version,
+      algorithm: input.algorithm,
+      publicKeyPem: input.publicKeyPem,
+      encryptedPrivateKey: input.encryptedPrivateKey,
+      fingerprint: input.fingerprint,
+      metadata: input.metadata || {},
+      createdBy: input.createdBy || null,
+    }).returning();
+    return signingKeyRow(rows[0]);
+  }
+  if (!mem.orgs.has(input.orgId)) throw Object.assign(new Error('organization not found'), { status: 404 });
+  const versions = [...mem.signingKeys.values()].filter((row) => row.org_id === input.orgId && row.name === input.name);
+  if (versions.some((row) => row.id === input.id) || versions.some((row) => row.status === 'active')) {
+    throw Object.assign(new Error('an active key with this name already exists'), { status: 409 });
+  }
+  const record: SigningKeyRecord = {
+    id: input.id,
+    org_id: input.orgId,
+    name: input.name,
+    version: Math.max(0, ...versions.map((row) => Number(row.version) || 0)) + 1,
+    algorithm: input.algorithm,
+    public_key_pem: input.publicKeyPem,
+    encrypted_private_key: input.encryptedPrivateKey,
+    fingerprint: input.fingerprint,
+    status: 'active',
+    metadata: input.metadata || {},
+    ...(input.createdBy ? { created_by: input.createdBy } : {}),
+    created_at: new Date().toISOString(),
+  };
+  mem.signingKeys.set(record.id, record);
+  return record;
+}
+
+export async function getSigningKeyRecord(orgId: string, id: string): Promise<SigningKeyRecord | null> {
+  if (db) {
+    await ensureTables();
+    const rows = await db.select().from(schema.signingKeys)
+      .where(and(eq(schema.signingKeys.orgId, orgId), eq(schema.signingKeys.id, id))).limit(1);
+    return rows[0] ? signingKeyRow(rows[0]) : null;
+  }
+  const row = mem.signingKeys.get(id);
+  return row && row.org_id === orgId ? row : null;
+}
+
+export async function findActiveSigningKeyByName(orgId: string, name: string): Promise<SigningKeyRecord | null> {
+  if (db) {
+    await ensureTables();
+    const rows = await db.select().from(schema.signingKeys)
+      .where(and(
+        eq(schema.signingKeys.orgId, orgId),
+        eq(schema.signingKeys.name, name),
+        eq(schema.signingKeys.status, 'active'),
+      ))
+      .orderBy(desc(schema.signingKeys.version)).limit(1);
+    return rows[0] ? signingKeyRow(rows[0]) : null;
+  }
+  const rows = [...mem.signingKeys.values()]
+    .filter((row) => row.org_id === orgId && row.name === name && row.status === 'active')
+    .sort((a, b) => Number(b.version) - Number(a.version));
+  return rows[0] || null;
+}
+
+export async function listSigningKeyRecords(
+  orgId: string,
+  opts: { name?: string; status?: string; limit?: number; offset?: number } = {},
+): Promise<{ items: SigningKeyRecord[]; total: number }> {
+  const limit = Math.min(Math.max(Math.floor(Number(opts.limit) || 50), 1), 200);
+  const offset = Math.min(Math.max(Math.floor(Number(opts.offset) || 0), 0), 100_000);
+  if (db) {
+    await ensureTables();
+    const conditions = [eq(schema.signingKeys.orgId, orgId)];
+    if (opts.name) conditions.push(eq(schema.signingKeys.name, opts.name));
+    if (opts.status) conditions.push(eq(schema.signingKeys.status, opts.status));
+    const where = and(...conditions);
+    const totalRows = await db.select({ n: sql<number>`count(*)::int` }).from(schema.signingKeys).where(where);
+    const rows = await db.select().from(schema.signingKeys).where(where)
+      .orderBy(desc(schema.signingKeys.createdAt)).limit(limit).offset(offset);
+    return { items: rows.map(signingKeyRow), total: Number(totalRows[0]?.n) || 0 };
+  }
+  const rows = [...mem.signingKeys.values()]
+    .filter((row) => row.org_id === orgId)
+    .filter((row) => !opts.name || row.name === opts.name)
+    .filter((row) => !opts.status || row.status === opts.status)
+    .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+  return { items: rows.slice(offset, offset + limit), total: rows.length };
+}
+
+export async function rotateSigningKeyRecord(input: {
+  orgId: string;
+  id: string;
+  newKeyId: string;
+  algorithm: string;
+  publicKeyPem: string;
+  encryptedPrivateKey: string;
+  fingerprint: string;
+  createdBy?: string;
+}): Promise<SigningKeyRecord | null> {
+  const now = new Date();
+  if (db) {
+    await ensureTables();
+    return db.transaction(async (tx) => {
+      const rows = await tx.select().from(schema.signingKeys)
+        .where(and(eq(schema.signingKeys.orgId, input.orgId), eq(schema.signingKeys.id, input.id))).limit(1);
+      const old = rows[0];
+      if (!old || old.status !== 'active') return null;
+      const updated = await tx.update(schema.signingKeys)
+        .set({ status: 'retired', rotatedAt: now })
+        .where(and(
+          eq(schema.signingKeys.orgId, input.orgId),
+          eq(schema.signingKeys.id, input.id),
+          eq(schema.signingKeys.status, 'active'),
+        ))
+        .returning({ id: schema.signingKeys.id });
+      if (!updated.length) return null;
+      const inserted = await tx.insert(schema.signingKeys).values({
+        id: input.newKeyId,
+        orgId: input.orgId,
+        name: old.name,
+        version: Number(old.version) + 1,
+        algorithm: input.algorithm,
+        publicKeyPem: input.publicKeyPem,
+        encryptedPrivateKey: input.encryptedPrivateKey,
+        fingerprint: input.fingerprint,
+        metadata: old.metadata || {},
+        createdBy: input.createdBy || null,
+      }).returning();
+      return signingKeyRow(inserted[0]);
+    });
+  }
+  const old = mem.signingKeys.get(input.id);
+  if (!old || old.org_id !== input.orgId || old.status !== 'active') return null;
+  const record: SigningKeyRecord = {
+    id: input.newKeyId,
+    org_id: input.orgId,
+    name: old.name,
+    version: Number(old.version) + 1,
+    algorithm: input.algorithm,
+    public_key_pem: input.publicKeyPem,
+    encrypted_private_key: input.encryptedPrivateKey,
+    fingerprint: input.fingerprint,
+    status: 'active',
+    metadata: { ...(old.metadata || {}) },
+    ...(input.createdBy ? { created_by: input.createdBy } : {}),
+    created_at: now.toISOString(),
+  };
+  old.status = 'retired';
+  old.rotated_at = now.toISOString();
+  mem.signingKeys.set(record.id, record);
+  return record;
+}
+
+export async function revokeSigningKeyRecord(
+  orgId: string,
+  id: string,
+  actor: string,
+  reason: string,
+): Promise<SigningKeyRecord | null> {
+  const now = new Date();
+  if (db) {
+    await ensureTables();
+    const rows = await db.update(schema.signingKeys).set({
+      status: 'revoked',
+      revokedAt: now,
+      revokedBy: actor || null,
+      revokeReason: reason.slice(0, 500),
+    }).where(and(
+      eq(schema.signingKeys.orgId, orgId),
+      eq(schema.signingKeys.id, id),
+      sql`${schema.signingKeys.status} <> 'revoked'`,
+    )).returning();
+    return rows[0] ? signingKeyRow(rows[0]) : null;
+  }
+  const row = mem.signingKeys.get(id);
+  if (!row || row.org_id !== orgId || row.status === 'revoked') return null;
+  row.status = 'revoked';
+  row.revoked_at = now.toISOString();
+  row.revoked_by = actor || undefined;
+  row.revoke_reason = reason.slice(0, 500);
+  return row;
+}
+
+export async function createSigningSignatureRecord(input: SigningSignatureRecord): Promise<SigningSignatureRecord> {
+  if (db) {
+    await ensureTables();
+    const rows = await db.insert(schema.signingSignatures).values({
+      id: input.id,
+      orgId: input.org_id,
+      keyId: input.key_id,
+      payloadType: input.payload_type,
+      payloadHash: input.payload_hash,
+      purpose: input.purpose || null,
+      envelope: input.envelope,
+      signedAt: new Date(input.signed_at),
+      signerUserId: input.signer_user_id || null,
+      signerAccountId: input.signer_account_id || null,
+      signerKind: input.signer_kind,
+    }).returning();
+    return signingSignatureRow(rows[0]);
+  }
+  mem.signingSignatures.set(input.id, input);
+  return input;
+}
+
+export async function getSigningSignatureRecord(orgId: string, id: string): Promise<SigningSignatureRecord | null> {
+  if (db) {
+    await ensureTables();
+    const rows = await db.select().from(schema.signingSignatures)
+      .where(and(eq(schema.signingSignatures.orgId, orgId), eq(schema.signingSignatures.id, id))).limit(1);
+    return rows[0] ? signingSignatureRow(rows[0]) : null;
+  }
+  const row = mem.signingSignatures.get(id);
+  return row && row.org_id === orgId ? row : null;
+}
+
+export async function listSigningSignatureRecords(
+  orgId: string,
+  opts: { keyId?: string; payloadHash?: string; limit?: number; offset?: number } = {},
+): Promise<{ items: SigningSignatureRecord[]; total: number }> {
+  const limit = Math.min(Math.max(Math.floor(Number(opts.limit) || 50), 1), 200);
+  const offset = Math.min(Math.max(Math.floor(Number(opts.offset) || 0), 0), 100_000);
+  if (db) {
+    await ensureTables();
+    const conditions = [eq(schema.signingSignatures.orgId, orgId)];
+    if (opts.keyId) conditions.push(eq(schema.signingSignatures.keyId, opts.keyId));
+    if (opts.payloadHash) conditions.push(eq(schema.signingSignatures.payloadHash, opts.payloadHash));
+    const where = and(...conditions);
+    const totalRows = await db.select({ n: sql<number>`count(*)::int` }).from(schema.signingSignatures).where(where);
+    const rows = await db.select().from(schema.signingSignatures).where(where)
+      .orderBy(desc(schema.signingSignatures.signedAt)).limit(limit).offset(offset);
+    return { items: rows.map(signingSignatureRow), total: Number(totalRows[0]?.n) || 0 };
+  }
+  const rows = [...mem.signingSignatures.values()]
+    .filter((row) => row.org_id === orgId)
+    .filter((row) => !opts.keyId || row.key_id === opts.keyId)
+    .filter((row) => !opts.payloadHash || row.payload_hash === opts.payloadHash)
+    .sort((a, b) => String(b.signed_at).localeCompare(String(a.signed_at)));
+  return { items: rows.slice(offset, offset + limit), total: rows.length };
 }
 
 export const __mem = mem;

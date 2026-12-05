@@ -109,6 +109,33 @@ would-deny và header; `off` không gọi policy.
 Hash/plaintext không bao giờ xuất hiện ở list/detail. Owner bị disable làm key
 chết; scope không được mở rộng quyền caller.
 
+## Chữ ký số (Tier-1, `/v1/signing`)
+
+IAM giữ khóa ký và ký envelope tách rời (detached) trên JSON chuẩn RFC 8785
+hoặc SHA-256 của tệp. Khóa riêng được mã hóa AES-256-GCM trước khi lưu; không
+API nào trả khóa riêng. Tier-2 (SynapseDX) quyết định ký đối tượng nào và lưu
+envelope công khai cạnh tệp/báo cáo.
+
+- `POST /v1/signing/keys {name,algorithm?,metadata?}` → tạo khóa
+  (`ed25519` mặc định, `rsa-pss-sha256`, `ecdsa-p256-sha256`). Vòng đời khóa
+  yêu cầu quản trị tổ chức hoặc process credential có scope `signing:admin`/`*`.
+- `GET /v1/signing/keys` / `GET /v1/signing/keys/:id` → metadata + public key.
+- `POST /v1/signing/keys/:id/rotate` → phiên bản mới; khóa cũ `retired` nhưng
+  chữ ký lịch sử vẫn xác minh được.
+- `POST /v1/signing/keys/:id/revoke {reason}` → khóa bị thu hồi; mọi envelope
+  từ khóa đó trả `trusted:false`.
+- `POST /v1/signing/sign {keyId|keyName,payload|payloadText|payloadBase64|payloadHash,purpose?}`
+  → envelope. Với tệp lớn chỉ gửi `payloadHash` dạng `sha256:<hex>`.
+- `POST /v1/signing/verify {envelope,payloadHash?|payload?}` →
+  `{valid,trusted,keyStatus,reason?}`. `valid` là kiểm tra mật mã; `trusted`
+  yêu cầu khóa chưa bị thu hồi.
+- `GET /v1/signing/signatures` / `GET /v1/signing/signatures/:id` → nhật ký
+  envelope theo tenant.
+
+Đặt `SIGNING_KEY_ENCRYPTION_KEY` (32 byte hex/base64) trong production. Không có
+TSA tin cậy đi kèm; với yêu cầu pháp lý dài hạn, bổ sung timestamp RFC 3161 ở
+Tier-2 hoặc adapter KMS/HSM. Khóa và chữ ký luôn giới hạn theo organization id.
+
 ## Service accounts
 
 - `GET/POST /v1/accounts/:accountId/service-accounts`.

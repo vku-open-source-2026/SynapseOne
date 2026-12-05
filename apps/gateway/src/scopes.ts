@@ -28,6 +28,7 @@ const SERVICE_BY_PREFIX: Array<[string, string]> = [
   ['/v1/keys', 'iam'],
   ['/v1/authorize', 'iam'],
   ['/v1/audit', 'iam'],
+  ['/v1/signing', 'signing'],
   ['/v1/usage', 'iam'],
   ['/v1/scim', 'iam'],
   ['/v1/workflows', 'workflow'],

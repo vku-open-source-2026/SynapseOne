@@ -75,6 +75,12 @@ routes:
     auth: either
     service: iam
 
+  # Tier-1 detached digital signatures: key lifecycle + sign/verify envelopes.
+  - path: /v1/signing
+    target: ${IAM_SERVICE_URL:http://iam:4001}
+    auth: either
+    service: signing
+
   # Usage analytics (request/feature telemetry + drill-down). Gateway writes
   # events to IAM internally; these reads are tenant-scoped in IAM.
   - path: /v1/usage

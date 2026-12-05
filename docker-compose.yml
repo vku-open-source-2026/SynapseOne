@@ -261,6 +261,9 @@ services:
       # backwards compatibility; production should set a dedicated 32-byte key.
       SYNAPSEONE_MFA_ENABLED: ${SYNAPSEONE_MFA_ENABLED:-false}
       IAM_MFA_ENCRYPTION_KEY: ${IAM_MFA_ENCRYPTION_KEY:-}
+      # Seals Tier-1 signing private keys (AES-256-GCM). Empty derives from the
+      # MFA/JWT secret for local dev; production should set a dedicated key.
+      SIGNING_KEY_ENCRYPTION_KEY: ${SIGNING_KEY_ENCRYPTION_KEY:-}
       IAM_MFA_ISSUER: ${IAM_MFA_ISSUER:-SynapseOne}
       IAM_LOGIN_MAX_FAILURES: ${IAM_LOGIN_MAX_FAILURES:-5}
       IAM_LOGIN_LOCKOUT_SECONDS: ${IAM_LOGIN_LOCKOUT_SECONDS:-900}
