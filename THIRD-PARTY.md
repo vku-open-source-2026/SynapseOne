@@ -26,7 +26,7 @@ every push and release builds regenerate them for the release commit.
 | Workflow engine | SynapseOne's own code (Apache-2.0, `apps/workflow-service/src/engine.ts`) | Built-in, no external image | Former n8n integration removed in 0.4.0 for license + usability reasons. No SUL/AGPL engine remains in the default stack. |
 | Authentik (`ghcr.io/goauthentik/server`) | MIT | Container image + OIDC | Optional external IdP (default). |
 | Keycloak | Apache-2.0 | OIDC (alternative IdP) | Supported as alternative upstream IdP; no image pinned in compose. |
-| PostgreSQL (`pgvector/pgvector:pg16` + PostGIS) | PostgreSQL Licence (permissive) | Container image + `pg` driver (MIT) | System of record for IAM, Workflow, LDS, Base, Notifications and Lakehouse catalog. |
+| PostgreSQL (`pgvector/pgvector:pg16` + PostGIS) | PostgreSQL Licence (PostgreSQL and pgvector); GPL-2.0-or-later (PostGIS extension) | Container image + `pg` driver (MIT) | System of record for IAM, Workflow, LDS, Base, Notifications and Lakehouse catalog. |
 | Valkey (`valkey/valkey:8-alpine`) | BSD-3-Clause | Container image + `ioredis` (MIT) | Cache, queue, stream and Authentik backend. Redis-protocol compatible; replaces Redis 7 whose 7.4+ releases moved to RSALv2/SSPL. |
 | SeaweedFS (`chrislusf/seaweedfs:4.48`) | Apache-2.0 | Container image (S3-compatible object storage) | Default S3-compatible backend for SynapseOCS and Lakehouse. Production may point at AWS S3/R2 instead. |
 | Prometheus (`prom/prometheus`) | Apache-2.0 | Container image + scrape API | Metrics store for `infra/monitoring`. |

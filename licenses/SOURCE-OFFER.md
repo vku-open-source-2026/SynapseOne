@@ -75,3 +75,7 @@ base image, source commit and publication status for every image:
 The release pipeline publishes images as:
 
 `ghcr.io/vku-open-source-2026/synapseone-<service>:<release-tag>`
+
+## PostGIS in the PostgreSQL image
+
+The image includes the exact Debian source package for its installed PostGIS binary, including packaging patches and build rules, in `/usr/share/src/postgis/`. The package copyright file and GPL text are in `/usr/share/licenses/postgis/`. Keep these files with redistributed images.

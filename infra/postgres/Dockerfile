@@ -9,6 +9,19 @@ LABEL org.opencontainers.image.title="SynapseOne Postgres" \
       org.opencontainers.image.licenses="Apache-2.0"
 RUN apt-get update \
  && apt-get install -y --no-install-recommends postgresql-16-postgis-3 \
+ && mkdir -p /usr/share/src/postgis /usr/share/licenses/postgis \
+ && for file in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do \
+      [ ! -f "$file" ] || sed -n 's/^deb /deb-src /p' "$file" >> /tmp/postgis-src.list; \
+    done \
+ && if [ -s /tmp/postgis-src.list ]; then mv /tmp/postgis-src.list /etc/apt/sources.list.d/postgis-src.list; fi \
+ && for file in /etc/apt/sources.list.d/*.sources; do \
+      [ ! -f "$file" ] || sed -i 's/^Types: deb$/Types: deb deb-src/' "$file"; \
+    done \
+ && apt-get update \
+ && cd /usr/share/src/postgis \
+ && apt-get source --download-only "$(dpkg-query -W -f='${source:Package}=${source:Version}' postgresql-16-postgis-3)" \
+ && test -s "$(ls *.dsc)" \
+ && cp -L /usr/share/doc/postgresql-16-postgis-3/copyright /usr/share/common-licenses/GPL-2 /usr/share/licenses/postgis/ \
  && rm -rf /var/lib/apt/lists/*
 COPY LICENSE NOTICE THIRD-PARTY.md /usr/share/licenses/synapseone/
 COPY licenses /usr/share/licenses/synapseone/licenses
