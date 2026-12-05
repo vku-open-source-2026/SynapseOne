@@ -3693,10 +3693,13 @@ async function auditMutation(req: express.Request, action: string, resource: str
   // write authority within the caller's organization. Rate-limit the whole
   // namespace: verify is a hot path for receiving products and sign is an
   // authorization-bearing mutation.
-  const signingLimiter = rateLimit(
-    Math.max(1, Math.floor(Number(process.env.IAM_SIGNING_RATE_LIMIT_PER_MIN) || 600)),
-    60_000,
-  );
+  const signingLimiter = expressRateLimit({
+    windowMs: 60_000,
+    limit: Math.max(1, Math.floor(Number(process.env.IAM_SIGNING_RATE_LIMIT_PER_MIN) || 600)),
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { error: 'rate_limited', message: 'Too many signing requests, slow down' },
+  });
   const signingKeyView = (key: SigningKeyRecord) => ({
     id: key.id,
     name: key.name,
