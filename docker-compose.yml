@@ -985,6 +985,7 @@ services:
     environment:
       # URL gateway ma TRINH DUYET goi toi (khong phai ten service docker).
       SYNAPSEONE_PUBLIC_BASE_URL: ${SYNAPSEONE_PUBLIC_BASE_URL:-${SYNAPSEDX_PUBLIC_BASE_URL:-http://localhost:8080}}
+      SYNAPSEONE_OIDC_SAME_ORIGIN: ${SYNAPSEONE_OIDC_SAME_ORIGIN:-true}
       # Canonical app URL (cloud.*): web chinh @ redirect login ve day theo env.
       CONSOLE_APP_URL: ${CONSOLE_APP_URL:-}
       SYNAPSEONE_MFA_ENABLED: ${SYNAPSEONE_MFA_ENABLED:-false}

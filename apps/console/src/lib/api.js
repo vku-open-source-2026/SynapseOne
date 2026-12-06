@@ -67,9 +67,12 @@ async function req(path, { method = 'GET', body, token, apiKey, headers: extraHe
   const headers = { 'Content-Type': 'application/json', ...(extraHeaders || {}) };
   if (token) headers.Authorization = `Bearer ${token}`;
   if (apiKey) headers['X-API-Key'] = apiKey;
+  const sameOriginOidc = path.startsWith('/v1/auth/oidc/')
+    && typeof window !== 'undefined'
+    && window.SYNAPSEONE_CONFIG?.OIDC_SAME_ORIGIN === true;
   let r;
   try {
-    r = await fetch(`${baseUrl()}${path}`, {
+    r = await fetch(`${sameOriginOidc ? '' : baseUrl()}${path}`, {
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
