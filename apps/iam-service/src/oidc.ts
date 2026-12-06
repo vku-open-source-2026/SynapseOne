@@ -26,14 +26,16 @@ export interface OidcSettings {
   provider: string;
 }
 
-export function oidcSettings(): OidcSettings {
+export function oidcSettings(client?: 'synapsedx'): OidcSettings {
   return {
     // Public HTTPS issuer (browser-reachable). The old internal
     // http://authentik-server:9000 default made production login impossible.
     issuer: (process.env.OIDC_ISSUER || 'https://auth.synapseone.space/application/o/synapseone/').replace(/\/*$/, '/'),
     clientId: process.env.OIDC_CLIENT_ID || 'synapseone-platform',
     clientSecret: process.env.OIDC_CLIENT_SECRET || '',
-    redirectUri: process.env.OIDC_REDIRECT_URI || 'http://localhost:3000/oidc/callback',
+    redirectUri: client === 'synapsedx'
+      ? process.env.OIDC_SYNAPSEDX_REDIRECT_URI?.trim() || ''
+      : process.env.OIDC_REDIRECT_URI || 'http://localhost:3000/oidc/callback',
     provider: process.env.OIDC_PROVIDER || 'authentik',
   };
 }
@@ -99,6 +101,10 @@ export function assertOidcConfig(env: NodeJS.ProcessEnv = process.env): void {
       `[iam] OIDC_REDIRECT_URI must be a public HTTPS URL in production (got '${redirect || '(unset)'}'); `
       + 'point it at the Console /oidc/callback page, e.g. https://cloud.example.com/oidc/callback.',
     );
+  }
+  const dxRedirect = env.OIDC_SYNAPSEDX_REDIRECT_URI?.trim();
+  if (dxRedirect && !isPublicHttpsUrl(dxRedirect)) {
+    throw new Error('[iam] OIDC_SYNAPSEDX_REDIRECT_URI must be a public HTTPS URL in production.');
   }
 }
 
@@ -180,7 +186,7 @@ function openVerifier(sealed: string): string {
 
 /** Create signed state pointing at a one-time server-side record. The OIDC
  *  nonce and encrypted PKCE verifier never rely on browser-held state. */
-export async function createOidcState(org: string, browserToken: string): Promise<{ state: string; nonce: string; codeChallenge: string }> {
+export async function createOidcState(org: string, browserToken: string, client?: 'synapsedx'): Promise<{ state: string; nonce: string; codeChallenge: string }> {
   if (!/^[A-Za-z0-9_-]{43,128}$/.test(browserToken || '')) {
     throw new OidcError('oidc_bad_browser_state', 'Invalid OIDC browser binding.', 400);
   }
@@ -197,12 +203,12 @@ export async function createOidcState(org: string, browserToken: string): Promis
     browserHash: hashOidcBrowserToken(browserToken),
     expiresAt: new Date(now + OIDC_BROWSER_COOKIE_MAX_AGE_MS),
   });
-  const payload = b64u({ org, t: now, sid: id });
+  const payload = b64u({ org, t: now, sid: id, ...(client ? { client } : {}) });
   const sig = createHmac('sha256', stateSecret()).update(payload).digest('hex');
   return { state: `${payload}.${sig}`, nonce, codeChallenge };
 }
 
-export function verifyState(state: string): { org: string; stateId: string } {
+export function verifyState(state: string): { org: string; stateId: string; client?: 'synapsedx' } {
   const parts = String(state || '').split('.');
   if (parts.length !== 2 || !parts[0] || !parts[1]) {
     throw new OidcError('oidc_bad_state', 'Invalid OIDC state (format).', 400);
@@ -232,7 +238,7 @@ export function verifyState(state: string): { org: string; stateId: string } {
   if (typeof payload.sid !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(payload.sid)) {
     throw new OidcError('oidc_bad_state', 'Invalid OIDC state (server nonce reference).', 400);
   }
-  return { org: payload.org, stateId: payload.sid };
+  return { org: payload.org, stateId: payload.sid, ...(payload.client === 'synapsedx' ? { client: 'synapsedx' as const } : {}) };
 }
 
 // ---------- discovery + JWKS (short-TTL caches) ----------
@@ -370,6 +376,8 @@ async function verifyIdToken(idToken: string, doc: any, clientId: string, issuer
 
 export async function exchangeCode(code: string, state: string, browserToken: string): Promise<VerifiedIdentity> {
   const signed = verifyState(state);
+  const cfg = oidcSettings(signed.client);
+  if (!cfg.redirectUri) throw new OidcError('oidc_not_configured', 'This console is not configured for SSO.', 503);
   if (!browserToken) {
     throw new OidcError('oidc_browser_required', 'OIDC login cookie is missing — restart sign-in.', 400);
   }
@@ -386,7 +394,6 @@ export async function exchangeCode(code: string, state: string, browserToken: st
   if (!/^[A-Za-z0-9_-]{43,128}$/.test(verifier)) {
     throw new OidcError('oidc_bad_state', 'Invalid OIDC state (verifier).', 400);
   }
-  const cfg = oidcSettings();
   if (!cfg.clientSecret) {
     throw new OidcError(
       'oidc_not_configured',
@@ -412,6 +419,9 @@ export async function exchangeCode(code: string, state: string, browserToken: st
     throw new OidcError('oidc_token_failed', 'IdP did not return an ID token.', 502);
   }
   const claims: any = await verifyIdToken(tok.id_token, doc, cfg.clientId, cfg.issuer, stored.nonce);
+  if (claims.synapse_org !== undefined && claims.synapse_org !== signed.org) {
+    throw new OidcError('org_not_allowed', 'This identity is linked to a different organization.', 403);
+  }
   const email = String(claims.email || '').trim().toLowerCase();
   if (!email || email.length > 320 || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
     throw new OidcError('oidc_no_email', 'IdP did not release an email claim (check client scopes).', 502);

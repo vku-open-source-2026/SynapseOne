@@ -1574,17 +1574,20 @@ async function auditMutation(req: express.Request, action: string, resource: str
       // Local development may use an http://localhost IdP; production must not.
       issuerPublic: isPublicHttpsUrl(cfg.issuer),
       ssoAvailable: isPublicHttpsUrl(cfg.issuer) || process.env.NODE_ENV !== 'production',
+      synapseDxSsoAvailable: Boolean(oidcSettings('synapsedx').redirectUri)
+        && (isPublicHttpsUrl(cfg.issuer) || process.env.NODE_ENV !== 'production'),
       demoCallback: isDemoCallbackEnabled(),
       note: 'Federated OIDC upstream. IAM keeps the shadow user + org/account/role/policy authorization.',
     });
   });
 
   app.get('/v1/auth/oidc/start', async (req, res) => {
-    const cfg = oidcSettings();
-    if (process.env.NODE_ENV === 'production' && !isPublicHttpsUrl(cfg.issuer)) {
+    const client = req.query.client === 'synapsedx' ? 'synapsedx' : undefined;
+    const cfg = oidcSettings(client);
+    if (!cfg.redirectUri || (process.env.NODE_ENV === 'production' && !isPublicHttpsUrl(cfg.issuer))) {
       return res.status(503).json({
         error: 'sso_unavailable',
-        message: 'SSO is not available: the configured issuer is not a public HTTPS URL.',
+        message: 'SSO is not configured for this console.',
       });
     }
     const org = typeof req.query.org === 'string' ? req.query.org.trim().toLowerCase() : '';
@@ -1602,7 +1605,7 @@ async function auditMutation(req: express.Request, action: string, resource: str
     // verifier, bound to the initiating browser's Secure/HttpOnly cookie.
     const browserToken = readOidcBrowserCookie(req.headers.cookie) || newOidcBrowserToken();
     try {
-      const { state, nonce, codeChallenge } = await createOidcState(org, browserToken);
+      const { state, nonce, codeChallenge } = await createOidcState(org, browserToken, client);
       // Use the IdP's discovery document instead of guessing `<issuer>/authorize`;
       // this validates the endpoint (https + issuer origin in production).
       const endpoint = await authorizationEndpoint(cfg.issuer);

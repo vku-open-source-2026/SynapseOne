@@ -23,7 +23,7 @@ let base = '';
 let server: Server | null = null;
 
 const savedEnv: Record<string, string | undefined> = {};
-for (const k of ['OIDC_ISSUER', 'OIDC_CLIENT_ID', 'OIDC_CLIENT_SECRET', 'OIDC_REDIRECT_URI', 'OIDC_PROVIDER', 'SYNAPSEONE_MFA_ENABLED']) {
+for (const k of ['OIDC_ISSUER', 'OIDC_CLIENT_ID', 'OIDC_CLIENT_SECRET', 'OIDC_REDIRECT_URI', 'OIDC_SYNAPSEDX_REDIRECT_URI', 'OIDC_PROVIDER', 'SYNAPSEONE_MFA_ENABLED']) {
   savedEnv[k] = process.env[k];
 }
 function setIdp(baseUrl: string) {
@@ -91,7 +91,7 @@ interface Stub {
 /** Minimal OIDC provider: discovery + JWKS + token endpoint signing `alg`. */
 async function startStubIdp(
   alg: 'RS256' | 'HS256',
-  opts: { noEmail?: boolean; wrongIssuer?: boolean; unknownKid?: boolean; wrongNonce?: boolean; email?: string; sub?: string } = {},
+  opts: { noEmail?: boolean; wrongIssuer?: boolean; unknownKid?: boolean; wrongNonce?: boolean; email?: string; sub?: string; organization?: string } = {},
 ): Promise<Stub> {
   const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const privPem = privateKey.export({ format: 'pem', type: 'pkcs8' }) as string;
@@ -99,7 +99,7 @@ async function startStubIdp(
   pubJwk.kid = 'stub-k1';
   pubJwk.alg = 'RS256';
   pubJwk.use = 'sig';
-  const nonceByChallenge = new Map<string, string>();
+  const authorizationByChallenge = new Map<string, { nonce: string; redirectUri: string | null }>();
   const stats = { tokenRequests: 0, pkceFailures: 0 };
   const srv = http.createServer((req, res) => {
     const send = (code: number, obj: any) => {
@@ -110,7 +110,7 @@ async function startStubIdp(
       const u = new URL(String(req.url), 'http://stub.local');
       const lastNonce = u.searchParams.get('nonce') || '';
       const challenge = u.searchParams.get('code_challenge') || '';
-      if (challenge) nonceByChallenge.set(challenge, lastNonce);
+      if (challenge) authorizationByChallenge.set(challenge, { nonce: lastNonce, redirectUri: u.searchParams.get('redirect_uri') });
       return send(200, { ok: true });
     }
     if (req.url === '/.well-known/openid-configuration') {
@@ -134,21 +134,23 @@ async function startStubIdp(
         const params = new URLSearchParams(body);
         const verifier = params.get('code_verifier') || '';
         const challenge = createHash('sha256').update(verifier).digest('base64url');
-        const flowNonce = nonceByChallenge.get(challenge);
+        const authorization = authorizationByChallenge.get(challenge);
         stats.tokenRequests++;
-        if (!flowNonce) {
+        if (!authorization) {
           stats.pkceFailures++;
           return send(400, { error: 'invalid_grant' });
         }
-        nonceByChallenge.delete(challenge);
+        if (authorization.redirectUri !== params.get('redirect_uri')) return send(400, { error: 'invalid_grant' });
+        authorizationByChallenge.delete(challenge);
         const signOpts: any =
           alg === 'RS256'
             ? { algorithm: 'RS256', keyid: 'stub-k1', expiresIn: 300 }
             : { algorithm: 'HS256', expiresIn: 300 };
         // jsonwebtoken v9: sign(payload, secretOrPrivateKey, options)
         const key = alg === 'RS256' ? privPem : 'weak-shared-secret';
-        const claims: any = { iss, aud: 'test-client', sub: opts.sub || `stub-${randomBytes(8).toString('hex')}`, name: 'Stub User', nonce: opts.wrongNonce ? 'wrong-nonce' : flowNonce };
+        const claims: any = { iss, aud: 'test-client', sub: opts.sub || `stub-${randomBytes(8).toString('hex')}`, name: 'Stub User', nonce: opts.wrongNonce ? 'wrong-nonce' : authorization.nonce };
         if (!opts.noEmail) claims.email = opts.email || 'SSO@Example.COM';
+        if (opts.organization) claims.synapse_org = opts.organization;
         const idToken = (jwt as any).sign(claims, key, signOpts);
         send(200, { id_token: idToken, token_type: 'Bearer', expires_in: 300 });
       });
@@ -216,6 +218,32 @@ describe('oidc authorization code flow (stub IdP)', () => {
       });
       assert.equal(me.status, 200);
     } finally {
+      await stub.close();
+    }
+  });
+
+  it('returns SynapseDX sign-in to its configured callback and exchanges with that same URI', async () => {
+    const stub = await startStubIdp('RS256', { email: 'dx-oidc@example.com', organization: 'sso-dx-test' });
+    const prior = process.env.OIDC_SYNAPSEDX_REDIRECT_URI;
+    try {
+      setIdp(stub.url);
+      const callback = 'https://dx.example.com/oidc/callback';
+      process.env.OIDC_SYNAPSEDX_REDIRECT_URI = callback;
+      const start = await call('GET', '/v1/auth/oidc/start?org=sso-dx-test&client=synapsedx');
+      assert.equal(start.status, 200, JSON.stringify(start.data));
+      assert.equal(new URL(start.data.authorizeUrl).searchParams.get('redirect_uri'), callback);
+      await fetch(start.data.authorizeUrl);
+      const session = await call('POST', '/v1/auth/oidc/callback', { code: 'opaque-code', state: start.data.state }, browserCookie(start.setCookie));
+      assert.equal(session.status, 200, JSON.stringify(session.data));
+      assert.equal(session.data.user.email, 'dx-oidc@example.com');
+
+      const other = await begin(stub, 'sso-dx-other');
+      const denied = await call('POST', '/v1/auth/oidc/callback', { code: 'other-code', state: other.data.state }, other.cookie);
+      assert.equal(denied.status, 403, JSON.stringify(denied.data));
+      assert.equal(denied.data.error, 'org_not_allowed');
+    } finally {
+      if (prior === undefined) delete process.env.OIDC_SYNAPSEDX_REDIRECT_URI;
+      else process.env.OIDC_SYNAPSEDX_REDIRECT_URI = prior;
       await stub.close();
     }
   });
