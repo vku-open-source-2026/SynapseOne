@@ -24,6 +24,7 @@ class Echo(BaseHTTPRequestHandler):
     def _send(self):
         _seen["auth"] = self.headers.get("Authorization")
         _seen["key"] = self.headers.get("X-API-Key")
+        _seen["headers"] = {k: v for k, v in self.headers.items()}
         _seen["path"] = self.path
         _seen["method"] = self.command
         length = int(self.headers.get("Content-Length") or 0)
@@ -611,5 +612,57 @@ def test_ocs_namespace_routes_bucket_and_object_calls():
 
         assert c.ocs.delete_bucket("media", force=True) == {"ok": True}
         assert _seen["path"] == "/v1/ocs/buckets/media?force=true"
+    finally:
+        srv.shutdown()
+
+
+def test_lds_ngsi_ld_v1_standard_endpoints():
+    srv = _server()
+    try:
+        base = f"http://127.0.0.1:{srv.server_port}"
+        c = SynapseOneClient(base)
+        out = c.lds.ngsi_list_entities(
+            tenant="air-quality",
+            entity_type="AirQualityObserved",
+            q="pm25>=10",
+            options="keyValues",
+        )
+        assert isinstance(out, list), out
+        assert _seen["method"] == "GET"
+        assert _seen["path"] == (
+            "/ngsi-ld/v1/entities?type=AirQualityObserved&q=pm25%3E%3D10&options=keyValues"
+        ), _seen
+        assert _seen["headers"].get("NGSILD-Tenant") == "air-quality"
+        assert _seen["headers"].get("Accept") == "application/ld+json"
+
+        c.lds.ngsi_create_entity(
+            {"id": "urn:ngsi-ld:AirQualityObserved:1", "type": "AirQualityObserved"},
+            tenant="air-quality",
+        )
+        assert _seen["method"] == "POST"
+        assert _seen["path"] == "/ngsi-ld/v1/entities"
+        assert _seen["headers"].get("Content-Type") == "application/ld+json"
+
+        c.lds.ngsi_update_entity_attrs(
+            "urn:ngsi-ld:AirQualityObserved:1",
+            {"pm25": {"type": "Property", "value": 20}},
+            tenant="air-quality",
+        )
+        assert _seen["method"] == "PATCH"
+        assert (
+            _seen["path"]
+            == "/ngsi-ld/v1/entities/urn%3Angsi-ld%3AAirQualityObserved%3A1/attrs"
+        )
+        assert _seen["headers"].get("Content-Type") == "application/merge-patch+json"
+
+        c.lds.ngsi_upsert_entities(
+            [{"id": "urn:ngsi-ld:AirQualityObserved:1", "type": "AirQualityObserved"}],
+            tenant="air-quality",
+            replace=True,
+        )
+        assert _seen["path"] == "/ngsi-ld/v1/entityOperations/upsert?options=replace"
+
+        c.lds.ngsi_list_types(tenant="air-quality", details=True)
+        assert _seen["path"] == "/ngsi-ld/v1/types?details=true"
     finally:
         srv.shutdown()

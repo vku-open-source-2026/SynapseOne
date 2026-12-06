@@ -10,9 +10,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  buildEntityId, ingestRecord, projectEntity, toNgsiLdAttribute, resolveIdentity,
-  validateAttributeRegistry, isReservedAttributeName, LDS_RESERVED_ATTRIBUTES,
-  NGSI_LD_CORE_CONTEXT,
+  buildEntityId, ingestRecord, projectEntity, mergeEntityAttributes, toNgsiLdAttribute, resolveIdentity,
+  validateAttributeRegistry, isReservedAttributeName, compileNgsiQuery, compileGeoQuery,
+  LDS_RESERVED_ATTRIBUTES, NGSI_LD_CORE_CONTEXT,
 } from './projector';
 import type { RegistryAttribute, StoredRecord } from './projector';
 
@@ -226,4 +226,83 @@ test('prototype-chain names are never valid attributes and are quarantined at in
   const out = projectEntity(record, { registry: reg });
   assert.deepEqual(Object.keys(out).sort(), ['@context', 'id', 'name', 'type']);
   assert.equal(JSON.stringify(out).includes('polluted'), false);
+});
+
+test('resolveIdentity preserves explicit IRI ids without double-wrapping', () => {
+  const ident = resolveIdentity(DS, { id: 'urn:ngsi-ld:Organization:acme-1', name: 'ACME' });
+  assert.equal(ident.entityId, 'urn:ngsi-ld:Organization:acme-1');
+  const httpIdent = resolveIdentity(DS, { id: 'https://data.example.vn/org/42', name: 'ACME' });
+  assert.equal(httpIdent.entityId, 'https://data.example.vn/org/42');
+});
+
+test('projection options: keyValues, sysAttrs, attrs subsetting and includeContext=false', () => {
+  const rec: StoredRecord = {
+    datasourceId: 'ds-1',
+    entityId: 'urn:ngsi-ld:Organization:1',
+    sourceRecordId: '1',
+    version: 1,
+    core: { internalId: 'secret-id', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-02T00:00:00.000Z' },
+    entity: { id: 'urn:ngsi-ld:Organization:1', type: 'Organization' },
+    attributes: {
+      name: { type: 'Property', value: 'ACME' },
+      locatedIn: { type: 'Relationship', object: 'urn:ngsi-ld:Area:danang' },
+      taxCode: { type: 'Property', value: 'TAX-1' },
+    },
+  };
+  const reg = registry(
+    { name: 'name' },
+    { name: 'locatedIn', ngsiLdType: 'Relationship' },
+    { name: 'taxCode', visibility: 'restricted' },
+  );
+  // attrs cannot bypass visibility
+  const kv = projectEntity(rec, {
+    registry: reg,
+    attrs: ['name', 'taxCode'],
+    keyValues: true,
+    sysAttrs: true,
+    includeContext: false,
+  });
+  assert.deepEqual(kv, {
+    id: 'urn:ngsi-ld:Organization:1',
+    type: 'Organization',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    modifiedAt: '2026-01-02T00:00:00.000Z',
+    name: 'ACME',
+  });
+});
+
+test('NGSI-LD q and geo filters evaluate expressions accurately', () => {
+  const entity = {
+    id: 'urn:ngsi-ld:AirQualityObserved:1',
+    type: 'AirQualityObserved',
+    pm25: { type: 'Property', value: 42.5 },
+    status: { type: 'Property', value: 'warning' },
+    location: { type: 'GeoProperty', value: { type: 'Point', coordinates: [105.83, 21.03] } },
+  };
+  assert.equal(compileNgsiQuery('pm25>=40;status=="warning","critical"')(entity), true);
+  assert.equal(compileNgsiQuery('pm25<40|status=="ok"')(entity), false);
+  assert.equal(compileNgsiQuery('pm25~=^42')(entity), true);
+  assert.throws(() => compileNgsiQuery('('));
+  assert.equal(compileGeoQuery({
+    georel: 'near;maxDistance==2000',
+    geometry: 'Point',
+    coordinates: '[105.831, 21.031]',
+  })(entity), true);
+  assert.equal(compileGeoQuery({
+    georel: 'within',
+    geometry: 'Polygon',
+    coordinates: '[[[105.8,21.0],[105.9,21.0],[105.9,21.1],[105.8,21.1],[105.8,21.0]]]',
+  })(entity), true);
+});
+
+test('mergeEntityAttributes supports noOverwrite and deleteNull without losing _core', () => {
+  const reg = registry({ name: 'name' }, { name: 'status' });
+  const initial = ingestRecord(DS, reg, { id: '1', name: 'ACME', status: 'active' }, { sub: 'u1' }).record;
+  initial.core.internalId = 'keep-me';
+  const appended = mergeEntityAttributes(initial, reg, { name: 'NEW', status: 'paused' }, { sub: 'u2' }, { noOverwrite: true }).record;
+  assert.equal(appended.attributes.name.value, 'ACME');
+  assert.equal(appended.core.internalId, 'keep-me');
+  const patched = mergeEntityAttributes(appended, reg, { status: null, name: 'ACME 2' }, { sub: 'u2' }, { deleteNull: true }).record;
+  assert.equal(patched.attributes.name.value, 'ACME 2');
+  assert.equal('status' in patched.attributes, false);
 });

@@ -177,7 +177,7 @@ export function authzMiddleware(opts: {
     const mode = authzMode();
     const route = (req as any).synapseoneRoute as (AuthzRoute & { auth?: string }) | undefined;
     const principal = (req as any).principal as AuthzPrincipal | undefined;
-    if (mode === 'off' || !route?.service || route.auth === 'none' || !principal || req.method === 'OPTIONS') return next();
+    if (mode === 'off' || !route?.service || !principal || req.method === 'OPTIONS') return next();
     const body = iamPrincipal(principal);
     if (!body) return next();
     const action = actionFor(route, req.method, req.path)!;

@@ -7,9 +7,10 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
-import { findRoute, expandEnv, propagatePrincipal, compileRoutePath, parseTrustProxy, RouteRule, createApp, verifyApiKeyUpstream } from './index';
+import { findRoute, expandEnv, propagatePrincipal, compileRoutePath, parseTrustProxy, RouteRule, createApp, verifyApiKeyUpstream, loadRoutes } from './index';
 import { featureForRoute, isUsageExcluded, isUsageTelemetryEnabled } from './usage';
 import { scopeAllows } from './scopes';
+import { actionFor } from './authz';
 
 // No analytics side effects while booting ephemeral test apps.
 process.env.USAGE_TELEMETRY = 'false';
@@ -177,6 +178,8 @@ describe('usage telemetry helpers', () => {
     assert.equal(featureForRoute('/v1/executions'), 'workflows');
     assert.equal(featureForRoute('/webhook'), 'workflows');
     assert.equal(featureForRoute('/v1/lds/datasources/*/entities/*'), 'lds');
+    assert.equal(featureForRoute('/ngsi-ld/v1'), 'lds');
+    assert.equal(featureForRoute('/ngsi-ld/v1/entities'), 'lds');
     assert.equal(featureForRoute('/v1/base'), 'base');
     assert.equal(featureForRoute('/v1/queue'), 'queue');
     assert.equal(featureForRoute('/v1/new-service'), 'new-service');
@@ -416,6 +419,7 @@ describe('per-route scope enforcement (#23)', () => {
   });
 });
 
+
 describe('API-key owner propagation (real upstream)', () => {
   it('sends the verified user_id for user-bound keys and keeps account keys machine-only', async () => {
     const http = await import('node:http');
@@ -494,6 +498,7 @@ describe('API-key owner propagation (real upstream)', () => {
     }
   });
 });
+
 
 describe('data service quotas', () => {
   it('meters Base/Search and Faststore independently while unlimited OCS bypasses requests', async () => {
@@ -589,6 +594,7 @@ describe('data service quotas', () => {
     }
   });
 });
+
 
 describe('inference quota (#26)', () => {
   it('bypasses request and token budgets for an unlimited IAM override', async () => {
@@ -725,3 +731,80 @@ describe('inference quota (#26)', () => {
     }
   });
 });
+
+describe('NGSI-LD v1 gateway routing & scope enforcement', () => {
+  it('mounts /ngsi-ld/v1 with auth:none, service:lds, query read override, and enforces scopes for authenticated callers', async () => {
+    const loaded = loadRoutes();
+    const ngsiRoute = findRoute(loaded, '/ngsi-ld/v1/entities');
+    assert.equal(ngsiRoute?.path, '/ngsi-ld/v1');
+    assert.equal(ngsiRoute?.auth, 'none');
+    assert.equal(ngsiRoute?.service, 'lds');
+    assert.equal(findRoute(loaded, '/ngsi-ld/v1/types')?.path, '/ngsi-ld/v1');
+    const queryAction = actionFor(ngsiRoute as any, 'POST', '/ngsi-ld/v1/entityOperations/query');
+    assert.equal(queryAction, 'lds:Read');
+    assert.equal(scopeAllows(['lds:read'], '/ngsi-ld/v1/entityOperations/query', 'POST', { service: 'lds', action: queryAction || undefined }), true);
+    assert.equal(scopeAllows(['lds:read'], '/ngsi-ld/v1/entities', 'POST', { service: 'lds', action: actionFor(ngsiRoute as any, 'POST', '/ngsi-ld/v1/entities') || undefined }), false);
+
+    const http = await import('node:http');
+    const seen: Array<{ url: string; anon: string | undefined }> = [];
+    const iam = http.createServer((req, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/v1/keys/verify') {
+        res.end(JSON.stringify({ valid: true, account_id: 'a1', org_id: 'o1', scopes: ['lds:read'] }));
+        return;
+      }
+      res.end(JSON.stringify({ ok: true }));
+    });
+    const lds = http.createServer((req, res) => {
+      seen.push({ url: req.url || '', anon: req.headers['x-synapseone-anon'] as string | undefined });
+      res.setHeader('Content-Type', 'application/ld+json');
+      res.end(JSON.stringify([]));
+    });
+    await new Promise<void>((resolve) => iam.listen(0, '127.0.0.1', resolve));
+    await new Promise<void>((resolve) => lds.listen(0, '127.0.0.1', resolve));
+    const port = (s: any) => (typeof s.address() === 'object' ? s.address().port : 0);
+    const prev = {
+      IAM_SERVICE_URL: process.env.IAM_SERVICE_URL,
+      LDS_SERVICE_URL: process.env.LDS_SERVICE_URL,
+    };
+    process.env.IAM_SERVICE_URL = `http://127.0.0.1:${port(iam)}`;
+    process.env.LDS_SERVICE_URL = `http://127.0.0.1:${port(lds)}`;
+    const app = createApp();
+    const gw = await new Promise<Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const base = `http://127.0.0.1:${port(gw)}`;
+    try {
+      // Anonymous GET passes through with x-synapseone-anon: 1
+      const anonGet = await fetch(`${base}/ngsi-ld/v1/entities`);
+      assert.equal(anonGet.status, 200);
+      assert.equal(seen[0].anon, '1');
+
+      // Read-only key can POST /entityOperations/query
+      const keyQuery = await fetch(`${base}/ngsi-ld/v1/entityOperations/query`, {
+        method: 'POST',
+        headers: { 'X-API-Key': 'k-read', 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      assert.equal(keyQuery.status, 200);
+
+      // Read-only key is denied 403 scope_denied on POST /ngsi-ld/v1/entities
+      const keyWrite = await fetch(`${base}/ngsi-ld/v1/entities`, {
+        method: 'POST',
+        headers: { 'X-API-Key': 'k-read', 'Content-Type': 'application/ld+json' },
+        body: '{}',
+      });
+      assert.equal(keyWrite.status, 403);
+      assert.equal((await keyWrite.json()).error, 'scope_denied');
+    } finally {
+      await new Promise<void>((resolve) => gw.close(() => resolve()));
+      await new Promise<void>((resolve) => iam.close(() => resolve()));
+      await new Promise<void>((resolve) => lds.close(() => resolve()));
+      for (const [k, v] of Object.entries(prev)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+});
+

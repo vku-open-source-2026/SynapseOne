@@ -654,7 +654,11 @@ future metadata field) can never leak. Unregistered attributes are stored but
 default-deny (never exported) until a steward marks them, and reserved names
 (`id`, `type`, `@context`, `internalId`, `tenantId`, …) are rejected at
 registration. Every export carries `X-LDS-License: <SPDX>`,
-`Link: <licenseUrl>; rel="license"` and the license URL inside `@context`.
+`Link: <licenseUrl>; rel="license"`, and a JSON-LD context header
+`Link: <https://uri.etsi.org/ngsi-ld/v1/ngsi-ld-core-context-v1.9.jsonld>; rel="http://www.w3.org/ns/json-ld#context"; type="application/ld+json"`.
+`@context` contains only valid JSON-LD context URLs (HTML license pages are
+never placed in `@context` so strict JSON-LD processors like `PyLD`,
+`jsonld.js`, and Apache Jena can expand documents directly).
 
 - `GET /v1/lds/licenses` → built-in catalog (`CC0-1.0`, `PDDL-1.0`,
   `CC-BY-4.0`, `CC-BY-SA-4.0`, `ODbL-1.0`, `LicenseRef-Proprietary`) —
@@ -696,6 +700,43 @@ registration. Every export carries `X-LDS-License: <SPDX>`,
 - `GET /v1/lds/datasources/:id/entities/:entityId` → single entity (404 when unknown)
 - `GET /v1/lds/datasources/:id/stats` → `{records, attributes:{public,restricted,internal}, lastIngestAt}`
 
+### ETSI NGSI-LD v1 Façade (`/ngsi-ld/v1`, `NGSILD-Tenant: <datasource-id-or-slug>`)
+
+Plug-and-play ETSI NGSI-LD v1 endpoints backed by the same datasource store,
+structural-allowlist projector, and visibility rules (`visibility=public` by
+default; `visibility=restricted` requires an authenticated same-tenant caller).
+Responses honor `Accept` (`application/ld+json` embeds `@context`,
+`application/json` omits inline `@context` and provides the context via `Link`),
+include `NGSILD-Results-Count` when `?count=true` (or `?options=count`) is set,
+and return RFC 7807 `application/problem+json` error payloads.
+
+- `GET /ngsi-ld/v1/entities` (`?type`, `?q`, `?georel`, `?geometry`, `?coordinates`, `?attrs`, `?limit`, `?offset`, `?options=keyValues|count|sysAttrs`, `?count=true`, `?visibility=public|restricted`)
+- `POST /ngsi-ld/v1/entities` (create/ingest a single NGSI-LD entity; `201` + `Location`)
+- `GET /ngsi-ld/v1/entities/:entityId` (`?attrs`, `?options=keyValues|sysAttrs`, `?visibility=public|restricted`)
+- `PATCH /ngsi-ld/v1/entities/:entityId/attrs` (update attributes; `204`)
+- `POST /ngsi-ld/v1/entities/:entityId/attrs` (append attributes; `204`)
+- `DELETE /ngsi-ld/v1/entities/:entityId` (`204`)
+- `DELETE /ngsi-ld/v1/entities/:entityId/attrs/:attrName` (`204`)
+- `POST /ngsi-ld/v1/entityOperations/upsert` (batch upsert NGSI-LD entities)
+- `POST /ngsi-ld/v1/entityOperations/create` (batch create NGSI-LD entities)
+- `POST /ngsi-ld/v1/entityOperations/update` (batch update NGSI-LD entities)
+- `POST /ngsi-ld/v1/entityOperations/delete` (batch delete NGSI-LD entities by IRI list)
+- `POST /ngsi-ld/v1/entityOperations/query` (`{entities?, type?, attrs?, q?, geoQ?}` POST query)
+- `GET /ngsi-ld/v1/types` (`EntityTypeList` for registered/visible types)
+- `GET /ngsi-ld/v1/types/:type` (`EntityTypeInformation` with attribute list and count)
+- `GET /ngsi-ld/v1/attributes` (`AttributeList` of visible registered attributes)
+- `GET /ngsi-ld/v1/attributes/:attrName` (`Attribute` metadata for one visible attribute)
+
+```python
+# Standard NGSI-LD Python clients work directly against /ngsi-ld/v1
+from ngsildclient import Client, Entity
+from pyld import jsonld
+
+client = Client(hostname="localhost", port=8080, tenant="buildings")
+entities = client.query(type="Building", limit=50)
+expanded = jsonld.expand(entities[0].to_dict())
+```
+
 ```bash
 # publish → export in two calls (public attributes only)
 curl -s -X POST http://localhost:8080/v1/lds/datasources/$DS/records \
@@ -708,11 +749,14 @@ curl -s http://localhost:8080/v1/lds/datasources/$DS/entities   # 200 public sli
 ```
 
 From workflows: the `synapseone.api` node gains resource `lds` with operations
-`list-datasources` (no args) and `publish-record` (`datasourceId` required —
+`list-datasources` (no args), `publish-record` (`datasourceId` required —
 validated at save time, `record` object — `={{ $json }}` passes the whole
-payload). Template `webhook-to-lds`: webhook → publish → done (webhook/cron
-runs act as the workflow's tenant principal, so tenant-bound datasources stay
-publishable). See `docs/specs/synapseone-lds.md`.
+payload), `get-entity` (`datasourceId`, `entityId`), `query-entities`
+(`datasourceId`, `type?`, `q?`, `attrs?`, `limit?`, `keyValues?`), and
+`upsert-entities` (`datasourceId`, `entities`). Template `webhook-to-lds`:
+webhook → publish → done (webhook/cron runs act as the workflow's tenant
+principal, so tenant-bound datasources stay publishable). See
+`docs/specs/synapseone-lds.md`.
 
 ## Base — documents with object ↔ data mapping (`base-service:4005`, gateway `/v1/base`)
 

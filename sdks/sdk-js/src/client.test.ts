@@ -351,4 +351,30 @@ describe('SynapseOneClient', () => {
       await new Promise<void>((resolve) => errSrv.close(() => resolve()));
     }
   });
+
+  it('supports standard ETSI NGSI-LD v1 endpoints with NGSILD-Tenant and ld+json headers', async () => {
+    const c = new SynapseOneClient({ baseUrl: base });
+    await c.lds.ngsiEntities({ tenant: 'air-quality', type: 'AirQualityObserved', q: 'pm25>=10', options: 'keyValues' });
+    assert.equal(lastMethod, 'GET');
+    assert.equal(lastPath, '/ngsi-ld/v1/entities?type=AirQualityObserved&q=pm25%3E%3D10&options=keyValues');
+    assert.equal(lastHeaders['ngsild-tenant'], 'air-quality');
+    assert.equal(lastHeaders['accept'], 'application/ld+json');
+
+    await c.lds.ngsiCreateEntity({ id: 'urn:ngsi-ld:AirQualityObserved:s1', type: 'AirQualityObserved' }, { tenant: 'air-quality' });
+    assert.equal(lastMethod, 'POST');
+    assert.equal(lastPath, '/ngsi-ld/v1/entities');
+    assert.equal(lastHeaders['content-type'], 'application/ld+json');
+
+    await c.lds.ngsiUpdateEntityAttrs('urn:ngsi-ld:AirQualityObserved:s1', { pm25: { type: 'Property', value: 15 } }, { tenant: 'air-quality' });
+    assert.equal(lastMethod, 'PATCH');
+    assert.equal(lastPath, '/ngsi-ld/v1/entities/urn%3Angsi-ld%3AAirQualityObserved%3As1/attrs');
+    assert.equal(lastHeaders['content-type'], 'application/merge-patch+json');
+
+    await c.lds.ngsiUpsertEntities([{ id: 'urn:ngsi-ld:AirQualityObserved:s1', type: 'AirQualityObserved' }], { tenant: 'air-quality', replace: true });
+    assert.equal(lastMethod, 'POST');
+    assert.equal(lastPath, '/ngsi-ld/v1/entityOperations/upsert?options=replace');
+
+    await c.lds.ngsiTypes({ tenant: 'air-quality', details: true });
+    assert.equal(lastPath, '/ngsi-ld/v1/types?details=true');
+  });
 });

@@ -119,10 +119,11 @@ fn hex_value(byte: u8) -> Option<u8> {
 /// (IAM, keys, credentials, workflow definitions/executions/runners, platform
 /// admin, audit/usage, secrets, MCP) is denied. The existing scope check still
 /// runs afterwards, so the grant needs the concrete service action.
-const EXEC_DELEGATED_DATA_PLANE_PREFIXES: [&str; 10] = [
+const EXEC_DELEGATED_DATA_PLANE_PREFIXES: [&str; 11] = [
     "/v1/base",
     "/v1/search",
     "/v1/lds",
+    "/ngsi-ld/v1",
     "/v1/faststore",
     "/v1/ocs",
     "/v1/storage",
@@ -999,7 +1000,7 @@ async fn dispatch(State(state): State<AppState>, mut request: Request) -> Respon
     }
 
     if let Some(principal) = &principal {
-        if route.auth != AuthMode::None {
+        if route.auth != AuthMode::None || route.service.is_some() {
             let action = if route.service.is_some() {
                 action_for(route, &method_text, &path)
             } else {

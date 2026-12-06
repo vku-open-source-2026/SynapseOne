@@ -309,6 +309,38 @@ impl Store {
         }
     }
 
+    pub async fn find_datasources_by_slug(
+        &self,
+        slug: &str,
+    ) -> Result<Vec<StoredDatasource>, StoreError> {
+        match &self.backend {
+            Backend::Postgres(pool) => {
+                let rows = sqlx::query(
+                    "SELECT * FROM lds_datasources WHERE slug = $1 ORDER BY created_at ASC",
+                )
+                .bind(slug)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| StoreError::other(e.to_string()))?;
+                rows.iter()
+                    .map(row_to_datasource)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(StoreError::other)
+            }
+            Backend::Memory(memory) => {
+                let mem = memory.lock().await;
+                let mut items: Vec<StoredDatasource> = mem
+                    .datasources
+                    .values()
+                    .filter(|d| d.slug == slug)
+                    .cloned()
+                    .collect();
+                items.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+                Ok(items)
+            }
+        }
+    }
+
     pub async fn update_datasource(
         &self,
         id: &str,
@@ -654,6 +686,65 @@ impl Store {
                     .take(limit.max(0) as usize)
                     .collect();
                 Ok((items, total))
+            }
+        }
+    }
+
+    pub async fn list_all_records(
+        &self,
+        datasource_id: &str,
+    ) -> Result<Vec<StoredRecord>, StoreError> {
+        match &self.backend {
+            Backend::Postgres(pool) => {
+                let rows = sqlx::query(
+                    "SELECT * FROM lds_records WHERE datasource_id = $1 ORDER BY entity_id ASC",
+                )
+                .bind(datasource_id)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| StoreError::other(e.to_string()))?;
+                rows.iter()
+                    .map(row_to_record)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(StoreError::other)
+            }
+            Backend::Memory(memory) => {
+                let mem = memory.lock().await;
+                let mut all: Vec<StoredRecord> = mem
+                    .records
+                    .get(datasource_id)
+                    .map(|records| records.values().cloned().collect())
+                    .unwrap_or_default();
+                all.sort_by(|a, b| a.entity_id.cmp(&b.entity_id));
+                Ok(all)
+            }
+        }
+    }
+
+    pub async fn delete_record(
+        &self,
+        datasource_id: &str,
+        entity_id: &str,
+    ) -> Result<bool, StoreError> {
+        match &self.backend {
+            Backend::Postgres(pool) => {
+                let rows = sqlx::query(
+                    "DELETE FROM lds_records WHERE datasource_id = $1 AND entity_id = $2 RETURNING entity_id",
+                )
+                .bind(datasource_id)
+                .bind(entity_id)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| StoreError::other(e.to_string()))?;
+                Ok(!rows.is_empty())
+            }
+            Backend::Memory(memory) => {
+                let mut mem = memory.lock().await;
+                Ok(mem
+                    .records
+                    .get_mut(datasource_id)
+                    .and_then(|records| records.remove(entity_id))
+                    .is_some())
             }
         }
     }

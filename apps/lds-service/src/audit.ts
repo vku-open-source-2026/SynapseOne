@@ -101,7 +101,7 @@ function sanitizedParams(req: express.Request): Record<string, string> {
 /** Stable action name, e.g. `base:collections.documents:create`. */
 export function mutationAction(service: string, req: express.Request): string {
   const routePath = String((req.route && req.route.path) || req.path || '/');
-  const all = routePath.replace(/^\/v1\//, '').split('/').filter(Boolean);
+  const all = routePath.replace(/^\/(?:ngsi-ld\/)?v1\//, '').split('/').filter(Boolean);
   // Service names and route mounts differ (workflow -> /v1/workflows). Drop the
   // mount segment so the resource starts at the first product resource.
   const mount = all[0] || service;
@@ -171,7 +171,8 @@ export function auditRequest(req: express.Request, service: string, result: Audi
 /** Express middleware: emit one event per mutation after the response ends. */
 export function auditMiddleware(service: string) {
   return (req: express.Request, res: express.Response, next: express.NextFunction): void => {
-    if (!MUTATING_METHODS.has(req.method) || !String(req.path || '').startsWith('/v1/') || isReadOnlyPost(req)) {
+    const p = String(req.path || '');
+    if (!MUTATING_METHODS.has(req.method) || (!p.startsWith('/v1/') && !p.startsWith('/ngsi-ld/v1/')) || isReadOnlyPost(req)) {
       return next();
     }
     res.on('finish', () => {

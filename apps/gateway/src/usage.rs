@@ -33,7 +33,7 @@ pub struct UsageEvent {
     pub error: Option<String>,
 }
 
-const FEATURE_ROUTES: [(&str, &str); 25] = [
+const FEATURE_ROUTES: [(&str, &str); 26] = [
     ("/v1/auth", "auth"),
     ("/v1/orgs", "iam"),
     ("/v1/accounts", "iam"),
@@ -53,6 +53,7 @@ const FEATURE_ROUTES: [(&str, &str); 25] = [
     ("/webhook", "workflows"),
     ("/v1/ai", "ai"),
     ("/v1/lds", "lds"),
+    ("/ngsi-ld/v1", "lds"),
     ("/v1/base", "base"),
     ("/v1/faststore", "faststore"),
     ("/v1/queue", "queue"),

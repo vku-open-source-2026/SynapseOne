@@ -220,7 +220,7 @@ export function validateRouteRule(r: RouteRule): void {
   }
 }
 
-function loadRoutes(): RouteRule[] {
+export function loadRoutes(): RouteRule[] {
   const p = process.env.GATEWAY_ROUTES_PATH || './routes.yaml';
   const candidates = [p, './routes.yaml', '/app/routes.yaml', __dirname + '/../routes.yaml'];
   for (const c of candidates) {
@@ -630,6 +630,7 @@ const EXEC_DELEGATED_DATA_PLANE_PREFIXES = [
   '/v1/base',
   '/v1/search',
   '/v1/lds',
+  '/ngsi-ld/v1',
   '/v1/faststore',
   '/v1/ocs',
   '/v1/storage',
@@ -1142,7 +1143,7 @@ export function createApp(): express.Express {
         return next();
       }
       const scopeAction = route.service ? actionFor(route as any, req.method, req.path) : null;
-      if (principal && route.auth !== 'none' && !scopeAllows(principal.scopes || [], req.path, req.method, {
+      if (principal && (route.auth !== 'none' || !!route.service) && !scopeAllows(principal.scopes || [], req.path, req.method, {
         service: route.service,
         action: scopeAction || undefined,
       })) {

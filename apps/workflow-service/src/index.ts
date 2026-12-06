@@ -321,6 +321,27 @@ export const synapseoneCall: SynapseOneCall = async (resource, operation, args, 
       } else if (operation === 'get-entity') {
         method = 'GET';
         path = `/v1/lds/datasources/${encodeURIComponent(cleanId(a.datasourceId, 'datasourceId', 128))}/entities/${encodeURIComponent(cleanId(a.entityId, 'entityId', 256))}`;
+      } else if (operation === 'query-entities') {
+        method = 'GET';
+        headers.Accept = 'application/ld+json';
+        headers['NGSILD-Tenant'] = cleanId(a.datasourceId, 'datasourceId', 128);
+        const qs = new URLSearchParams();
+        for (const k of ['type', 'q', 'georel', 'geometry', 'coordinates', 'attrs', 'limit', 'offset', 'visibility', 'options'] as const) {
+          if (a[k] !== undefined && a[k] !== null && String(a[k]) !== '') qs.set(k, String(a[k]));
+        }
+        if (a.keyValues && !qs.has('options')) qs.set('options', 'keyValues');
+        const qstr = qs.toString();
+        path = `/ngsi-ld/v1/entities${qstr ? `?${qstr}` : ''}`;
+      } else if (operation === 'upsert-entities') {
+        method = 'POST';
+        headers['Content-Type'] = 'application/ld+json';
+        headers['NGSILD-Tenant'] = cleanId(a.datasourceId, 'datasourceId', 128);
+        const raw = a.entities !== undefined ? a.entities : a.records;
+        if (!Array.isArray(raw)) {
+          throw new Error("synapseone.api: lds.upsert-entities needs 'entities' (a JSON array of NGSI-LD entities)");
+        }
+        path = '/ngsi-ld/v1/entityOperations/upsert';
+        body = raw;
       } else {
         throw new Error(`synapseone.api: unsupported call 'lds.${operation}'`);
       }

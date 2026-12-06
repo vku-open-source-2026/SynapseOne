@@ -751,3 +751,53 @@ func TestLDSSetAttributesReservedError(t *testing.T) {
 		t.Fatalf("expected reserved_attribute error, got %v", err)
 	}
 }
+
+func TestNGSILDFacadeMethods(t *testing.T) {
+	var seenMethod, seenPath, seenTenant, seenAccept, seenCT string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenMethod = r.Method
+		seenPath = r.URL.RequestURI()
+		seenTenant = r.Header.Get("NGSILD-Tenant")
+		seenAccept = r.Header.Get("Accept")
+		seenCT = r.Header.Get("Content-Type")
+		w.Header().Set("Content-Type", "application/ld+json")
+		if r.URL.Path == "/ngsi-ld/v1/entities" && r.Method == "GET" || r.URL.Path == "/ngsi-ld/v1/entityOperations/query" {
+			_, _ = w.Write([]byte(`[]`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"urn:ngsi-ld:AirQualityObserved:1"}`))
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL)
+	if _, err := c.NGSIListEntities("air-quality", map[string]string{"type": "AirQualityObserved", "q": "pm25>=10"}); err != nil {
+		t.Fatal(err)
+	}
+	if seenMethod != "GET" || seenTenant != "air-quality" || seenAccept != "application/ld+json" || !strings.Contains(seenPath, "/ngsi-ld/v1/entities?") {
+		t.Fatalf("unexpected list: method=%s path=%s tenant=%s accept=%s", seenMethod, seenPath, seenTenant, seenAccept)
+	}
+	if err := c.NGSICreateEntity("air-quality", map[string]any{"id": "urn:ngsi-ld:AirQualityObserved:1", "type": "AirQualityObserved"}); err != nil {
+		t.Fatal(err)
+	}
+	if seenMethod != "POST" || seenPath != "/ngsi-ld/v1/entities" || seenCT != "application/ld+json" {
+		t.Fatalf("unexpected create: method=%s path=%s ct=%s", seenMethod, seenPath, seenCT)
+	}
+	if err := c.NGSIUpdateEntityAttrs("air-quality", "urn:ngsi-ld:AirQualityObserved:1", map[string]any{"pm25": map[string]any{"type": "Property", "value": 25}}); err != nil {
+		t.Fatal(err)
+	}
+	if seenMethod != "PATCH" || seenCT != "application/merge-patch+json" {
+		t.Fatalf("unexpected patch: method=%s ct=%s", seenMethod, seenCT)
+	}
+	if err := c.NGSIDeleteEntity("air-quality", "urn:ngsi-ld:AirQualityObserved:1"); err != nil {
+		t.Fatal(err)
+	}
+	if seenMethod != "DELETE" || seenPath != "/ngsi-ld/v1/entities/urn:ngsi-ld:AirQualityObserved:1" {
+		t.Fatalf("unexpected delete: method=%s path=%s", seenMethod, seenPath)
+	}
+	if _, err := c.NGSIListTypes("air-quality", true); err != nil {
+		t.Fatal(err)
+	}
+	if seenPath != "/ngsi-ld/v1/types?details=true" {
+		t.Fatalf("unexpected types path: %s", seenPath)
+	}
+}

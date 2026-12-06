@@ -256,9 +256,9 @@ async function requestBuffer(method, p, body, o, extraHeaders = {}, limit = MAX_
   }
 }
 
-async function req(method, p, body, opts) {
+async function req(method, p, body, opts, extraHeaders = {}) {
   const { buffer, headers, status } = await requestBuffer(
-    method, p, body === undefined ? undefined : JSON.stringify(body), opts, {}, MAX_JSON_BYTES,
+    method, p, body === undefined ? undefined : JSON.stringify(body), opts, extraHeaders, MAX_JSON_BYTES,
   );
   const text = buffer.toString('utf8');
   let data = null;
@@ -311,7 +311,7 @@ function httpError(status, p, data) {
   err.data = data;
   return err;
 }
-const GET = (p, o) => req('GET', p, undefined, o);
+const GET = (p, o, extraHeaders) => req('GET', p, undefined, o, extraHeaders);
 const POST = (p, b, o) => req('POST', p, b, o);
 const DEL = (p, o) => req('DELETE', p, undefined, o);
 
@@ -519,7 +519,7 @@ const FLAG_TARGETS = {
   'max-tokens': 'maxTokens', dimensions: 'dimensions', instruction: 'instruction',
   choice: 'choices', questions: 'questions', state: 'state', history: 'history',
   'job-type': 'jobType', 'timeout-ms': 'timeoutMs', question: 'question', dataset: 'dataset',
-  key: 'key', error: 'error', headers: 'headers',
+  key: 'key', error: 'error', headers: 'headers', attrs: 'attrs', 'ngsi-type': 'ngsiType',
   subdomain: 'subdomain', hostname: 'hostname', domain: 'hostname',
   upstream: 'upstream', port: 'port', 'path-prefix': 'pathPrefix', lines: 'lines',
 };
@@ -529,6 +529,7 @@ const BOOL_FLAGS = {
   'no-requeue': 'noRequeue', requeue: 'requeue', 'if-not-exists': 'ifNotExists', 'if-exists': 'ifExists',
   'reset-attempts': 'resetAttempts', 'with-stats': 'withStats', 'auto-ack': 'autoAck',
   'include-data': 'includeData', unsubscribed: 'unsubscribed',
+  'ngsi-ld': 'ngsiLd', 'key-values': 'keyValues',
   daemon: 'daemon', background: 'daemon', all: 'all', follow: 'follow',
 };
 
@@ -1372,8 +1373,10 @@ async function cmdLds(o) {
   if (sub === 'ingest') return ldsIngest(o, rest);
   if (sub === 'entities') return ldsEntities(o, rest);
   if (sub === 'entity') return ldsEntity(o, rest);
+  if (sub === 'types') return ldsTypes(o, rest);
+  if (sub === 'attrs-catalog') return ldsAttrsCatalog(o, rest);
   if (sub === 'stats') return ldsStats(o, rest);
-  throw new Error(`usage: synapseone lds licenses | lds datasources [list|create|get|update|delete] | lds attributes [list|set] <id> | lds ingest <id> | lds entities <id> | lds entity <id> <entity-id> | lds stats <id>`);
+  throw new Error(`usage: synapseone lds licenses | lds datasources [list|create|get|update|delete] | lds attributes [list|set] <id> | lds ingest <id> | lds entities <id> [--ngsi-ld] | lds entity <id> <entity-id> [--ngsi-ld] | lds types <id> [type] | lds attrs-catalog <id> [attr] | lds stats <id>`);
 }
 async function ldsDatasources(o, args) {
   const [sub, ...rest] = args;
@@ -1445,6 +1448,20 @@ async function ldsEntities(o, args) {
   if (o.limit) qs.set('limit', String(o.limit));
   if (o.offset) qs.set('offset', String(o.offset));
   if (o.visibility) qs.set('visibility', ldsVisibility(o.visibility, 'public|restricted'));
+  if (o.ngsiLd) {
+    const type = o.ngsiType || o.entityType || o.credType;
+    if (type) qs.set('type', String(type));
+    if (o.q) qs.set('q', String(o.q));
+    if (o.attrs) qs.set('attrs', String(o.attrs));
+    if (o.keyValues) qs.set('options', 'keyValues');
+    const s = qs.toString();
+    const r = await GET(`/ngsi-ld/v1/entities${s ? `?${s}` : ''}`, o, {
+      'NGSILD-Tenant': id,
+      Accept: 'application/ld+json',
+    });
+    console.log(JSON.stringify(r, null, 2));
+    return;
+  }
   const s = qs.toString();
   const r = await GET(`${LDS}/datasources/${id}/entities${s ? `?${s}` : ''}`, o);
   // NGSI-LD documents: always JSON (table columns would mangle nested properties).
@@ -1452,7 +1469,38 @@ async function ldsEntities(o, args) {
 }
 async function ldsEntity(o, args) {
   const id = ldsId(args[0], 'datasource-id');
-  const r = await GET(`${LDS}/datasources/${id}/entities/${ldsId(args[1], 'entity-id')}`, o);
+  const entityId = ldsId(args[1], 'entity-id');
+  if (o.ngsiLd) {
+    const qs = new URLSearchParams();
+    if (o.attrs) qs.set('attrs', String(o.attrs));
+    if (o.keyValues) qs.set('options', 'keyValues');
+    const s = qs.toString();
+    const r = await GET(`/ngsi-ld/v1/entities/${entityId}${s ? `?${s}` : ''}`, o, {
+      'NGSILD-Tenant': id,
+      Accept: 'application/ld+json',
+    });
+    console.log(JSON.stringify(r, null, 2));
+    return;
+  }
+  const r = await GET(`${LDS}/datasources/${id}/entities/${entityId}`, o);
+  console.log(JSON.stringify(r, null, 2));
+}
+async function ldsTypes(o, args) {
+  const id = ldsId(args[0], 'datasource-id');
+  const suffix = args[1] ? `/${ldsId(args[1], 'type')}` : '';
+  const r = await GET(`/ngsi-ld/v1/types${suffix}`, o, {
+    'NGSILD-Tenant': id,
+    Accept: 'application/ld+json',
+  });
+  console.log(JSON.stringify(r, null, 2));
+}
+async function ldsAttrsCatalog(o, args) {
+  const id = ldsId(args[0], 'datasource-id');
+  const suffix = args[1] ? `/${ldsId(args[1], 'attr')}` : '';
+  const r = await GET(`/ngsi-ld/v1/attributes${suffix}`, o, {
+    'NGSILD-Tenant': id,
+    Accept: 'application/ld+json',
+  });
   console.log(JSON.stringify(r, null, 2));
 }
 async function ldsStats(o, args) {

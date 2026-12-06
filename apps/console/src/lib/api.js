@@ -63,8 +63,8 @@ function rotateOnce() {
   return refreshInflight;
 }
 
-async function req(path, { method = 'GET', body, token, apiKey, _retried } = {}) {
-  const headers = { 'Content-Type': 'application/json' };
+async function req(path, { method = 'GET', body, token, apiKey, headers: extraHeaders, _retried } = {}) {
+  const headers = { 'Content-Type': 'application/json', ...(extraHeaders || {}) };
   if (token) headers.Authorization = `Bearer ${token}`;
   if (apiKey) headers['X-API-Key'] = apiKey;
   let r;
@@ -95,15 +95,15 @@ async function req(path, { method = 'GET', body, token, apiKey, _retried } = {})
   if (r.status === 401 && !_retried && token && !NO_RETRY.has(path.split(/[?#]/, 1)[0])) {
     const stored = authStore.get()?.token;
     if (stored && stored !== token) {
-      return req(path, { method, body, token: stored, apiKey, _retried: true });
+      return req(path, { method, body, token: stored, apiKey, headers: extraHeaders, _retried: true });
     }
     const rotated = await rotateOnce();
     if (rotated) {
-      return req(path, { method, body, token: rotated.accessToken, apiKey, _retried: true });
+      return req(path, { method, body, token: rotated.accessToken, apiKey, headers: extraHeaders, _retried: true });
     }
     const winner = authStore.get()?.token;
     if (winner && winner !== token) {
-      return req(path, { method, body, token: winner, apiKey, _retried: true });
+      return req(path, { method, body, token: winner, apiKey, headers: extraHeaders, _retried: true });
     }
   }
   const text = await r.text();
@@ -384,6 +384,52 @@ export const api = {
     const s = qs.toString();
     return get(`/v1/lds/datasources/${encodeURIComponent(id)}/entities${s ? `?${s}` : ''}`, a);
   },
+  ngsiEntities: (tenant, params, a) => {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params || {})) {
+      if (v !== undefined && v !== null && String(v) !== '') qs.set(k, String(v));
+    }
+    const s = qs.toString();
+    return get(`/ngsi-ld/v1/entities${s ? `?${s}` : ''}`, {
+      ...a,
+      headers: { Accept: 'application/ld+json', ...(tenant ? { 'NGSILD-Tenant': String(tenant) } : {}), ...(a?.headers || {}) },
+    });
+  },
+  ngsiEntity: (tenant, entityId, params, a) => {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params || {})) {
+      if (v !== undefined && v !== null && String(v) !== '') qs.set(k, String(v));
+    }
+    const s = qs.toString();
+    return get(`/ngsi-ld/v1/entities/${encodeURIComponent(entityId)}${s ? `?${s}` : ''}`, {
+      ...a,
+      headers: { Accept: 'application/ld+json', ...(tenant ? { 'NGSILD-Tenant': String(tenant) } : {}), ...(a?.headers || {}) },
+    });
+  },
+  ngsiTypes: (tenant, typeName, a) => {
+    const suffix = typeName ? `/${encodeURIComponent(typeName)}` : '';
+    return get(`/ngsi-ld/v1/types${suffix}`, {
+      ...a,
+      headers: { Accept: 'application/ld+json', ...(tenant ? { 'NGSILD-Tenant': String(tenant) } : {}), ...(a?.headers || {}) },
+    });
+  },
+  ngsiAttributes: (tenant, attrName, a) => {
+    const suffix = attrName ? `/${encodeURIComponent(attrName)}` : '';
+    return get(`/ngsi-ld/v1/attributes${suffix}`, {
+      ...a,
+      headers: { Accept: 'application/ld+json', ...(tenant ? { 'NGSILD-Tenant': String(tenant) } : {}), ...(a?.headers || {}) },
+    });
+  },
+  ngsiCreateEntity: (tenant, entity, a) =>
+    post('/ngsi-ld/v1/entities', entity, {
+      ...a,
+      headers: { 'Content-Type': 'application/ld+json', ...(tenant ? { 'NGSILD-Tenant': String(tenant) } : {}), ...(a?.headers || {}) },
+    }),
+  ngsiUpsertEntities: (tenant, entities, a) =>
+    post('/ngsi-ld/v1/entityOperations/upsert', entities, {
+      ...a,
+      headers: { 'Content-Type': 'application/ld+json', ...(tenant ? { 'NGSILD-Tenant': String(tenant) } : {}), ...(a?.headers || {}) },
+    }),
   // ---- Search (SynapseBase index) ----
   search: (body, a) => post('/v1/search', body, a),
   searchStatus: (a) => get('/v1/search/status', a),

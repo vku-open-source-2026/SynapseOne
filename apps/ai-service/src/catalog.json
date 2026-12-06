@@ -758,6 +758,102 @@
  },
  {
   "method": "GET",
+  "path": "/ngsi-ld/v1/entities",
+  "auth": "either",
+  "desc": "Query entities via ETSI NGSI-LD API (NGSILD-Tenant datasource scoping, type/q/georel/attrs/options=keyValues)"
+ },
+ {
+  "method": "POST",
+  "path": "/ngsi-ld/v1/entities",
+  "auth": "either",
+  "desc": "Create/ingest an entity via ETSI NGSI-LD API"
+ },
+ {
+  "method": "GET",
+  "path": "/ngsi-ld/v1/entities/:entityId",
+  "auth": "either",
+  "desc": "Fetch one entity via ETSI NGSI-LD API"
+ },
+ {
+  "method": "PATCH",
+  "path": "/ngsi-ld/v1/entities/:entityId/attrs",
+  "auth": "either",
+  "desc": "Update entity attributes via ETSI NGSI-LD API"
+ },
+ {
+  "method": "POST",
+  "path": "/ngsi-ld/v1/entities/:entityId/attrs",
+  "auth": "either",
+  "desc": "Append entity attributes via ETSI NGSI-LD API"
+ },
+ {
+  "method": "DELETE",
+  "path": "/ngsi-ld/v1/entities/:entityId",
+  "auth": "either",
+  "desc": "Delete an entity via ETSI NGSI-LD API"
+ },
+ {
+  "method": "DELETE",
+  "path": "/ngsi-ld/v1/entities/:entityId/attrs/:attrName",
+  "auth": "either",
+  "desc": "Delete a single attribute from an entity via ETSI NGSI-LD API"
+ },
+ {
+  "method": "POST",
+  "path": "/ngsi-ld/v1/entityOperations/upsert",
+  "auth": "either",
+  "desc": "Batch upsert NGSI-LD entities"
+ },
+ {
+  "method": "POST",
+  "path": "/ngsi-ld/v1/entityOperations/create",
+  "auth": "either",
+  "desc": "Batch create NGSI-LD entities"
+ },
+ {
+  "method": "POST",
+  "path": "/ngsi-ld/v1/entityOperations/update",
+  "auth": "either",
+  "desc": "Batch update NGSI-LD entities"
+ },
+ {
+  "method": "POST",
+  "path": "/ngsi-ld/v1/entityOperations/delete",
+  "auth": "either",
+  "desc": "Batch delete NGSI-LD entities by id list"
+ },
+ {
+  "method": "POST",
+  "path": "/ngsi-ld/v1/entityOperations/query",
+  "auth": "either",
+  "desc": "POST query payload (entities, type, q, attrs, geoQ) via ETSI NGSI-LD API"
+ },
+ {
+  "method": "GET",
+  "path": "/ngsi-ld/v1/types",
+  "auth": "either",
+  "desc": "List available NGSI-LD entity types"
+ },
+ {
+  "method": "GET",
+  "path": "/ngsi-ld/v1/types/:type",
+  "auth": "either",
+  "desc": "Inspect entity type details and attribute names"
+ },
+ {
+  "method": "GET",
+  "path": "/ngsi-ld/v1/attributes",
+  "auth": "either",
+  "desc": "List registered NGSI-LD attributes"
+ },
+ {
+  "method": "GET",
+  "path": "/ngsi-ld/v1/attributes/:attrName",
+  "auth": "either",
+  "desc": "Inspect attribute metadata and types"
+ },
+ {
+  "method": "GET",
   "path": "/v1/base/collections",
   "auth": "either",
   "desc": "List document collections"

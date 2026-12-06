@@ -1028,6 +1028,22 @@ fn routes_yaml_loads_and_validates() {
             .auth,
         AuthMode::None
     );
+    let ngsi = find_route(&routes, "/ngsi-ld/v1/entities").unwrap();
+    assert_eq!(ngsi.path, "/ngsi-ld/v1");
+    assert_eq!(ngsi.auth, AuthMode::None);
+    assert_eq!(ngsi.service.as_deref(), Some("lds"));
+    assert_eq!(
+        find_route(&routes, "/ngsi-ld/v1/types").unwrap().path,
+        "/ngsi-ld/v1"
+    );
+    assert_eq!(
+        action_for(ngsi, "POST", "/ngsi-ld/v1/entityOperations/query").as_deref(),
+        Some("lds:Read")
+    );
+    assert_eq!(
+        action_for(ngsi, "POST", "/ngsi-ld/v1/entities").as_deref(),
+        Some("lds:Write")
+    );
     assert_eq!(
         find_route(&routes, "/v1/platform/me").unwrap().auth,
         AuthMode::Jwt
@@ -2127,6 +2143,8 @@ fn usage_feature_mapping_and_exclusions() {
     assert_eq!(feature_for_route("/v1/executions"), "workflows");
     assert_eq!(feature_for_route("/webhook"), "workflows");
     assert_eq!(feature_for_route("/v1/lds/datasources/*/entities/*"), "lds");
+    assert_eq!(feature_for_route("/ngsi-ld/v1"), "lds");
+    assert_eq!(feature_for_route("/ngsi-ld/v1/entities"), "lds");
     assert_eq!(feature_for_route("/v1/base"), "base");
     assert_eq!(feature_for_route("/v1/queue"), "queue");
     assert_eq!(feature_for_route("/v1/new-service"), "new-service");

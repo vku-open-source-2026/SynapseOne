@@ -31,14 +31,20 @@ describe('self-hosted runner public API mapping', () => {
     await call('queue', 'publish', { queue: 'jobs', payload: { n: 1 } });
     await call('inference', 'embeddings', { input: 'hello', model: 'm' });
     await call('lds', 'publish-record', { datasourceId: 'ds', record: { id: 'e1' } });
+    await call('lds', 'query-entities', { datasourceId: 'ds', type: 'Building', q: 'name==HQ', keyValues: true });
+    await call('lds', 'upsert-entities', { datasourceId: 'ds', entities: [{ id: 'urn:ngsi-ld:Building:1', type: 'Building' }] });
     assert.deepEqual(calls.map((c) => `${c.method} ${c.path}`), [
       'POST /v1/base/collections/incidents/query',
       'POST /v1/base/collections/incidents/documents',
       'POST /v1/queue/queues/jobs/messages',
       'POST /v1/inference/embeddings',
       'POST /v1/lds/datasources/ds/records',
+      'GET /ngsi-ld/v1/entities?type=Building&q=name%3D%3DHQ&options=keyValues',
+      'POST /ngsi-ld/v1/entityOperations/upsert',
     ]);
     assert.deepEqual(calls[0].body, { where: { status: 'open' }, limit: 5, offset: undefined });
+    assert.deepEqual(calls[5].headers, { Accept: 'application/ld+json', 'NGSILD-Tenant': 'ds' });
+    assert.equal(calls[6].headers?.['NGSILD-Tenant'], 'ds');
   });
 
   it('runs nested workflows inline with a depth header and normalizes the result', async () => {

@@ -49,6 +49,7 @@ const FEATURE_ROUTES: Array<[prefix: string, feature: string]> = [
   ['/webhook', 'workflows'],
   ['/v1/ai', 'ai'],
   ['/v1/lds', 'lds'],
+  ['/ngsi-ld/v1', 'lds'],
   ['/v1/base', 'base'],
   ['/v1/faststore', 'faststore'],
   ['/v1/queue', 'queue'],

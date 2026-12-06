@@ -44,6 +44,7 @@ const SERVICE_BY_PREFIX: Array<[string, string]> = [
   ['/v1/inference-jobs', 'inference'],
   ['/v1/inference', 'inference'],
   ['/v1/lds', 'lds'],
+  ['/ngsi-ld/v1', 'lds'],
   ['/v1/base', 'base'],
   ['/v1/search', 'base'],
   ['/v1/faststore', 'faststore'],

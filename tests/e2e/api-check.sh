@@ -139,6 +139,15 @@ ANONRES=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/v1/lds/datasources/$LDS_
 [ "$ANONRES" = "401" ] && ok lds-anon-restricted-401 || bad lds-anon-restricted-401 "http=$ANONRES"
 ANON404=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/v1/lds/datasources/e2e-nope/entities")
 [ "$ANON404" = "404" ] && ok lds-anon-unknown-404 || bad lds-anon-unknown-404 "http=$ANON404"
+# standard ETSI NGSI-LD v1 facade (public query + content negotiation + types + authenticated batch upsert + delete)
+NGSI_LIST=$(curl -s "$BASE/ngsi-ld/v1/entities?type=Organization&q=name==E2E+Co&count=true" -H "NGSILD-Tenant: $LDS_ID" -H 'Accept: application/ld+json')
+[ "$(echo "$NGSI_LIST" | jq -r '.[0].id')" = "urn:ngsi-ld:Organization:e2e-1" ] && ok ngsi-ld-query || bad ngsi-ld-query "$NGSI_LIST"
+NGSI_TYPES=$(curl -s "$BASE/ngsi-ld/v1/types" -H "NGSILD-Tenant: $LDS_ID")
+echo "$NGSI_TYPES" | grep -q '"EntityTypeList"' && ok ngsi-ld-types || bad ngsi-ld-types "$NGSI_TYPES"
+NGSI_RES=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/ngsi-ld/v1/entities?visibility=restricted" -H "NGSILD-Tenant: $LDS_ID")
+[ "$NGSI_RES" = "401" ] && ok ngsi-ld-anon-restricted-401 || bad ngsi-ld-anon-restricted-401 "http=$NGSI_RES"
+NGSI_UPSERT=$(curl -s -o /dev/null -w '%{http_code}' -XPOST "$BASE/ngsi-ld/v1/entityOperations/upsert" -H 'Content-Type: application/ld+json' -H "NGSILD-Tenant: $LDS_ID" -H"$H" -d'[{"id":"urn:ngsi-ld:Organization:e2e-2","type":"Organization","name":{"type":"Property","value":"Upserted Co"}}]')
+[ "$NGSI_UPSERT" = "200" ] || [ "$NGSI_UPSERT" = "201" ] && ok ngsi-ld-upsert || bad ngsi-ld-upsert "http=$NGSI_UPSERT"
 curl -s -XDELETE "$BASE/v1/lds/datasources/$LDS_ID" -H"$H" | grep -q '"ok":true' && ok lds-delete || bad lds-delete ""
 
 # templates (built-in, khong can n8n) + request-id echo.

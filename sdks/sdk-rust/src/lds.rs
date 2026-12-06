@@ -2,8 +2,10 @@
 // SPDX-FileCopyrightText: 2026 VKU.VIC
 //! SynapseLDS: datasources, attributes, records and NGSI-LD entities.
 
-use crate::client::{query_string, segment, Client};
+use crate::client::{query_string, segment, Client, Request};
 use crate::error::Result;
+use http::header::{HeaderName, HeaderValue, ACCEPT};
+use http::Method;
 use serde_json::{json, Value};
 
 /// LDS service handle.
@@ -216,5 +218,158 @@ impl LdsService {
         self.client
             .get(format!("{}/stats", Self::ds_path(ds_id)))
             .await
+    }
+
+    fn ngsi_request(
+        method: Method,
+        path: impl Into<String>,
+        tenant: Option<&str>,
+        body: Option<Value>,
+        content_type: Option<&str>,
+    ) -> Result<Request> {
+        let mut req = Request::new(method, path)
+            .header(ACCEPT, HeaderValue::from_static("application/ld+json"));
+        if let Some(t) = tenant.filter(|s| !s.is_empty()) {
+            let hv = HeaderValue::from_str(t)
+                .map_err(|e| crate::error::Error::Config(format!("invalid NGSILD-Tenant: {e}")))?;
+            req = req.header(HeaderName::from_static("ngsild-tenant"), hv);
+        }
+        if let Some(body) = body {
+            if let Some(ct) = content_type {
+                let bytes = serde_json::to_vec(&body)?;
+                req = req.bytes(bytes, ct);
+            } else {
+                req = req.json(Some(body));
+            }
+        }
+        Ok(req)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ngsi_list_entities(
+        &self,
+        tenant: Option<&str>,
+        entity_type: Option<&str>,
+        q: Option<&str>,
+        attrs: Option<&str>,
+        options: Option<&str>,
+        limit: Option<u32>,
+        offset: Option<u32>,
+        visibility: Option<&str>,
+    ) -> Result<Value> {
+        let mut params = Vec::new();
+        if let Some(v) = entity_type {
+            params.push(("type", v.to_string()));
+        }
+        if let Some(v) = q {
+            params.push(("q", v.to_string()));
+        }
+        if let Some(v) = attrs {
+            params.push(("attrs", v.to_string()));
+        }
+        if let Some(v) = options {
+            params.push(("options", v.to_string()));
+        }
+        if let Some(v) = limit {
+            params.push(("limit", v.to_string()));
+        }
+        if let Some(v) = offset {
+            params.push(("offset", v.to_string()));
+        }
+        if let Some(v) = visibility {
+            params.push(("visibility", v.to_string()));
+        }
+        let path = if params.is_empty() {
+            "/ngsi-ld/v1/entities".to_string()
+        } else {
+            format!("/ngsi-ld/v1/entities?{}", query_string(&params))
+        };
+        let req = Self::ngsi_request(Method::GET, path, tenant, None, None)?;
+        Ok(self.client.send(req).await?.body)
+    }
+
+    pub async fn ngsi_get_entity(&self, tenant: Option<&str>, entity_id: &str) -> Result<Value> {
+        let path = format!("/ngsi-ld/v1/entities/{}", segment(entity_id));
+        let req = Self::ngsi_request(Method::GET, path, tenant, None, None)?;
+        Ok(self.client.send(req).await?.body)
+    }
+
+    pub async fn ngsi_create_entity(&self, tenant: Option<&str>, entity: Value) -> Result<Value> {
+        let req = Self::ngsi_request(
+            Method::POST,
+            "/ngsi-ld/v1/entities",
+            tenant,
+            Some(entity),
+            Some("application/ld+json"),
+        )?;
+        Ok(self.client.send(req).await?.body)
+    }
+
+    pub async fn ngsi_update_entity_attrs(
+        &self,
+        tenant: Option<&str>,
+        entity_id: &str,
+        attrs: Value,
+    ) -> Result<Value> {
+        let path = format!("/ngsi-ld/v1/entities/{}/attrs", segment(entity_id));
+        let req = Self::ngsi_request(
+            Method::PATCH,
+            path,
+            tenant,
+            Some(attrs),
+            Some("application/merge-patch+json"),
+        )?;
+        Ok(self.client.send(req).await?.body)
+    }
+
+    pub async fn ngsi_delete_entity(&self, tenant: Option<&str>, entity_id: &str) -> Result<Value> {
+        let path = format!("/ngsi-ld/v1/entities/{}", segment(entity_id));
+        let req = Self::ngsi_request(Method::DELETE, path, tenant, None, None)?;
+        Ok(self.client.send(req).await?.body)
+    }
+
+    pub async fn ngsi_upsert_entities(
+        &self,
+        tenant: Option<&str>,
+        entities: Value,
+        replace: bool,
+    ) -> Result<Value> {
+        let path = if replace {
+            "/ngsi-ld/v1/entityOperations/upsert?options=replace"
+        } else {
+            "/ngsi-ld/v1/entityOperations/upsert"
+        };
+        let req = Self::ngsi_request(
+            Method::POST,
+            path,
+            tenant,
+            Some(entities),
+            Some("application/ld+json"),
+        )?;
+        Ok(self.client.send(req).await?.body)
+    }
+
+    pub async fn ngsi_list_types(&self, tenant: Option<&str>, details: bool) -> Result<Value> {
+        let path = if details {
+            "/ngsi-ld/v1/types?details=true"
+        } else {
+            "/ngsi-ld/v1/types"
+        };
+        let req = Self::ngsi_request(Method::GET, path, tenant, None, None)?;
+        Ok(self.client.send(req).await?.body)
+    }
+
+    pub async fn ngsi_list_attributes(
+        &self,
+        tenant: Option<&str>,
+        details: bool,
+    ) -> Result<Value> {
+        let path = if details {
+            "/ngsi-ld/v1/attributes?details=true"
+        } else {
+            "/ngsi-ld/v1/attributes"
+        };
+        let req = Self::ngsi_request(Method::GET, path, tenant, None, None)?;
+        Ok(self.client.send(req).await?.body)
     }
 }

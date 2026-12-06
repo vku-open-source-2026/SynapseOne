@@ -1327,6 +1327,8 @@ const SYNAPSEONE_API_REQUIRED: Record<string, string[]> = {
   'templates.get': ['name'],
   'lds.publish-record': ['datasourceId'],
   'lds.get-entity': ['datasourceId', 'entityId'],
+  'lds.query-entities': ['datasourceId'],
+  'lds.upsert-entities': ['datasourceId', 'entities'],
   'base.create-document': ['collection'],
   'base.get-document': ['collection', 'id'],
   'base.query-documents': ['collection'],
@@ -1743,12 +1745,17 @@ export const AGENT_TOOL_SPECS: Record<string, AgentToolSpec> = {
   },
   lds_publish: {
     id: 'lds_publish',
-    description: 'SynapseLDS (NGSI-LD). action=list-datasources|publish-record|get-entity.',
+    description: 'SynapseLDS (NGSI-LD). action=list-datasources|publish-record|get-entity|query-entities|upsert-entities.',
     parameters: objectSchema({
-      action: { type: 'string', enum: ['list-datasources', 'publish-record', 'get-entity'], description: 'Operation' },
+      action: { type: 'string', enum: ['list-datasources', 'publish-record', 'get-entity', 'query-entities', 'upsert-entities'], description: 'Operation' },
       datasourceId: { type: 'string' },
       record: { type: 'object', description: 'NGSI-LD record to publish' },
+      entities: { type: 'array', description: 'NGSI-LD entities to upsert (upsert-entities)' },
       entityId: { type: 'string', description: 'Entity id (get-entity)' },
+      type: { type: 'string', description: 'NGSI-LD entity type filter (query-entities)' },
+      q: { type: 'string', description: 'NGSI-LD q query expression (query-entities)' },
+      attrs: { type: 'string', description: 'Comma-separated attribute list (query-entities)' },
+      limit: { type: 'number', description: 'Max entities (query-entities)' },
     }),
   },
   http_request: {
@@ -2186,6 +2193,28 @@ export async function execAiAgentNode(
             'lds',
             'get-entity',
             { datasourceId: toolArgs.datasourceId, entityId: toolArgs.entityId },
+            ctx.principal,
+          );
+        }
+        if (action === 'query-entities') {
+          return await ctx.synapseoneCall(
+            'lds',
+            'query-entities',
+            {
+              datasourceId: toolArgs.datasourceId,
+              type: toolArgs.type,
+              q: toolArgs.q,
+              attrs: toolArgs.attrs,
+              limit: toolArgs.limit,
+            },
+            ctx.principal,
+          );
+        }
+        if (action === 'upsert-entities') {
+          return await ctx.synapseoneCall(
+            'lds',
+            'upsert-entities',
+            { datasourceId: toolArgs.datasourceId, entities: toolArgs.entities },
             ctx.principal,
           );
         }
@@ -2631,7 +2660,7 @@ export function referencedCredentialIds(value: unknown): Set<string> {
  *  public-MCP structural allowlist (fail closed on unknown node/operation). */
 const READ_ONLY_OPERATIONS: Record<string, Set<string>> = {
   base: new Set(['list-collections', 'get-document', 'query-documents', 'vector-search']),
-  lds: new Set(['list-datasources', 'get-entity']),
+  lds: new Set(['list-datasources', 'get-entity', 'query-entities']),
   faststore: new Set(['get', 'hash-get']),
   queue: new Set(['list']),
   stream: new Set(['list-topics']),

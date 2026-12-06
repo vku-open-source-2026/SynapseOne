@@ -269,6 +269,30 @@ export function createRemoteSynapseOneCall(api: ReturnType<typeof createRunnerAp
       }
       case 'lds.get-entity':
         return api.request('GET', `/v1/lds/datasources/${enc(a.datasourceId, 'datasourceId', 128)}/entities/${enc(a.entityId, 'entityId', 256)}`);
+      case 'lds.query-entities': {
+        const tenant = enc(a.datasourceId, 'datasourceId', 128);
+        const qs = new URLSearchParams();
+        for (const k of ['type', 'q', 'georel', 'geometry', 'coordinates', 'attrs', 'limit', 'offset', 'visibility', 'options'] as const) {
+          if (a[k] !== undefined && a[k] !== null && String(a[k]) !== '') qs.set(k, String(a[k]));
+        }
+        if (a.keyValues && !qs.has('options')) qs.set('options', 'keyValues');
+        const qstr = qs.toString();
+        return api.request('GET', `/ngsi-ld/v1/entities${qstr ? `?${qstr}` : ''}`, undefined, {
+          Accept: 'application/ld+json',
+          'NGSILD-Tenant': tenant,
+        });
+      }
+      case 'lds.upsert-entities': {
+        const tenant = enc(a.datasourceId, 'datasourceId', 128);
+        const raw = a.entities !== undefined ? a.entities : a.records;
+        if (!Array.isArray(raw)) {
+          throw new Error("synapseone.api: lds.upsert-entities needs 'entities' (a JSON array)");
+        }
+        return api.request('POST', '/ngsi-ld/v1/entityOperations/upsert', raw, {
+          'Content-Type': 'application/ld+json',
+          'NGSILD-Tenant': tenant,
+        });
+      }
 
       // SynapseBase
       case 'base.list-collections':

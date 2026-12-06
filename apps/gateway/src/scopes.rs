@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-const SERVICE_BY_PREFIX: [(&str, &str); 39] = [
+const SERVICE_BY_PREFIX: [(&str, &str); 40] = [
     ("/v1/orgs", "iam"),
     ("/v1/accounts", "iam"),
     ("/v1/roles", "iam"),
@@ -41,6 +41,7 @@ const SERVICE_BY_PREFIX: [(&str, &str); 39] = [
     ("/v1/inference-jobs", "inference"),
     ("/v1/inference", "inference"),
     ("/v1/lds", "lds"),
+    ("/ngsi-ld/v1", "lds"),
     ("/v1/base", "base"),
     ("/v1/search", "base"),
     ("/v1/faststore", "faststore"),

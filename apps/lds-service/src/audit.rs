@@ -132,8 +132,11 @@ const READ_TAILS: &[&str] = &[
 /// Stable action name, e.g. `base:collections.documents:create`.
 pub fn mutation_action(service: &str, method: &str, route_path: &str, path: &str) -> String {
     let route = if route_path.is_empty() { path } else { route_path };
-    let all: Vec<&str> = route
-        .trim_start_matches("/v1/")
+    let stripped = route
+        .strip_prefix("/ngsi-ld/v1/")
+        .or_else(|| route.strip_prefix("/v1/"))
+        .unwrap_or(route);
+    let all: Vec<&str> = stripped
         .split('/')
         .filter(|segment| !segment.is_empty())
         .collect();

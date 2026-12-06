@@ -142,7 +142,10 @@ test('ingest → NGSI-LD export: allowlist projection, default deny, quarantine'
   const exp = await call('GET', `/v1/lds/datasources/${ds.id}/entities`);
   assert.equal(exp.status, 200);
   assert.equal(exp.res.headers.get('x-lds-license'), 'CC-BY-4.0');
-  assert.equal(exp.res.headers.get('link'), '<https://creativecommons.org/licenses/by/4.0/>; rel="license"');
+  assert.equal(exp.res.headers.get('ngsild-results-count'), '1');
+  const linkHdr = exp.res.headers.get('link') || '';
+  assert.ok(linkHdr.includes('<https://creativecommons.org/licenses/by/4.0/>; rel="license"'), linkHdr);
+  assert.ok(linkHdr.includes('rel="http://www.w3.org/ns/json-ld#context"'), linkHdr);
   assert.equal(exp.json.length, 1);
   const [entity] = exp.json;
   assert.equal(entity.id, 'urn:ngsi-ld:Organization:55001');
@@ -150,9 +153,9 @@ test('ingest → NGSI-LD export: allowlist projection, default deny, quarantine'
   assert.deepEqual(entity.name, { type: 'Property', value: 'Công ty ABC' });
   assert.deepEqual(entity.locatedIn, { type: 'Relationship', object: 'urn:ngsi-ld:AdministrativeArea:danang' });
   assert.equal(entity['@context'][0], 'https://uri.etsi.org/ngsi-ld/v1/ngsi-ld-core-context-v1.9.jsonld');
-  // license URL rides inside @context (3-place surfacing), then user contexts
-  assert.equal(entity['@context'][1], 'https://creativecommons.org/licenses/by/4.0/');
-  assert.equal(entity['@context'][2], 'https://data.example.vn/context/organization.jsonld');
+  // @context holds strictly JSON-LD contexts (no HTML license page URL)
+  assert.equal(entity['@context'][1], 'https://data.example.vn/context/organization.jsonld');
+  assert.equal(entity['@context'].length, 2);
 
   // dynamic junk is stored but default-denied from the export; restricted stays out
   const raw = JSON.stringify(exp.json);

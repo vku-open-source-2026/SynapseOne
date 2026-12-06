@@ -45,7 +45,7 @@ before(
           let body = '';
           req.on('data', (c) => (body += c));
           req.on('end', () => {
-            last = { method: req.method, path: req.url, body: body ? JSON.parse(body) : null };
+            last = { method: req.method, path: req.url, headers: req.headers, body: body ? JSON.parse(body) : null };
             res.setHeader('Content-Type', 'application/json');
             if (failure) {
               res.statusCode = failure.status;
@@ -82,6 +82,18 @@ function canned(method, p) {
   }
   if (method === 'GET' && p === '/v1/lds/datasources/ds_1/entities/urn%3Angsi-ld%3ABuilding%3A1') {
     return { id: 'urn:ngsi-ld:Building:1', type: 'Building', '@context': 'https://uri.etsi.org/ngsi-ld/v1/ngsi-ld-core-context.jsonld' };
+  }
+  if (method === 'GET' && p === '/ngsi-ld/v1/entities') {
+    return [{ id: 'urn:ngsi-ld:Building:1', type: 'Building', name: 'HQ', '@context': ['https://uri.etsi.org/ngsi-ld/v1/ngsi-ld-core-context-v1.9.jsonld'] }];
+  }
+  if (method === 'GET' && p === '/ngsi-ld/v1/entities/urn%3Angsi-ld%3ABuilding%3A1') {
+    return { id: 'urn:ngsi-ld:Building:1', type: 'Building', '@context': ['https://uri.etsi.org/ngsi-ld/v1/ngsi-ld-core-context-v1.9.jsonld'] };
+  }
+  if (method === 'GET' && p === '/ngsi-ld/v1/types') {
+    return { id: 'urn:ngsi-ld:EntityTypeList:buildings', type: 'EntityTypeList', typeList: ['Building'] };
+  }
+  if (method === 'GET' && p === '/ngsi-ld/v1/attributes') {
+    return { id: 'urn:ngsi-ld:AttributeList:buildings', type: 'AttributeList', attributeList: ['name'] };
   }
   if (method === 'GET' && p === '/v1/lds/datasources/ds_1/stats') {
     return { id: 'ds_1', slug: 'buildings', records: 3, attributes: { public: 1, restricted: 0, internal: 0 }, lastIngestAt: null };
@@ -310,6 +322,43 @@ describe('synapseone lds', () => {
     const r = await run('--base', stubBase, 'lds', 'entity', 'ds_1', 'urn:ngsi-ld:Building:404');
     assert.equal(r.code, 1);
     assert.match(r.stderr, /not found/);
+  });
+
+  it('lds entities --ngsi-ld queries /ngsi-ld/v1/entities with NGSILD-Tenant and Accept', async () => {
+    const r = await run(
+      '--base', stubBase,
+      'lds', 'entities', 'ds_1',
+      '--ngsi-ld', '--type', 'Building', '--q', 'name==HQ', '--attrs', 'name', '--key-values',
+    );
+    assert.equal(r.code, 0);
+    assert.equal(last.method, 'GET');
+    assert.equal(last.path, '/ngsi-ld/v1/entities?type=Building&q=name%3D%3DHQ&attrs=name&options=keyValues');
+    assert.equal(last.headers['ngsild-tenant'], 'ds_1');
+    assert.equal(last.headers.accept, 'application/ld+json');
+    const doc = JSON.parse(r.stdout);
+    assert.equal(doc[0].id, 'urn:ngsi-ld:Building:1');
+  });
+
+  it('lds entity --ngsi-ld queries /ngsi-ld/v1/entities/:id with NGSILD-Tenant', async () => {
+    const r = await run('--base', stubBase, 'lds', 'entity', 'ds_1', 'urn:ngsi-ld:Building:1', '--ngsi-ld');
+    assert.equal(r.code, 0);
+    assert.equal(last.path, '/ngsi-ld/v1/entities/urn%3Angsi-ld%3ABuilding%3A1');
+    assert.equal(last.headers['ngsild-tenant'], 'ds_1');
+    assert.equal(last.headers.accept, 'application/ld+json');
+  });
+
+  it('lds types and attrs-catalog call NGSI-LD discovery endpoints', async () => {
+    const t = await run('--base', stubBase, 'lds', 'types', 'ds_1');
+    assert.equal(t.code, 0);
+    assert.equal(last.path, '/ngsi-ld/v1/types');
+    assert.equal(last.headers['ngsild-tenant'], 'ds_1');
+    assert.equal(JSON.parse(t.stdout).type, 'EntityTypeList');
+
+    const a = await run('--base', stubBase, 'lds', 'attrs-catalog', 'ds_1');
+    assert.equal(a.code, 0);
+    assert.equal(last.path, '/ngsi-ld/v1/attributes');
+    assert.equal(last.headers['ngsild-tenant'], 'ds_1');
+    assert.equal(JSON.parse(a.stdout).type, 'AttributeList');
   });
 
   it('help lists lds with datasources/entities usage', async () => {

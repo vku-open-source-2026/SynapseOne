@@ -240,6 +240,8 @@ export default function LinkedData() {
   };
 
   const exportUrl = detail ? `${baseUrl()}/v1/lds/datasources/${detail.id}/entities` : '';
+  const ngsiBrokerUrl = detail ? `${baseUrl()}/ngsi-ld/v1/entities` : '';
+  const ngsiTenant = detail ? (detail.slug || detail.id) : '';
   const copyExport = () => {
     try {
       navigator.clipboard.writeText(exportUrl);
@@ -336,6 +338,11 @@ export default function LinkedData() {
                   NGSI-LD export (public, no sign-in needed):{' '}
                   <a href={exportUrl} target="_blank" rel="noreferrer" className="font-mono text-main-blue hover:underline">{exportUrl}</a>{' '}
                   <button onClick={copyExport} className="text-xs text-main-blue ml-1">{copied ? 'copied!' : 'copy'}</button>
+                </p>
+                <p className="sm:col-span-2 truncate">
+                  Standard ETSI NGSI-LD API:{' '}
+                  <code className="font-mono text-main-blue">{ngsiBrokerUrl}</code>{' '}
+                  <span className="text-xs text-main-subtle">with header <code className="font-mono">NGSILD-Tenant: {ngsiTenant}</code></span>
                 </p>
               </div>
             </Card>

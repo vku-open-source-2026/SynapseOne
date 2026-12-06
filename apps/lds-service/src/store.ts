@@ -236,6 +236,19 @@ export async function listDatasourceRecs(filter?: { orgId?: string; accountId?: 
   return arr;
 }
 
+export async function findDatasourcesBySlug(slug: string): Promise<StoredDatasource[]> {
+  if (db) {
+    await ensureTables();
+    const rows = await db.select().from(ldsDatasources)
+      .where(eq(ldsDatasources.slug, slug))
+      .orderBy(asc(ldsDatasources.createdAt));
+    return rows.map(rowToDatasource);
+  }
+  return [...memDatasources.values()]
+    .filter((d) => d.slug === slug)
+    .sort((a, b) => a.created_at.localeCompare(b.created_at));
+}
+
 export async function updateDatasourceRec(
   id: string,
   patch: Partial<Pick<StoredDatasource, 'slug' | 'name' | 'entity_type' | 'license' | 'license_url' | 'contexts' | 'default_visibility' | 'description'>>,
@@ -395,6 +408,31 @@ export async function listRecordRecs(
   }
   const all = [...(memRecords.get(datasourceId)?.values() || [])].sort((a, b) => a.entityId.localeCompare(b.entityId));
   return { items: all.slice(offset, offset + limit), total: all.length };
+}
+
+export async function listAllRecordsRec(datasourceId: string): Promise<StoredRecord[]> {
+  if (db) {
+    await ensureTables();
+    const rows = await db.select().from(ldsRecords)
+      .where(eq(ldsRecords.datasourceId, datasourceId))
+      .orderBy(asc(ldsRecords.entityId));
+    return rows.map(rowToRecord);
+  }
+  return [...(memRecords.get(datasourceId)?.values() || [])].sort((a, b) => a.entityId.localeCompare(b.entityId));
+}
+
+export async function deleteRecordRec(datasourceId: string, entityId: string): Promise<boolean> {
+  if (db) {
+    await ensureTables();
+    const rows = await db.delete(ldsRecords).where(and(
+      eq(ldsRecords.datasourceId, datasourceId),
+      eq(ldsRecords.entityId, entityId),
+    )).returning({ entityId: ldsRecords.entityId });
+    return rows.length > 0;
+  }
+  const m = memRecords.get(datasourceId);
+  if (!m) return false;
+  return m.delete(entityId);
 }
 
 export async function datasourceStatsRec(

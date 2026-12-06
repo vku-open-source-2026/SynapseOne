@@ -188,3 +188,277 @@ class LdsService:
     def get_datasource_stats(self, ds_id: str) -> dict:
         """Fetch a datasource's ingestion stats."""
         return self._req("GET", f"/v1/lds/datasources/{quote(ds_id, safe='')}/stats")
+
+    # ---- Standard ETSI NGSI-LD v1 API (/ngsi-ld/v1/*) ----
+
+    @staticmethod
+    def _ngsi_headers(
+        tenant: str | None = None,
+        *,
+        accept: str = "application/ld+json",
+        content_type: str | None = None,
+    ) -> dict[str, str]:
+        headers = {"Accept": accept}
+        if content_type:
+            headers["Content-Type"] = content_type
+        if tenant:
+            headers["NGSILD-Tenant"] = tenant
+        return headers
+
+    @staticmethod
+    def _ngsi_qs(params: dict[str, Any]) -> str:
+        clean: dict[str, str] = {}
+        for k, v in params.items():
+            if v is None:
+                continue
+            if isinstance(v, (list, tuple)):
+                joined = ",".join(str(x) for x in v if x is not None and str(x) != "")
+                if joined:
+                    clean[k] = joined
+            elif isinstance(v, bool):
+                clean[k] = "true" if v else "false"
+            elif str(v) != "":
+                clean[k] = str(v)
+        return f"?{urlencode(clean)}" if clean else ""
+
+    def ngsi_list_entities(
+        self,
+        *,
+        tenant: str | None = None,
+        entity_type: str | list[str] | None = None,
+        entity_id: str | list[str] | None = None,
+        id_pattern: str | None = None,
+        attrs: str | list[str] | None = None,
+        q: str | None = None,
+        georel: str | None = None,
+        geometry: str | None = None,
+        coordinates: str | None = None,
+        geoproperty: str | None = None,
+        options: str | list[str] | None = None,
+        fmt: str | None = None,
+        count: bool | None = None,
+        limit: int | None = None,
+        offset: int | None = None,
+        visibility: str | None = None,
+        accept: str = "application/ld+json",
+    ) -> list:
+        """Query entities via the standard ETSI NGSI-LD v1 endpoint."""
+        qs = self._ngsi_qs(
+            {
+                "type": entity_type,
+                "id": entity_id,
+                "idPattern": id_pattern,
+                "attrs": attrs,
+                "q": q,
+                "georel": georel,
+                "geometry": geometry,
+                "coordinates": coordinates,
+                "geoproperty": geoproperty,
+                "options": options,
+                "format": fmt,
+                "count": count,
+                "limit": limit,
+                "offset": offset,
+                "visibility": visibility,
+            }
+        )
+        return self._http.request(
+            "GET",
+            f"/ngsi-ld/v1/entities{qs}",
+            headers=self._ngsi_headers(tenant, accept=accept),
+        )
+
+    def ngsi_get_entity(
+        self,
+        entity_id: str,
+        *,
+        tenant: str | None = None,
+        attrs: str | list[str] | None = None,
+        options: str | list[str] | None = None,
+        fmt: str | None = None,
+        visibility: str | None = None,
+        accept: str = "application/ld+json",
+    ) -> dict:
+        """Fetch one entity by URI via /ngsi-ld/v1/entities/{entityId}."""
+        qs = self._ngsi_qs(
+            {
+                "attrs": attrs,
+                "options": options,
+                "format": fmt,
+                "visibility": visibility,
+            }
+        )
+        return self._http.request(
+            "GET",
+            f"/ngsi-ld/v1/entities/{quote(entity_id, safe='')}{qs}",
+            headers=self._ngsi_headers(tenant, accept=accept),
+        )
+
+    def ngsi_create_entity(
+        self, entity: dict, *, tenant: str | None = None
+    ) -> Any:
+        """Create one NGSI-LD entity via POST /ngsi-ld/v1/entities."""
+        return self._http.request(
+            "POST",
+            "/ngsi-ld/v1/entities",
+            entity,
+            headers=self._ngsi_headers(tenant, content_type="application/ld+json"),
+        )
+
+    def ngsi_update_entity_attrs(
+        self, entity_id: str, attrs: dict, *, tenant: str | None = None
+    ) -> Any:
+        """Patch entity attributes via PATCH /ngsi-ld/v1/entities/{id}/attrs."""
+        return self._http.request(
+            "PATCH",
+            f"/ngsi-ld/v1/entities/{quote(entity_id, safe='')}/attrs",
+            attrs,
+            headers=self._ngsi_headers(
+                tenant, content_type="application/merge-patch+json"
+            ),
+        )
+
+    def ngsi_append_entity_attrs(
+        self,
+        entity_id: str,
+        attrs: dict,
+        *,
+        tenant: str | None = None,
+        no_overwrite: bool = False,
+    ) -> Any:
+        """Append entity attributes via POST /ngsi-ld/v1/entities/{id}/attrs."""
+        qs = "?options=noOverwrite" if no_overwrite else ""
+        return self._http.request(
+            "POST",
+            f"/ngsi-ld/v1/entities/{quote(entity_id, safe='')}/attrs{qs}",
+            attrs,
+            headers=self._ngsi_headers(tenant, content_type="application/ld+json"),
+        )
+
+    def ngsi_delete_entity(
+        self, entity_id: str, *, tenant: str | None = None
+    ) -> Any:
+        """Delete one entity via DELETE /ngsi-ld/v1/entities/{id}."""
+        return self._http.request(
+            "DELETE",
+            f"/ngsi-ld/v1/entities/{quote(entity_id, safe='')}",
+            headers=self._ngsi_headers(tenant),
+        )
+
+    def ngsi_delete_entity_attr(
+        self, entity_id: str, attr_name: str, *, tenant: str | None = None
+    ) -> Any:
+        """Delete one attribute via DELETE /ngsi-ld/v1/entities/{id}/attrs/{attr}."""
+        return self._http.request(
+            "DELETE",
+            f"/ngsi-ld/v1/entities/{quote(entity_id, safe='')}/attrs/"
+            f"{quote(attr_name, safe='')}",
+            headers=self._ngsi_headers(tenant),
+        )
+
+    def ngsi_upsert_entities(
+        self,
+        entities: list[dict],
+        *,
+        tenant: str | None = None,
+        replace: bool = False,
+    ) -> Any:
+        """Batch upsert entities via POST /ngsi-ld/v1/entityOperations/upsert."""
+        qs = "?options=replace" if replace else ""
+        return self._http.request(
+            "POST",
+            f"/ngsi-ld/v1/entityOperations/upsert{qs}",
+            entities,
+            headers=self._ngsi_headers(tenant, content_type="application/ld+json"),
+        )
+
+    def ngsi_query_entities(
+        self,
+        query: dict,
+        *,
+        tenant: str | None = None,
+        limit: int | None = None,
+        offset: int | None = None,
+        visibility: str | None = None,
+        accept: str = "application/ld+json",
+    ) -> list:
+        """Batch query entities via POST /ngsi-ld/v1/entityOperations/query."""
+        qs = self._ngsi_qs(
+            {"limit": limit, "offset": offset, "visibility": visibility}
+        )
+        return self._http.request(
+            "POST",
+            f"/ngsi-ld/v1/entityOperations/query{qs}",
+            query,
+            headers=self._ngsi_headers(
+                tenant, accept=accept, content_type="application/ld+json"
+            ),
+        )
+
+    def ngsi_list_types(
+        self,
+        *,
+        tenant: str | None = None,
+        details: bool = False,
+        visibility: str | None = None,
+        accept: str = "application/ld+json",
+    ) -> Any:
+        """List available entity types via GET /ngsi-ld/v1/types."""
+        qs = self._ngsi_qs(
+            {"details": True if details else None, "visibility": visibility}
+        )
+        return self._http.request(
+            "GET",
+            f"/ngsi-ld/v1/types{qs}",
+            headers=self._ngsi_headers(tenant, accept=accept),
+        )
+
+    def ngsi_get_type(
+        self,
+        type_name: str,
+        *,
+        tenant: str | None = None,
+        visibility: str | None = None,
+        accept: str = "application/ld+json",
+    ) -> dict:
+        """Fetch details for one entity type via GET /ngsi-ld/v1/types/{type}."""
+        qs = self._ngsi_qs({"visibility": visibility})
+        return self._http.request(
+            "GET",
+            f"/ngsi-ld/v1/types/{quote(type_name, safe='')}{qs}",
+            headers=self._ngsi_headers(tenant, accept=accept),
+        )
+
+    def ngsi_list_attributes(
+        self,
+        *,
+        tenant: str | None = None,
+        details: bool = False,
+        visibility: str | None = None,
+        accept: str = "application/ld+json",
+    ) -> Any:
+        """List available attributes via GET /ngsi-ld/v1/attributes."""
+        qs = self._ngsi_qs(
+            {"details": True if details else None, "visibility": visibility}
+        )
+        return self._http.request(
+            "GET",
+            f"/ngsi-ld/v1/attributes{qs}",
+            headers=self._ngsi_headers(tenant, accept=accept),
+        )
+
+    def ngsi_get_attribute(
+        self,
+        attr_name: str,
+        *,
+        tenant: str | None = None,
+        visibility: str | None = None,
+        accept: str = "application/ld+json",
+    ) -> dict:
+        """Fetch details for one attribute via GET /ngsi-ld/v1/attributes/{attr}."""
+        qs = self._ngsi_qs({"visibility": visibility})
+        return self._http.request(
+            "GET",
+            f"/ngsi-ld/v1/attributes/{quote(attr_name, safe='')}{qs}",
+            headers=self._ngsi_headers(tenant, accept=accept),
+        )

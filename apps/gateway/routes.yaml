@@ -308,6 +308,16 @@ routes:
     auth: either
     service: lds
 
+  # ETSI NGSI-LD v1 API façade on SynapseLDS. Public anonymous callers may
+  # read public entity projections and type/attribute catalogs; authenticated
+  # callers are checked against scopes + central authz and may also write.
+  - path: /ngsi-ld/v1
+    target: ${LDS_SERVICE_URL:http://lds:4004}
+    auth: none
+    service: lds
+    actions:
+      - { method: POST, path: /ngsi-ld/v1/entityOperations/query, action: lds:Read }
+
   # SynapseBase — self-managed document database (collections, mapping, queries).
   - path: /v1/base
     target: ${BASE_SERVICE_URL:http://base:4005}

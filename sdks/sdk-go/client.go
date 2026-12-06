@@ -188,6 +188,10 @@ func (c *Client) do(method, path string, body any) ([]byte, error) {
 
 // doWithTimeout sends a request with an optional per-call timeout override.
 func (c *Client) doWithTimeout(method, path string, body any, timeout time.Duration) ([]byte, error) {
+	return c.doWithHeaders(method, path, body, "", nil, timeout)
+}
+
+func (c *Client) doWithHeaders(method, path string, body any, contentTypeOverride string, extra http.Header, timeout time.Duration) ([]byte, error) {
 	var payload []byte
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -213,9 +217,12 @@ func (c *Client) doWithTimeout(method, path string, body any, timeout time.Durat
 		var err error
 		contentType := ""
 		if payload != nil {
-			contentType = "application/json"
+			contentType = contentTypeOverride
+			if contentType == "" {
+				contentType = "application/json"
+			}
 		}
-		resp, b, err = c.execute(method, path, payload, contentType, nil, timeout, c.MaxJSONBytes, "JSON")
+		resp, b, err = c.execute(method, path, payload, contentType, extra, timeout, c.MaxJSONBytes, "JSON")
 		if err != nil {
 			var tooLarge *ResponseTooLargeError
 			if errors.As(err, &tooLarge) {
@@ -1698,6 +1705,148 @@ func (c *Client) GetLDSStats(datasourceID string) (map[string]any, error) {
 		return nil, err
 	}
 	var out map[string]any
+	if err := unmarshal(b, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func ngsiHeaders(tenant string) http.Header {
+	h := http.Header{}
+	h.Set("Accept", "application/ld+json")
+	if tenant != "" {
+		h.Set("NGSILD-Tenant", tenant)
+	}
+	return h
+}
+
+// NGSIListEntities queries entities via GET /ngsi-ld/v1/entities.
+func (c *Client) NGSIListEntities(tenant string, params map[string]string) ([]any, error) {
+	allowed := []string{"type", "id", "idPattern", "attrs", "q", "georel", "geometry", "coordinates", "geoproperty", "options", "format", "count", "limit", "offset", "visibility"}
+	q := url.Values{}
+	for _, k := range allowed {
+		if v := params[k]; v != "" {
+			q.Set(k, v)
+		}
+	}
+	p := "/ngsi-ld/v1/entities"
+	if qs := q.Encode(); qs != "" {
+		p += "?" + qs
+	}
+	b, err := c.doWithHeaders("GET", p, nil, "", ngsiHeaders(tenant), 0)
+	if err != nil {
+		return nil, err
+	}
+	var out []any
+	if err := unmarshal(b, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// NGSIGetEntity fetches one entity via GET /ngsi-ld/v1/entities/{entityId}.
+func (c *Client) NGSIGetEntity(tenant, entityID string, params map[string]string) (map[string]any, error) {
+	allowed := []string{"attrs", "options", "format", "visibility"}
+	q := url.Values{}
+	for _, k := range allowed {
+		if v := params[k]; v != "" {
+			q.Set(k, v)
+		}
+	}
+	p := "/ngsi-ld/v1/entities/" + pathEscape(entityID)
+	if qs := q.Encode(); qs != "" {
+		p += "?" + qs
+	}
+	b, err := c.doWithHeaders("GET", p, nil, "", ngsiHeaders(tenant), 0)
+	if err != nil {
+		return nil, err
+	}
+	var out map[string]any
+	if err := unmarshal(b, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// NGSICreateEntity creates one entity via POST /ngsi-ld/v1/entities.
+func (c *Client) NGSICreateEntity(tenant string, entity map[string]any) error {
+	_, err := c.doWithHeaders("POST", "/ngsi-ld/v1/entities", entity, "application/ld+json", ngsiHeaders(tenant), 0)
+	return err
+}
+
+// NGSIUpdateEntityAttrs patches attributes via PATCH /ngsi-ld/v1/entities/{id}/attrs.
+func (c *Client) NGSIUpdateEntityAttrs(tenant, entityID string, attrs map[string]any) error {
+	_, err := c.doWithHeaders("PATCH", "/ngsi-ld/v1/entities/"+pathEscape(entityID)+"/attrs", attrs, "application/merge-patch+json", ngsiHeaders(tenant), 0)
+	return err
+}
+
+// NGSIDeleteEntity deletes an entity via DELETE /ngsi-ld/v1/entities/{id}.
+func (c *Client) NGSIDeleteEntity(tenant, entityID string) error {
+	_, err := c.doWithHeaders("DELETE", "/ngsi-ld/v1/entities/"+pathEscape(entityID), nil, "", ngsiHeaders(tenant), 0)
+	return err
+}
+
+// NGSIUpsertEntities batch upserts entities via POST /ngsi-ld/v1/entityOperations/upsert.
+func (c *Client) NGSIUpsertEntities(tenant string, entities []any, replace bool) (any, error) {
+	p := "/ngsi-ld/v1/entityOperations/upsert"
+	if replace {
+		p += "?options=replace"
+	}
+	b, err := c.doWithHeaders("POST", p, entities, "application/ld+json", ngsiHeaders(tenant), 0)
+	if err != nil {
+		return nil, err
+	}
+	if len(bytes.TrimSpace(b)) == 0 {
+		return nil, nil
+	}
+	var out any
+	if err := unmarshal(b, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// NGSIQueryEntities queries entities via POST /ngsi-ld/v1/entityOperations/query.
+func (c *Client) NGSIQueryEntities(tenant string, queryBody map[string]any) ([]any, error) {
+	b, err := c.doWithHeaders("POST", "/ngsi-ld/v1/entityOperations/query", queryBody, "application/ld+json", ngsiHeaders(tenant), 0)
+	if err != nil {
+		return nil, err
+	}
+	var out []any
+	if err := unmarshal(b, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// NGSIListTypes lists available entity types via GET /ngsi-ld/v1/types.
+func (c *Client) NGSIListTypes(tenant string, details bool) (any, error) {
+	p := "/ngsi-ld/v1/types"
+	if details {
+		p += "?details=true"
+	}
+	b, err := c.doWithHeaders("GET", p, nil, "", ngsiHeaders(tenant), 0)
+	if err != nil {
+		return nil, err
+	}
+	var out any
+	if err := unmarshal(b, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// NGSIListAttributes lists available attributes via GET /ngsi-ld/v1/attributes.
+func (c *Client) NGSIListAttributes(tenant string, details bool) (any, error) {
+	p := "/ngsi-ld/v1/attributes"
+	if details {
+		p += "?details=true"
+	}
+	b, err := c.doWithHeaders("GET", p, nil, "", ngsiHeaders(tenant), 0)
+	if err != nil {
+		return nil, err
+	}
+	var out any
 	if err := unmarshal(b, &out); err != nil {
 		return nil, err
 	}

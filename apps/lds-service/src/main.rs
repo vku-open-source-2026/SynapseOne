@@ -12,7 +12,7 @@ mod licenses;
 mod projector;
 mod store;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,7 +21,7 @@ use axum::extract::{MatchedPath, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use chrono::{SecondsFormat, Utc};
 use regex::Regex;
@@ -33,9 +33,11 @@ use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use audit::express_route;
 use licenses::{find_license, is_custom_license_id, LDS_LICENSES};
 use projector::{
-    ingest_record, project_entity, resolve_identity, validate_attribute_registry,
-    DatasourceLike, IngestPrincipal, RegistryAttribute, LDS_RESERVED_ATTRIBUTES,
-    NGSI_LD_CORE_CONTEXT,
+    compile_geo_query, compile_ngsi_query, eval_geo_query, eval_ngsi_query, ingest_record,
+    is_reserved_attribute_name, merge_entity_attributes, project_entity,
+    project_entity_with_options, resolve_identity, validate_attribute_registry, DatasourceLike,
+    GeoQuery, IngestPrincipal, ProjectionOptions, QNode, RegistryAttribute, StoredRecord,
+    LDS_RESERVED_ATTRIBUTES, NGSI_LD_CORE_CONTEXT,
 };
 use store::{DatasourcePatch, NewDatasource, Store, StoreError, StoredDatasource};
 
@@ -373,7 +375,8 @@ fn clean_license(
 }
 
 async fn guard(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
-    if !request.uri().path().starts_with("/v1") {
+    let path = request.uri().path();
+    if !path.starts_with("/v1") && !path.starts_with("/ngsi-ld/v1") {
         return next.run(request).await;
     }
     if state.config.is_prod && !verify_internal(request.headers(), &state.config.internal_secret) {
@@ -459,7 +462,7 @@ async fn audit_middleware(request: Request, next: Next) -> Response {
         .map(|matched| express_route(matched.as_str()))
         .unwrap_or_else(|| path.clone());
     let mutating = matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE")
-        && path.starts_with("/v1")
+        && (path.starts_with("/v1") || path.starts_with("/ngsi-ld/v1"))
         && !audit::is_read_only_post(&method, &route);
     if !mutating || !audit::audit_enabled() {
         return next.run(request).await;
@@ -1271,27 +1274,139 @@ async fn ingest_records(
         .into_response()
 }
 
+const EXPOSE_HEADERS: &str = "Link, NGSILD-Results-Count, NGSILD-Tenant, Location, X-LDS-License, X-LDS-Total, X-LDS-Datasource, X-LDS-Context";
+
+fn parse_accept_q(accept: &str, mime: &str) -> Option<f64> {
+    let mut best: Option<f64> = None;
+    for part in accept.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let mut segments = part.split(';').map(str::trim);
+        let Some(raw_type) = segments.next() else {
+            continue;
+        };
+        if !raw_type.eq_ignore_ascii_case(mime) {
+            continue;
+        }
+        let mut q = 1.0_f64;
+        for param in segments {
+            if let Some(val) = param.strip_prefix("q=").or_else(|| param.strip_prefix("Q=")) {
+                if let Ok(parsed) = val.parse::<f64>() {
+                    if parsed.is_finite() {
+                        q = parsed;
+                    }
+                }
+            }
+        }
+        if best.map(|b| q > b).unwrap_or(true) {
+            best = Some(q);
+        }
+    }
+    best
+}
+
+fn negotiate_ngsi_ld(headers: &HeaderMap, is_standard_route: bool) -> (&'static str, bool) {
+    let accept = headers
+        .get("accept")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim();
+    let q_ld = parse_accept_q(accept, "application/ld+json");
+    let q_json = parse_accept_q(accept, "application/json");
+    if is_standard_route {
+        if let Some(qj) = q_json {
+            if qj > 0.0 && q_ld.map(|ql| qj > ql).unwrap_or(true) {
+                return ("application/json; charset=utf-8", false);
+            }
+        }
+        return ("application/ld+json; charset=utf-8", true);
+    }
+    if let Some(ql) = q_ld {
+        if ql > 0.0 && q_json.map(|qj| ql >= qj).unwrap_or(true) {
+            return ("application/ld+json; charset=utf-8", true);
+        }
+    }
+    ("application/json; charset=utf-8", true)
+}
+
+fn build_link_header(license_url: Option<&str>) -> String {
+    let mut links = Vec::new();
+    if let Some(url) = license_url {
+        links.push(format!("<{url}>; rel=\"license\""));
+    }
+    links.push(format!(
+        "<{NGSI_LD_CORE_CONTEXT}>; rel=\"http://www.w3.org/ns/json-ld#context\"; type=\"application/ld+json\""
+    ));
+    links.join(", ")
+}
+
+fn problem_error(status: StatusCode, detail: &str, code: &str) -> Response {
+    let (type_uri, title) = match status {
+        StatusCode::BAD_REQUEST => (
+            "https://uri.etsi.org/ngsi-ld/errors/BadRequestData",
+            "Bad Request Data",
+        ),
+        StatusCode::UNAUTHORIZED => (
+            "https://uri.etsi.org/ngsi-ld/errors/OperationNotSupported",
+            "Unauthorized",
+        ),
+        StatusCode::NOT_FOUND => (
+            "https://uri.etsi.org/ngsi-ld/errors/ResourceNotFound",
+            "Resource Not Found",
+        ),
+        StatusCode::CONFLICT => (
+            "https://uri.etsi.org/ngsi-ld/errors/AlreadyExists",
+            "Already Exists",
+        ),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => (
+            "https://uri.etsi.org/ngsi-ld/errors/UnsupportedMediaType",
+            "Unsupported Media Type",
+        ),
+        _ => (
+            "https://uri.etsi.org/ngsi-ld/errors/InternalError",
+            "Internal Error",
+        ),
+    };
+    let mut resp = (
+        status,
+        Json(json!({
+            "type": type_uri,
+            "title": title,
+            "detail": detail,
+            "status": status.as_u16(),
+            "error": code,
+        })),
+    )
+        .into_response();
+    resp.headers_mut().insert(
+        "content-type",
+        HeaderValue::from_static("application/problem+json; charset=utf-8"),
+    );
+    resp
+}
+
 async fn export_entities(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
+    req_headers: HeaderMap,
     Path((id, entity_id)): Path<(String, String)>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    export_entities_inner(state, caller, id, Some(entity_id), query).await
+    export_entities_inner(state, caller, req_headers, id, Some(entity_id), query).await
 }
 
 async fn export_entities_list(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
+    req_headers: HeaderMap,
     Path(id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    export_entities_inner(state, caller, id, None, query).await
+    export_entities_inner(state, caller, req_headers, id, None, query).await
 }
 
 async fn export_entities_inner(
     state: AppState,
     caller: Caller,
+    req_headers: HeaderMap,
     id: String,
     entity_id: Option<String>,
     query: HashMap<String, String>,
@@ -1364,11 +1479,10 @@ async fn export_entities_inner(
         Ok(registry) => registry,
         Err(error) => return internal_error(error),
     };
-    let mut context_urls = Vec::new();
-    if let Some(url) = &datasource.license_url {
-        context_urls.push(url.clone());
-    }
-    context_urls.extend(datasource.contexts.iter().cloned());
+    // License metadata rides in HTTP headers (Link rel="license" + X-LDS-License);
+    // @context holds strictly JSON-LD contexts so strict JSON-LD processors expand cleanly.
+    let context_urls = datasource.contexts.clone();
+    let (content_type, _) = negotiate_ngsi_ld(&req_headers, false);
     let mode = if visibility == "restricted" {
         "restricted"
     } else {
@@ -1440,16 +1554,14 @@ async fn export_entities_inner(
             .map(|record| project_entity(record, &registry, &context_urls, mode))
             .collect::<Vec<_>>();
         let mut response = Json(Value::Array(entities)).into_response();
-        response
-            .headers_mut()
-            .insert("x-lds-total", HeaderValue::from_str(&total.to_string()).unwrap());
+        let total_val = HeaderValue::from_str(&total.to_string()).unwrap();
+        response.headers_mut().insert("x-lds-total", total_val.clone());
+        response.headers_mut().insert("ngsild-results-count", total_val);
         response
     };
     let headers = response.headers_mut();
-    if let Some(url) = &datasource.license_url {
-        if let Ok(value) = HeaderValue::from_str(&format!("<{url}>; rel=\"license\"")) {
-            headers.insert("link", value);
-        }
+    if let Ok(value) = HeaderValue::from_str(&build_link_header(datasource.license_url.as_deref())) {
+        headers.insert("link", value);
     }
     if let Ok(value) = HeaderValue::from_str(&datasource.license) {
         headers.insert("x-lds-license", value);
@@ -1461,6 +1573,11 @@ async fn export_entities_inner(
         "x-lds-context",
         HeaderValue::from_static(NGSI_LD_CORE_CONTEXT),
     );
+    headers.insert(
+        "access-control-expose-headers",
+        HeaderValue::from_static(EXPOSE_HEADERS),
+    );
+    headers.insert("content-type", HeaderValue::from_static(content_type));
     headers.insert(
         "cache-control",
         HeaderValue::from_static(if mode == "restricted" {
@@ -1563,8 +1680,1821 @@ fn internal_error(error: StoreError) -> Response {
     )
 }
 
-async fn not_found() -> Response {
-    json_error(StatusCode::NOT_FOUND, "not_found", None)
+async fn not_found(request: Request) -> Response {
+    if request.uri().path().starts_with("/ngsi-ld/v1") {
+        problem_error(StatusCode::NOT_FOUND, "NGSI-LD endpoint not found", "not_found")
+    } else {
+        json_error(StatusCode::NOT_FOUND, "not_found", None)
+    }
+}
+
+// ---------- ETSI NGSI-LD v1 API façade ----------
+
+fn percent_encode_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        let c = *byte as char;
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~') {
+            out.push(c);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn extract_tenant_param(
+    headers: &HeaderMap,
+    query: &HashMap<String, String>,
+) -> Result<Option<String>, Response> {
+    let raw_hdr = headers
+        .get("ngsild-tenant")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim();
+    let raw_q = query.get("datasource").map(String::as_str).unwrap_or("").trim();
+    let chosen = if !raw_hdr.is_empty() { raw_hdr } else { raw_q };
+    if chosen.is_empty() {
+        return Ok(None);
+    }
+    match clean_id(chosen, 128) {
+        Some(v) => Ok(Some(v)),
+        None => Err(problem_error(
+            StatusCode::BAD_REQUEST,
+            "NGSILD-Tenant must be 1..128 chars",
+            "invalid_tenant",
+        )),
+    }
+}
+
+async fn resolve_datasources_for_read(
+    state: &AppState,
+    caller: &Caller,
+    tenant: Option<&str>,
+) -> Result<Vec<StoredDatasource>, Response> {
+    let allow = |d: &StoredDatasource| {
+        caller.kind == CallerKind::Platform
+            || caller.kind == CallerKind::Anon
+            || can_access(d, caller)
+    };
+    if let Some(t) = tenant {
+        if let Ok(Some(by_id)) = state.store.get_datasource(t).await {
+            if allow(&by_id) {
+                return Ok(vec![by_id]);
+            }
+            return Err(problem_error(
+                StatusCode::NOT_FOUND,
+                &format!("datasource '{t}' not found"),
+                "not_found",
+            ));
+        }
+        let mut by_slug: Vec<StoredDatasource> = state
+            .store
+            .find_datasources_by_slug(t)
+            .await
+            .map_err(internal_error)?
+            .into_iter()
+            .filter(allow)
+            .collect();
+        return match by_slug.len() {
+            0 => Err(problem_error(
+                StatusCode::NOT_FOUND,
+                &format!("datasource '{t}' not found"),
+                "not_found",
+            )),
+            1 => Ok(vec![by_slug.remove(0)]),
+            _ => Err(problem_error(
+                StatusCode::BAD_REQUEST,
+                &format!("ambiguous NGSILD-Tenant slug '{t}'; specify datasource UUID"),
+                "ambiguous_tenant",
+            )),
+        };
+    }
+    let all = state.store.list_datasources().await.map_err(internal_error)?;
+    Ok(all.into_iter().filter(allow).collect())
+}
+
+async fn resolve_datasource_for_write(
+    state: &AppState,
+    caller: &Caller,
+    tenant: Option<&str>,
+    entity_type: Option<&str>,
+) -> Result<StoredDatasource, Response> {
+    if caller.kind == CallerKind::Anon {
+        return Err(problem_error(
+            StatusCode::UNAUTHORIZED,
+            "anonymous callers may only read public exports",
+            "auth_required",
+        ));
+    }
+    let allow = |d: &StoredDatasource| caller.kind == CallerKind::Platform || can_access(d, caller);
+    if let Some(t) = tenant {
+        if let Ok(Some(by_id)) = state.store.get_datasource(t).await {
+            if allow(&by_id) {
+                return Ok(by_id);
+            }
+            return Err(problem_error(
+                StatusCode::NOT_FOUND,
+                &format!("datasource '{t}' not found"),
+                "not_found",
+            ));
+        }
+        let mut by_slug: Vec<StoredDatasource> = state
+            .store
+            .find_datasources_by_slug(t)
+            .await
+            .map_err(internal_error)?
+            .into_iter()
+            .filter(allow)
+            .collect();
+        return match by_slug.len() {
+            0 => Err(problem_error(
+                StatusCode::NOT_FOUND,
+                &format!("datasource '{t}' not found"),
+                "not_found",
+            )),
+            1 => Ok(by_slug.remove(0)),
+            _ => Err(problem_error(
+                StatusCode::BAD_REQUEST,
+                &format!("ambiguous NGSILD-Tenant slug '{t}'; specify datasource UUID"),
+                "ambiguous_tenant",
+            )),
+        };
+    }
+    let Some(et) = entity_type.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(problem_error(
+            StatusCode::BAD_REQUEST,
+            "NGSILD-Tenant header or entity type is required to select a datasource",
+            "missing_tenant",
+        ));
+    };
+    let all = state.store.list_datasources().await.map_err(internal_error)?;
+    let mut matches: Vec<StoredDatasource> = all
+        .into_iter()
+        .filter(|d| allow(d) && d.entity_type == et)
+        .collect();
+    match matches.len() {
+        1 => Ok(matches.remove(0)),
+        0 => Err(problem_error(
+            StatusCode::BAD_REQUEST,
+            &format!("no accessible datasource found for entity type '{et}'; specify NGSILD-Tenant"),
+            "missing_tenant",
+        )),
+        _ => Err(problem_error(
+            StatusCode::BAD_REQUEST,
+            &format!("multiple datasources match entity type '{et}'; specify NGSILD-Tenant"),
+            "ambiguous_tenant",
+        )),
+    }
+}
+
+async fn resolve_entity_for_write(
+    state: &AppState,
+    caller: &Caller,
+    tenant: Option<&str>,
+    entity_id: &str,
+) -> Result<(StoredDatasource, StoredRecord), Response> {
+    if caller.kind == CallerKind::Anon {
+        return Err(problem_error(
+            StatusCode::UNAUTHORIZED,
+            "anonymous callers may only read public exports",
+            "auth_required",
+        ));
+    }
+    let datasources = resolve_datasources_for_read(state, caller, tenant).await?;
+    let mut found = Vec::new();
+    for ds in datasources {
+        if let Some(rec) = state
+            .store
+            .get_record(&ds.id, entity_id)
+            .await
+            .map_err(internal_error)?
+        {
+            found.push((ds, rec));
+        }
+    }
+    match found.len() {
+        0 => Err(problem_error(
+            StatusCode::NOT_FOUND,
+            &format!("entity '{entity_id}' not found"),
+            "not_found",
+        )),
+        1 => Ok(found.remove(0)),
+        _ => Err(problem_error(
+            StatusCode::BAD_REQUEST,
+            &format!("entity '{entity_id}' exists in multiple datasources; specify NGSILD-Tenant"),
+            "ambiguous_entity",
+        )),
+    }
+}
+
+fn parse_csv(raw: Option<&str>) -> Vec<String> {
+    raw.unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn resolve_visibility_for_datasources(
+    caller: &Caller,
+    raw_vis: Option<&str>,
+    datasources: &[StoredDatasource],
+) -> Result<&'static str, Response> {
+    let vis = raw_vis.filter(|s| !s.is_empty()).unwrap_or("public");
+    if !matches!(vis, "public" | "restricted") {
+        return Err(problem_error(
+            StatusCode::BAD_REQUEST,
+            "visibility must be public|restricted",
+            "invalid_visibility",
+        ));
+    }
+    if vis == "restricted" {
+        if caller.kind == CallerKind::Anon {
+            return Err(problem_error(
+                StatusCode::UNAUTHORIZED,
+                "restricted visibility requires an authenticated caller inside the datasource tenant",
+                "auth_required",
+            ));
+        }
+        if caller.kind == CallerKind::Principal {
+            let p = caller.principal.as_ref();
+            let ok = datasources.iter().all(|ds| {
+                p.is_some_and(|principal| {
+                    (principal.org.is_some()
+                        && ds.org_id.is_some()
+                        && principal.org == ds.org_id)
+                        || (principal.account.is_some()
+                            && ds.account_id.is_some()
+                            && principal.account == ds.account_id)
+                })
+            });
+            if !ok {
+                return Err(problem_error(
+                    StatusCode::NOT_FOUND,
+                    "datasource not found",
+                    "not_found",
+                ));
+            }
+        }
+        return Ok("restricted");
+    }
+    Ok("public")
+}
+
+struct ParsedEntityQuery {
+    limit: usize,
+    offset: usize,
+    types: Vec<String>,
+    ids: Vec<String>,
+    id_patterns: Vec<Regex>,
+    attrs: Vec<String>,
+    key_values: bool,
+    sys_attrs: bool,
+    q_node: Option<QNode>,
+    geo_query: Option<GeoQuery>,
+    visibility: Option<String>,
+}
+
+fn json_str_or_csv(val: Option<&Value>) -> Vec<String> {
+    match val {
+        Some(Value::String(s)) => parse_csv(Some(s)),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => vec![],
+    }
+}
+
+fn parse_entity_query_args(
+    query: &HashMap<String, String>,
+    body: Option<&Map<String, Value>>,
+) -> Result<ParsedEntityQuery, Response> {
+    let str_param = |key: &str| -> Option<String> {
+        if let Some(v) = body.and_then(|b| b.get(key)) {
+            if let Some(s) = v.as_str() {
+                return Some(s.to_string());
+            }
+            if let Some(n) = v.as_i64() {
+                return Some(n.to_string());
+            }
+        }
+        query.get(key).cloned()
+    };
+    let raw_limit = str_param("limit");
+    if let Some(ref rl) = raw_limit {
+        if rl.is_empty() || rl.len() > 4 || !rl.chars().all(|c| c.is_ascii_digit()) {
+            return Err(problem_error(
+                StatusCode::BAD_REQUEST,
+                "limit must be an integer 1..500",
+                "invalid_limit",
+            ));
+        }
+    }
+    let limit = raw_limit
+        .as_deref()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(100);
+    if !(1..=500).contains(&limit) {
+        return Err(problem_error(
+            StatusCode::BAD_REQUEST,
+            "limit must be an integer 1..500",
+            "invalid_limit",
+        ));
+    }
+    let raw_offset = str_param("offset");
+    if let Some(ref ro) = raw_offset {
+        if ro.is_empty() || ro.len() > 9 || !ro.chars().all(|c| c.is_ascii_digit()) {
+            return Err(problem_error(
+                StatusCode::BAD_REQUEST,
+                "offset must be an integer >= 0",
+                "invalid_offset",
+            ));
+        }
+    }
+    let offset = raw_offset
+        .as_deref()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+
+    let mut types = parse_csv(query.get("type").map(String::as_str));
+    let mut ids = parse_csv(query.get("id").map(String::as_str));
+    let mut raw_id_patterns: Vec<String> = query
+        .get("idPattern")
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .into_iter()
+        .collect();
+    if let Some(b) = body {
+        if let Some(Value::Array(entities)) = b.get("entities") {
+            types.clear();
+            ids.clear();
+            raw_id_patterns.clear();
+            for item in entities {
+                if let Some(obj) = item.as_object() {
+                    if let Some(t) = obj.get("type").and_then(Value::as_str) {
+                        if !t.trim().is_empty() {
+                            types.push(t.trim().to_string());
+                        }
+                    }
+                    if let Some(id) = obj.get("id").and_then(Value::as_str) {
+                        if !id.trim().is_empty() {
+                            ids.push(id.trim().to_string());
+                        }
+                    }
+                    if let Some(pat) = obj.get("idPattern").and_then(Value::as_str) {
+                        if !pat.is_empty() {
+                            raw_id_patterns.push(pat.to_string());
+                        }
+                    }
+                }
+            }
+        } else {
+            let bt = json_str_or_csv(b.get("type"));
+            if !bt.is_empty() {
+                types = bt;
+            }
+            let bi = json_str_or_csv(b.get("id"));
+            if !bi.is_empty() {
+                ids = bi;
+            }
+            if let Some(pat) = b.get("idPattern").and_then(Value::as_str) {
+                if !pat.is_empty() {
+                    raw_id_patterns = vec![pat.to_string()];
+                }
+            }
+        }
+    }
+    let mut id_patterns = Vec::with_capacity(raw_id_patterns.len());
+    for pat in raw_id_patterns {
+        if pat.len() > 256 {
+            return Err(problem_error(
+                StatusCode::BAD_REQUEST,
+                "idPattern exceeds 256 chars",
+                "invalid_id_pattern",
+            ));
+        }
+        let re = Regex::new(&pat).map_err(|_| {
+            problem_error(
+                StatusCode::BAD_REQUEST,
+                &format!("invalid idPattern '{pat}'"),
+                "invalid_id_pattern",
+            )
+        })?;
+        id_patterns.push(re);
+    }
+
+    let mut attrs = parse_csv(query.get("attrs").map(String::as_str));
+    if let Some(b) = body {
+        let ba = json_str_or_csv(b.get("attrs"));
+        if !ba.is_empty() {
+            attrs = ba;
+        }
+    }
+    let mut options = parse_csv(query.get("options").map(String::as_str));
+    if let Some(b) = body {
+        let bo = json_str_or_csv(b.get("options"));
+        if !bo.is_empty() {
+            options = bo;
+        }
+    }
+    let format = str_param("format").unwrap_or_default();
+    let key_values = options.iter().any(|o| o == "keyValues")
+        || format == "keyValues"
+        || format == "simplified";
+    let sys_attrs = options.iter().any(|o| o == "sysAttrs");
+
+    let q_node = if let Some(q_str) = str_param("q").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        Some(compile_ngsi_query(&q_str).map_err(|e| {
+            problem_error(StatusCode::BAD_REQUEST, &e, "invalid_query")
+        })?)
+    } else {
+        None
+    };
+
+    let geo_map = body.and_then(|b| b.get("geoQ")).and_then(Value::as_object);
+    let geo_str = |k: &str| -> String {
+        geo_map
+            .and_then(|g| g.get(k))
+            .or_else(|| body.and_then(|b| b.get(k)))
+            .map(|v| match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .or_else(|| query.get(k).cloned())
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    let georel = geo_str("georel");
+    let geometry = geo_str("geometry");
+    let coordinates = geo_str("coordinates");
+    let geoproperty = geo_str("geoproperty");
+    let geo_query = if !georel.is_empty() || !geometry.is_empty() || !coordinates.is_empty() {
+        if georel.is_empty() || geometry.is_empty() || coordinates.is_empty() {
+            return Err(problem_error(
+                StatusCode::BAD_REQUEST,
+                "georel, geometry and coordinates must all be provided together",
+                "invalid_geo_query",
+            ));
+        }
+        Some(
+            compile_geo_query(
+                &georel,
+                &geometry,
+                &coordinates,
+                (!geoproperty.is_empty()).then_some(geoproperty.as_str()),
+            )
+            .map_err(|e| problem_error(StatusCode::BAD_REQUEST, &e, "invalid_geo_query"))?,
+        )
+    } else {
+        None
+    };
+
+    Ok(ParsedEntityQuery {
+        limit,
+        offset,
+        types,
+        ids,
+        id_patterns,
+        attrs,
+        key_values,
+        sys_attrs,
+        q_node,
+        geo_query,
+        visibility: str_param("visibility"),
+    })
+}
+
+async fn handle_ngsi_query_entities(
+    state: AppState,
+    caller: Caller,
+    req_headers: HeaderMap,
+    query: HashMap<String, String>,
+    body_override: Option<Map<String, Value>>,
+) -> Response {
+    let tenant = match extract_tenant_param(&req_headers, &query) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let parsed = match parse_entity_query_args(&query, body_override.as_ref()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let datasources = match resolve_datasources_for_read(&state, &caller, tenant.as_deref()).await {
+        Ok(ds) => ds,
+        Err(resp) => return resp,
+    };
+    let vis_mode = match resolve_visibility_for_datasources(
+        &caller,
+        parsed.visibility.as_deref(),
+        &datasources,
+    ) {
+        Ok(m) => m,
+        Err(resp) => return resp,
+    };
+    let (content_type, include_context) = negotiate_ngsi_ld(&req_headers, true);
+    let mut matches: Vec<(StoredDatasource, Vec<RegistryAttribute>, StoredRecord)> = Vec::new();
+    for ds in &datasources {
+        let registry = match state.store.get_attributes(&ds.id).await {
+            Ok(r) => r,
+            Err(e) => return internal_error(e),
+        };
+        let recs = match state.store.list_all_records(&ds.id).await {
+            Ok(r) => r,
+            Err(e) => return internal_error(e),
+        };
+        for rec in recs {
+            let et = rec
+                .entity
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !parsed.types.is_empty() && !parsed.types.iter().any(|t| t == et) {
+                continue;
+            }
+            if !parsed.ids.is_empty() && !parsed.ids.iter().any(|id| id == &rec.entity_id) {
+                continue;
+            }
+            if !parsed.id_patterns.is_empty()
+                && !parsed
+                    .id_patterns
+                    .iter()
+                    .any(|re| re.is_match(&rec.entity_id))
+            {
+                continue;
+            }
+            if parsed.q_node.is_some() || parsed.geo_query.is_some() {
+                let eval_view = project_entity_with_options(
+                    &rec,
+                    &ProjectionOptions {
+                        registry: &registry,
+                        context_urls: &[],
+                        mode: vis_mode,
+                        include_context: false,
+                        attrs: None,
+                        key_values: false,
+                        sys_attrs: parsed.sys_attrs,
+                    },
+                );
+                if let Some(q_node) = &parsed.q_node {
+                    if !eval_ngsi_query(&eval_view, q_node) {
+                        continue;
+                    }
+                }
+                if let Some(geo_q) = &parsed.geo_query {
+                    if !eval_geo_query(&eval_view, geo_q) {
+                        continue;
+                    }
+                }
+            }
+            matches.push((ds.clone(), registry.clone(), rec));
+        }
+    }
+    matches.sort_by(|a, b| {
+        a.2.entity_id
+            .cmp(&b.2.entity_id)
+            .then_with(|| a.0.id.cmp(&b.0.id))
+    });
+    let total = matches.len();
+    let payload: Vec<Value> = matches
+        .into_iter()
+        .skip(parsed.offset)
+        .take(parsed.limit)
+        .map(|(ds, registry, rec)| {
+            project_entity_with_options(
+                &rec,
+                &ProjectionOptions {
+                    registry: &registry,
+                    context_urls: &ds.contexts,
+                    mode: vis_mode,
+                    include_context,
+                    attrs: Some(&parsed.attrs),
+                    key_values: parsed.key_values,
+                    sys_attrs: parsed.sys_attrs,
+                },
+            )
+        })
+        .collect();
+    let single_ds = if datasources.len() == 1 {
+        Some(&datasources[0])
+    } else {
+        None
+    };
+    let mut response = Json(Value::Array(payload)).into_response();
+    let headers = response.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(&build_link_header(
+        single_ds.and_then(|d| d.license_url.as_deref()),
+    )) {
+        headers.insert("link", v);
+    }
+    headers.insert(
+        "ngsild-results-count",
+        HeaderValue::from_str(&total.to_string()).unwrap(),
+    );
+    if let Some(ds) = single_ds {
+        if let Ok(v) = HeaderValue::from_str(&ds.license) {
+            headers.insert("x-lds-license", v);
+        }
+        if let Ok(v) = HeaderValue::from_str(&ds.slug) {
+            headers.insert("x-lds-datasource", v);
+        }
+    }
+    headers.insert(
+        "x-lds-context",
+        HeaderValue::from_static(NGSI_LD_CORE_CONTEXT),
+    );
+    headers.insert(
+        "access-control-expose-headers",
+        HeaderValue::from_static(EXPOSE_HEADERS),
+    );
+    headers.insert(
+        "cache-control",
+        HeaderValue::from_static(if vis_mode == "restricted" {
+            "private, no-store"
+        } else {
+            "public, max-age=60"
+        }),
+    );
+    headers.insert("content-type", HeaderValue::from_static(content_type));
+    response
+}
+
+async fn ngsi_list_entities(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    req_headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    handle_ngsi_query_entities(state, caller, req_headers, query, None).await
+}
+
+async fn ngsi_post_query(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    req_headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let parsed_body = if body.is_empty() {
+        Map::new()
+    } else {
+        let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&body) else {
+            return problem_error(
+                StatusCode::BAD_REQUEST,
+                "query payload must be a JSON object",
+                "invalid_body",
+            );
+        };
+        map
+    };
+    handle_ngsi_query_entities(state, caller, req_headers, query, Some(parsed_body)).await
+}
+
+async fn ngsi_get_entity(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    req_headers: HeaderMap,
+    Path(entity_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(entity_id) = clean_id(&entity_id, 512) else {
+        return problem_error(StatusCode::BAD_REQUEST, "invalid entityId", "invalid_entity_id");
+    };
+    let tenant = match extract_tenant_param(&req_headers, &query) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let datasources = match resolve_datasources_for_read(&state, &caller, tenant.as_deref()).await {
+        Ok(ds) => ds,
+        Err(resp) => return resp,
+    };
+    let mut found = Vec::new();
+    for ds in datasources {
+        match state.store.get_record(&ds.id, &entity_id).await {
+            Ok(Some(rec)) => found.push((ds, rec)),
+            Ok(None) => {}
+            Err(e) => return internal_error(e),
+        }
+    }
+    let (ds, record) = match found.len() {
+        0 => {
+            return problem_error(
+                StatusCode::NOT_FOUND,
+                &format!("entity '{entity_id}' not found"),
+                "not_found",
+            )
+        }
+        1 => found.remove(0),
+        _ => {
+            return problem_error(
+                StatusCode::BAD_REQUEST,
+                &format!("entity '{entity_id}' exists in multiple datasources; specify NGSILD-Tenant"),
+                "ambiguous_entity",
+            )
+        }
+    };
+    let vis_mode = match resolve_visibility_for_datasources(
+        &caller,
+        query.get("visibility").map(String::as_str),
+        std::slice::from_ref(&ds),
+    ) {
+        Ok(m) => m,
+        Err(resp) => return resp,
+    };
+    let registry = match state.store.get_attributes(&ds.id).await {
+        Ok(r) => r,
+        Err(e) => return internal_error(e),
+    };
+    let options = parse_csv(query.get("options").map(String::as_str));
+    let format = query.get("format").map(String::as_str).unwrap_or("");
+    let key_values = options.iter().any(|o| o == "keyValues")
+        || format == "keyValues"
+        || format == "simplified";
+    let sys_attrs = options.iter().any(|o| o == "sysAttrs");
+    let attrs = parse_csv(query.get("attrs").map(String::as_str));
+    let (content_type, include_context) = negotiate_ngsi_ld(&req_headers, true);
+    let projected = project_entity_with_options(
+        &record,
+        &ProjectionOptions {
+            registry: &registry,
+            context_urls: &ds.contexts,
+            mode: vis_mode,
+            include_context,
+            attrs: Some(&attrs),
+            key_values,
+            sys_attrs,
+        },
+    );
+    let mut response = Json(projected).into_response();
+    let headers = response.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(&build_link_header(ds.license_url.as_deref())) {
+        headers.insert("link", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&ds.license) {
+        headers.insert("x-lds-license", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&ds.slug) {
+        headers.insert("x-lds-datasource", v);
+    }
+    headers.insert(
+        "x-lds-context",
+        HeaderValue::from_static(NGSI_LD_CORE_CONTEXT),
+    );
+    headers.insert(
+        "access-control-expose-headers",
+        HeaderValue::from_static(EXPOSE_HEADERS),
+    );
+    headers.insert(
+        "cache-control",
+        HeaderValue::from_static(if vis_mode == "restricted" {
+            "private, no-store"
+        } else {
+            "public, max-age=60"
+        }),
+    );
+    headers.insert("content-type", HeaderValue::from_static(content_type));
+    response
+}
+
+fn ingest_principal_from_caller(caller: &Caller) -> Option<IngestPrincipal> {
+    caller.principal.as_ref().map(|p| IngestPrincipal {
+        sub: Some(p.sub.clone()),
+        org: p.org.clone(),
+        account: p.account.clone(),
+    })
+}
+
+async fn ngsi_create_entity(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    req_headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let tenant = match extract_tenant_param(&req_headers, &query) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let Ok(Value::Object(raw)) = serde_json::from_slice::<Value>(&body) else {
+        return problem_error(
+            StatusCode::BAD_REQUEST,
+            "entity must be a JSON object",
+            "invalid_body",
+        );
+    };
+    if body.len() > 256 * 1024 {
+        return problem_error(
+            StatusCode::BAD_REQUEST,
+            "entity exceeds 256KB",
+            "payload_too_large",
+        );
+    }
+    let entity_type = raw
+        .get("type")
+        .or_else(|| raw.get("@type"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let Some(entity_type) = entity_type else {
+        return problem_error(
+            StatusCode::BAD_REQUEST,
+            "entity requires a non-empty type",
+            "invalid_entity_type",
+        );
+    };
+    if !raw.contains_key("id") && !raw.contains_key("@id") && !raw.contains_key("ngsiLdId") {
+        return problem_error(
+            StatusCode::BAD_REQUEST,
+            "entity requires an id",
+            "invalid_entity_id",
+        );
+    }
+    let ds = match resolve_datasource_for_write(
+        &state,
+        &caller,
+        tenant.as_deref(),
+        Some(&entity_type),
+    )
+    .await
+    {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+    let like = DatasourceLike {
+        id: ds.id.clone(),
+        entity_type: ds.entity_type.clone(),
+    };
+    let (entity_id, _, _) = match resolve_identity(&like, &raw, None) {
+        Ok(ident) => ident,
+        Err(msg) => return problem_error(StatusCode::BAD_REQUEST, &msg, "invalid_entity_id"),
+    };
+    match state.store.get_record(&ds.id, &entity_id).await {
+        Ok(Some(_)) => {
+            return problem_error(
+                StatusCode::CONFLICT,
+                &format!("entity '{entity_id}' already exists"),
+                "already_exists",
+            )
+        }
+        Ok(None) => {}
+        Err(e) => return internal_error(e),
+    }
+    let registry = match state.store.get_attributes(&ds.id).await {
+        Ok(r) => r,
+        Err(e) => return internal_error(e),
+    };
+    let principal = ingest_principal_from_caller(&caller);
+    let ingested = match ingest_record(&like, &registry, &raw, principal.as_ref(), None) {
+        Ok(r) => r,
+        Err(msg) => return problem_error(StatusCode::BAD_REQUEST, &msg, "invalid_body"),
+    };
+    let (saved, _) = match state.store.upsert_record(ingested.record).await {
+        Ok(r) => r,
+        Err(e) => return internal_error(e),
+    };
+    let mut resp = StatusCode::CREATED.into_response();
+    if let Ok(loc) = HeaderValue::from_str(&format!(
+        "/ngsi-ld/v1/entities/{}",
+        percent_encode_segment(&saved.entity_id)
+    )) {
+        resp.headers_mut().insert("location", loc);
+    }
+    resp.headers_mut().insert(
+        "access-control-expose-headers",
+        HeaderValue::from_static(EXPOSE_HEADERS),
+    );
+    resp
+}
+
+async fn handle_entity_attrs_write(
+    state: AppState,
+    caller: Caller,
+    req_headers: HeaderMap,
+    entity_id: String,
+    query: HashMap<String, String>,
+    body: Bytes,
+    delete_null: bool,
+) -> Response {
+    let Some(entity_id) = clean_id(&entity_id, 512) else {
+        return problem_error(StatusCode::BAD_REQUEST, "invalid entityId", "invalid_entity_id");
+    };
+    let tenant = match extract_tenant_param(&req_headers, &query) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let Ok(Value::Object(patch)) = serde_json::from_slice::<Value>(&body) else {
+        return problem_error(
+            StatusCode::BAD_REQUEST,
+            "attributes payload must be a JSON object",
+            "invalid_body",
+        );
+    };
+    let (ds, existing) =
+        match resolve_entity_for_write(&state, &caller, tenant.as_deref(), &entity_id).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+    let registry = match state.store.get_attributes(&ds.id).await {
+        Ok(r) => r,
+        Err(e) => return internal_error(e),
+    };
+    let no_overwrite =
+        !delete_null && parse_csv(query.get("options").map(String::as_str)).iter().any(|o| o == "noOverwrite");
+    let principal = ingest_principal_from_caller(&caller);
+    let merged = merge_entity_attributes(
+        &existing,
+        &registry,
+        &patch,
+        principal.as_ref(),
+        no_overwrite,
+        delete_null,
+    );
+    if let Err(e) = state.store.upsert_record(merged.record).await {
+        return internal_error(e);
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn ngsi_append_entity_attrs(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    req_headers: HeaderMap,
+    Path(entity_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    handle_entity_attrs_write(state, caller, req_headers, entity_id, query, body, false).await
+}
+
+async fn ngsi_patch_entity_attrs(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    req_headers: HeaderMap,
+    Path(entity_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    handle_entity_attrs_write(state, caller, req_headers, entity_id, query, body, true).await
+}
+
+async fn ngsi_delete_entity(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    req_headers: HeaderMap,
+    Path(entity_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(entity_id) = clean_id(&entity_id, 512) else {
+        return problem_error(StatusCode::BAD_REQUEST, "invalid entityId", "invalid_entity_id");
+    };
+    let tenant = match extract_tenant_param(&req_headers, &query) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let (ds, _) =
+        match resolve_entity_for_write(&state, &caller, tenant.as_deref(), &entity_id).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+    if let Err(e) = state.store.delete_record(&ds.id, &entity_id).await {
+        return internal_error(e);
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn ngsi_delete_entity_attr(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    req_headers: HeaderMap,
+    Path((entity_id, attr_name)): Path<(String, String)>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(entity_id) = clean_id(&entity_id, 512) else {
+        return problem_error(StatusCode::BAD_REQUEST, "invalid entityId", "invalid_id");
+    };
+    let Some(attr_name) = clean_id(&attr_name, 128) else {
+        return problem_error(StatusCode::BAD_REQUEST, "invalid attrName", "invalid_id");
+    };
+    if is_reserved_attribute_name(&attr_name) {
+        return problem_error(
+            StatusCode::BAD_REQUEST,
+            &format!("cannot delete reserved attribute '{attr_name}'"),
+            "reserved_attribute",
+        );
+    }
+    let tenant = match extract_tenant_param(&req_headers, &query) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let (ds, existing) =
+        match resolve_entity_for_write(&state, &caller, tenant.as_deref(), &entity_id).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+    let mut attrs = existing.attributes.as_object().cloned().unwrap_or_default();
+    if attrs.remove(&attr_name).is_none() {
+        return problem_error(
+            StatusCode::NOT_FOUND,
+            &format!("attribute '{attr_name}' not found on entity '{entity_id}'"),
+            "not_found",
+        );
+    }
+    let next_version = existing.version + 1;
+    let mut core = existing.core.as_object().cloned().unwrap_or_default();
+    core.insert("version".into(), json!(next_version));
+    core.insert(
+        "updatedAt".into(),
+        Value::String(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)),
+    );
+    if let Some(sub) = caller.principal.as_ref().map(|p| p.sub.clone()) {
+        core.insert("ingestedBy".into(), Value::String(sub));
+    }
+    let updated = StoredRecord {
+        datasource_id: ds.id,
+        entity_id,
+        source_record_id: existing.source_record_id,
+        version: next_version,
+        core: Value::Object(core),
+        entity: existing.entity,
+        attributes: Value::Object(attrs),
+    };
+    if let Err(e) = state.store.upsert_record(updated).await {
+        return internal_error(e);
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn ngsi_batch_upsert(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    req_headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    if caller.kind == CallerKind::Anon {
+        return problem_error(
+            StatusCode::UNAUTHORIZED,
+            "anonymous callers may only read public exports",
+            "auth_required",
+        );
+    }
+    let tenant = match extract_tenant_param(&req_headers, &query) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(&body) else {
+        return problem_error(
+            StatusCode::BAD_REQUEST,
+            "body must be a non-empty array of 1..1000 entities",
+            "invalid_records",
+        );
+    };
+    if items.is_empty() || items.len() > 1000 {
+        return problem_error(
+            StatusCode::BAD_REQUEST,
+            "body must be a non-empty array of 1..1000 entities",
+            "invalid_records",
+        );
+    }
+    let replace_mode = parse_csv(query.get("options").map(String::as_str))
+        .iter()
+        .any(|o| o == "replace");
+    let principal = ingest_principal_from_caller(&caller);
+    let mut created_ids = Vec::new();
+    let mut updated_ids = Vec::new();
+    let mut errors = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        let Some(raw) = item.as_object() else {
+            errors.push(json!({
+                "entityId": format!("items[{idx}]"),
+                "error": { "type": "https://uri.etsi.org/ngsi-ld/errors/BadRequestData", "title": "Bad Request Data", "detail": "entity must be a JSON object" }
+            }));
+            continue;
+        };
+        let entity_type = raw
+            .get("type")
+            .or_else(|| raw.get("@type"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let ds = match resolve_datasource_for_write(&state, &caller, tenant.as_deref(), entity_type).await {
+            Ok(d) => d,
+            Err(_) => {
+                let eid = raw.get("id").and_then(Value::as_str).unwrap_or("unknown");
+                errors.push(json!({
+                    "entityId": eid,
+                    "error": { "type": "https://uri.etsi.org/ngsi-ld/errors/BadRequestData", "title": "Bad Request Data", "detail": "unable to resolve target datasource" }
+                }));
+                continue;
+            }
+        };
+        let like = DatasourceLike {
+            id: ds.id.clone(),
+            entity_type: ds.entity_type.clone(),
+        };
+        let (entity_id, _, _) = match resolve_identity(&like, raw, None) {
+            Ok(ident) => ident,
+            Err(msg) => {
+                errors.push(json!({
+                    "entityId": raw.get("id").and_then(Value::as_str).unwrap_or("unknown"),
+                    "error": { "type": "https://uri.etsi.org/ngsi-ld/errors/BadRequestData", "title": "Bad Request Data", "detail": msg }
+                }));
+                continue;
+            }
+        };
+        let registry = match state.store.get_attributes(&ds.id).await {
+            Ok(r) => r,
+            Err(e) => return internal_error(e),
+        };
+        let existing = match state.store.get_record(&ds.id, &entity_id).await {
+            Ok(r) => r,
+            Err(e) => return internal_error(e),
+        };
+        let next_rec = if let Some(prev) = existing.as_ref().filter(|_| !replace_mode) {
+            merge_entity_attributes(prev, &registry, raw, principal.as_ref(), false, false).record
+        } else {
+            match ingest_record(&like, &registry, raw, principal.as_ref(), existing.as_ref()) {
+                Ok(res) => res.record,
+                Err(msg) => {
+                    errors.push(json!({
+                        "entityId": entity_id,
+                        "error": { "type": "https://uri.etsi.org/ngsi-ld/errors/BadRequestData", "title": "Bad Request Data", "detail": msg }
+                    }));
+                    continue;
+                }
+            }
+        };
+        match state.store.upsert_record(next_rec).await {
+            Ok((saved, created)) => {
+                if created {
+                    created_ids.push(saved.entity_id);
+                } else {
+                    updated_ids.push(saved.entity_id);
+                }
+            }
+            Err(e) => {
+                errors.push(json!({
+                    "entityId": entity_id,
+                    "error": { "type": "https://uri.etsi.org/ngsi-ld/errors/InternalError", "title": "Internal Error", "detail": e.message }
+                }));
+            }
+        }
+    }
+    if errors.is_empty() && updated_ids.is_empty() {
+        return (StatusCode::CREATED, Json(json!(created_ids))).into_response();
+    }
+    if errors.is_empty() && created_ids.is_empty() {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    let mut success = created_ids;
+    success.extend(updated_ids);
+    (
+        StatusCode::MULTI_STATUS,
+        Json(json!({ "success": success, "errors": errors })),
+    )
+        .into_response()
+}
+
+async fn ngsi_batch_create(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    req_headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    if caller.kind == CallerKind::Anon {
+        return problem_error(
+            StatusCode::UNAUTHORIZED,
+            "anonymous callers may only read public exports",
+            "auth_required",
+        );
+    }
+    let tenant = match extract_tenant_param(&req_headers, &query) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(&body) else {
+        return problem_error(
+            StatusCode::BAD_REQUEST,
+            "body must be a non-empty array of 1..1000 entities",
+            "invalid_records",
+        );
+    };
+    if items.is_empty() || items.len() > 1000 {
+        return problem_error(
+            StatusCode::BAD_REQUEST,
+            "body must be a non-empty array of 1..1000 entities",
+            "invalid_records",
+        );
+    }
+    let principal = ingest_principal_from_caller(&caller);
+    let mut created_ids = Vec::new();
+    let mut errors = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        let Some(raw) = item.as_object() else {
+            errors.push(json!({
+                "entityId": format!("items[{idx}]"),
+                "error": { "type": "https://uri.etsi.org/ngsi-ld/errors/BadRequestData", "title": "Bad Request Data", "detail": "entity must be a JSON object" }
+            }));
+            continue;
+        };
+        let entity_type = raw
+            .get("type")
+            .or_else(|| raw.get("@type"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let ds = match resolve_datasource_for_write(&state, &caller, tenant.as_deref(), entity_type).await {
+            Ok(d) => d,
+            Err(_) => {
+                errors.push(json!({
+                    "entityId": raw.get("id").and_then(Value::as_str).unwrap_or("unknown"),
+                    "error": { "type": "https://uri.etsi.org/ngsi-ld/errors/BadRequestData", "title": "Bad Request Data", "detail": "unable to resolve target datasource" }
+                }));
+                continue;
+            }
+        };
+        let like = DatasourceLike {
+            id: ds.id.clone(),
+            entity_type: ds.entity_type.clone(),
+        };
+        let (entity_id, _, _) = match resolve_identity(&like, raw, None) {
+            Ok(ident) => ident,
+            Err(msg) => {
+                errors.push(json!({
+                    "entityId": raw.get("id").and_then(Value::as_str).unwrap_or("unknown"),
+                    "error": { "type": "https://uri.etsi.org/ngsi-ld/errors/BadRequestData", "title": "Bad Request Data", "detail": msg }
+                }));
+                continue;
+            }
+        };
+        if state
+            .store
+            .get_record(&ds.id, &entity_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            errors.push(json!({
+                "entityId": entity_id,
+                "error": { "type": "https://uri.etsi.org/ngsi-ld/errors/AlreadyExists", "title": "Already Exists", "detail": format!("entity '{entity_id}' already exists") }
+            }));
+            continue;
+        }
+        let registry = match state.store.get_attributes(&ds.id).await {
+            Ok(r) => r,
+            Err(e) => return internal_error(e),
+        };
+        let ingested = match ingest_record(&like, &registry, raw, principal.as_ref(), None) {
+            Ok(r) => r,
+            Err(msg) => {
+                errors.push(json!({
+                    "entityId": entity_id,
+                    "error": { "type": "https://uri.etsi.org/ngsi-ld/errors/BadRequestData", "title": "Bad Request Data", "detail": msg }
+                }));
+                continue;
+            }
+        };
+        match state.store.upsert_record(ingested.record).await {
+            Ok((saved, _)) => created_ids.push(saved.entity_id),
+            Err(e) => errors.push(json!({
+                "entityId": entity_id,
+                "error": { "type": "https://uri.etsi.org/ngsi-ld/errors/InternalError", "title": "Internal Error", "detail": e.message }
+            })),
+        }
+    }
+    if errors.is_empty() {
+        (StatusCode::CREATED, Json(json!(created_ids))).into_response()
+    } else {
+        (
+            StatusCode::MULTI_STATUS,
+            Json(json!({ "success": created_ids, "errors": errors })),
+        )
+            .into_response()
+    }
+}
+
+async fn ngsi_batch_update(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    req_headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    if caller.kind == CallerKind::Anon {
+        return problem_error(
+            StatusCode::UNAUTHORIZED,
+            "anonymous callers may only read public exports",
+            "auth_required",
+        );
+    }
+    let tenant = match extract_tenant_param(&req_headers, &query) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(&body) else {
+        return problem_error(
+            StatusCode::BAD_REQUEST,
+            "body must be a non-empty array of 1..1000 entities",
+            "invalid_records",
+        );
+    };
+    if items.is_empty() || items.len() > 1000 {
+        return problem_error(
+            StatusCode::BAD_REQUEST,
+            "body must be a non-empty array of 1..1000 entities",
+            "invalid_records",
+        );
+    }
+    let no_overwrite = parse_csv(query.get("options").map(String::as_str))
+        .iter()
+        .any(|o| o == "noOverwrite");
+    let principal = ingest_principal_from_caller(&caller);
+    let mut updated_ids = Vec::new();
+    let mut errors = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        let Some(raw) = item.as_object() else {
+            errors.push(json!({
+                "entityId": format!("items[{idx}]"),
+                "error": { "type": "https://uri.etsi.org/ngsi-ld/errors/BadRequestData", "title": "Bad Request Data", "detail": "entity must be a JSON object with string id" }
+            }));
+            continue;
+        };
+        let Some(eid) = raw.get("id").and_then(Value::as_str) else {
+            errors.push(json!({
+                "entityId": format!("items[{idx}]"),
+                "error": { "type": "https://uri.etsi.org/ngsi-ld/errors/BadRequestData", "title": "Bad Request Data", "detail": "entity must have string id" }
+            }));
+            continue;
+        };
+        let (ds, existing) = match resolve_entity_for_write(&state, &caller, tenant.as_deref(), eid).await {
+            Ok(v) => v,
+            Err(_) => {
+                errors.push(json!({
+                    "entityId": eid,
+                    "error": { "type": "https://uri.etsi.org/ngsi-ld/errors/ResourceNotFound", "title": "Resource Not Found", "detail": format!("entity '{eid}' not found") }
+                }));
+                continue;
+            }
+        };
+        let registry = match state.store.get_attributes(&ds.id).await {
+            Ok(r) => r,
+            Err(e) => return internal_error(e),
+        };
+        let merged = merge_entity_attributes(&existing, &registry, raw, principal.as_ref(), no_overwrite, false);
+        match state.store.upsert_record(merged.record).await {
+            Ok(_) => updated_ids.push(existing.entity_id),
+            Err(e) => errors.push(json!({
+                "entityId": eid,
+                "error": { "type": "https://uri.etsi.org/ngsi-ld/errors/InternalError", "title": "Internal Error", "detail": e.message }
+            })),
+        }
+    }
+    if errors.is_empty() {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        (
+            StatusCode::MULTI_STATUS,
+            Json(json!({ "success": updated_ids, "errors": errors })),
+        )
+            .into_response()
+    }
+}
+
+async fn ngsi_batch_delete(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    req_headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    if caller.kind == CallerKind::Anon {
+        return problem_error(
+            StatusCode::UNAUTHORIZED,
+            "anonymous callers may only read public exports",
+            "auth_required",
+        );
+    }
+    let tenant = match extract_tenant_param(&req_headers, &query) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(&body) else {
+        return problem_error(
+            StatusCode::BAD_REQUEST,
+            "body must be a non-empty array of 1..1000 entity IDs",
+            "invalid_records",
+        );
+    };
+    if items.is_empty() || items.len() > 1000 {
+        return problem_error(
+            StatusCode::BAD_REQUEST,
+            "body must be a non-empty array of 1..1000 entity IDs",
+            "invalid_records",
+        );
+    }
+    let mut deleted_ids = Vec::new();
+    let mut errors = Vec::new();
+    for item in items {
+        let Some(eid) = item.as_str().and_then(|s| clean_id(s, 512)) else {
+            errors.push(json!({
+                "entityId": item.to_string(),
+                "error": { "type": "https://uri.etsi.org/ngsi-ld/errors/BadRequestData", "title": "Bad Request Data", "detail": "entityId must be a valid string" }
+            }));
+            continue;
+        };
+        let (ds, _) = match resolve_entity_for_write(&state, &caller, tenant.as_deref(), &eid).await {
+            Ok(v) => v,
+            Err(_) => {
+                errors.push(json!({
+                    "entityId": eid,
+                    "error": { "type": "https://uri.etsi.org/ngsi-ld/errors/ResourceNotFound", "title": "Resource Not Found", "detail": format!("entity '{eid}' not found") }
+                }));
+                continue;
+            }
+        };
+        if let Err(e) = state.store.delete_record(&ds.id, &eid).await {
+            errors.push(json!({
+                "entityId": eid,
+                "error": { "type": "https://uri.etsi.org/ngsi-ld/errors/InternalError", "title": "Internal Error", "detail": e.message }
+            }));
+            continue;
+        }
+        deleted_ids.push(eid);
+    }
+    if errors.is_empty() {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        (
+            StatusCode::MULTI_STATUS,
+            Json(json!({ "success": deleted_ids, "errors": errors })),
+        )
+            .into_response()
+    }
+}
+
+struct AttrDiscoveryInfo {
+    attribute_types: BTreeSet<String>,
+    type_names: BTreeSet<String>,
+    count: usize,
+}
+
+struct DiscoverySummary {
+    type_counts: BTreeMap<String, usize>,
+    type_attr_names: BTreeMap<String, BTreeSet<String>>,
+    attr_info: BTreeMap<String, AttrDiscoveryInfo>,
+}
+
+async fn collect_discovery(
+    state: &AppState,
+    caller: &Caller,
+    tenant: Option<&str>,
+    raw_vis: Option<&str>,
+) -> Result<DiscoverySummary, Response> {
+    let datasources = resolve_datasources_for_read(state, caller, tenant).await?;
+    let vis_mode = resolve_visibility_for_datasources(caller, raw_vis, &datasources)?;
+    let restricted = vis_mode == "restricted";
+    let mut type_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut type_attr_names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut attr_info: BTreeMap<String, AttrDiscoveryInfo> = BTreeMap::new();
+    for ds in datasources {
+        let registry = state
+            .store
+            .get_attributes(&ds.id)
+            .await
+            .map_err(internal_error)?;
+        let allowed_attrs: Vec<RegistryAttribute> = registry
+            .into_iter()
+            .filter(|a| {
+                if restricted {
+                    matches!(a.visibility.as_str(), "public" | "restricted")
+                } else {
+                    a.visibility == "public"
+                }
+            })
+            .collect();
+        let recs = state
+            .store
+            .list_all_records(&ds.id)
+            .await
+            .map_err(internal_error)?;
+        if recs.is_empty() {
+            type_counts.entry(ds.entity_type.clone()).or_insert(0);
+            let set = type_attr_names.entry(ds.entity_type.clone()).or_default();
+            for a in &allowed_attrs {
+                set.insert(a.name.clone());
+                let entry = attr_info.entry(a.name.clone()).or_insert_with(|| AttrDiscoveryInfo {
+                    attribute_types: BTreeSet::new(),
+                    type_names: BTreeSet::new(),
+                    count: 0,
+                });
+                entry.attribute_types.insert(a.ngsi_ld_type.clone());
+                entry.type_names.insert(ds.entity_type.clone());
+            }
+            continue;
+        }
+        for rec in recs {
+            let et = rec
+                .entity
+                .get("type")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&ds.entity_type)
+                .to_string();
+            *type_counts.entry(et.clone()).or_insert(0) += 1;
+            let set = type_attr_names.entry(et.clone()).or_default();
+            if let Some(map) = rec.attributes.as_object() {
+                for a in &allowed_attrs {
+                    if map.contains_key(&a.name) {
+                        set.insert(a.name.clone());
+                        let entry =
+                            attr_info
+                                .entry(a.name.clone())
+                                .or_insert_with(|| AttrDiscoveryInfo {
+                                    attribute_types: BTreeSet::new(),
+                                    type_names: BTreeSet::new(),
+                                    count: 0,
+                                });
+                        entry.attribute_types.insert(a.ngsi_ld_type.clone());
+                        entry.type_names.insert(et.clone());
+                        entry.count += 1;
+                    }
+                }
+            }
+        }
+    }
+    Ok(DiscoverySummary {
+        type_counts,
+        type_attr_names,
+        attr_info,
+    })
+}
+
+fn ngsi_json_response(body: Value, content_type: &'static str) -> Response {
+    let mut resp = Json(body).into_response();
+    let headers = resp.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(&build_link_header(None)) {
+        headers.insert("link", v);
+    }
+    headers.insert(
+        "access-control-expose-headers",
+        HeaderValue::from_static(EXPOSE_HEADERS),
+    );
+    headers.insert("content-type", HeaderValue::from_static(content_type));
+    resp
+}
+
+async fn ngsi_list_types(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    req_headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let tenant = match extract_tenant_param(&req_headers, &query) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let summary = match collect_discovery(
+        &state,
+        &caller,
+        tenant.as_deref(),
+        query.get("visibility").map(String::as_str),
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let (content_type, include_context) = negotiate_ngsi_ld(&req_headers, true);
+    let details = query.get("details").map(String::as_str) == Some("true");
+    if details {
+        let list: Vec<Value> = summary
+            .type_counts
+            .keys()
+            .map(|t| {
+                let attrs: Vec<String> = summary
+                    .type_attr_names
+                    .get(t)
+                    .map(|s| s.iter().cloned().collect())
+                    .unwrap_or_default();
+                let mut obj = Map::new();
+                obj.insert("id".into(), Value::String(t.clone()));
+                obj.insert("type".into(), Value::String("EntityType".into()));
+                obj.insert("typeName".into(), Value::String(t.clone()));
+                obj.insert("attributeNames".into(), json!(attrs));
+                if include_context {
+                    obj.insert("@context".into(), json!([NGSI_LD_CORE_CONTEXT]));
+                }
+                Value::Object(obj)
+            })
+            .collect();
+        return ngsi_json_response(Value::Array(list), content_type);
+    }
+    let type_list: Vec<String> = summary.type_counts.keys().cloned().collect();
+    let mut obj = Map::new();
+    obj.insert(
+        "id".into(),
+        Value::String("urn:ngsi-ld:EntityTypeList:default".into()),
+    );
+    obj.insert("type".into(), Value::String("EntityTypeList".into()));
+    obj.insert("typeList".into(), json!(type_list));
+    if include_context {
+        obj.insert("@context".into(), json!([NGSI_LD_CORE_CONTEXT]));
+    }
+    ngsi_json_response(Value::Object(obj), content_type)
+}
+
+async fn ngsi_get_type(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    req_headers: HeaderMap,
+    Path(type_name): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(type_name) = clean_id(&type_name, 128) else {
+        return problem_error(StatusCode::BAD_REQUEST, "invalid type", "invalid_entity_type");
+    };
+    let tenant = match extract_tenant_param(&req_headers, &query) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let summary = match collect_discovery(
+        &state,
+        &caller,
+        tenant.as_deref(),
+        query.get("visibility").map(String::as_str),
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let Some(&count) = summary.type_counts.get(&type_name) else {
+        return problem_error(
+            StatusCode::NOT_FOUND,
+            &format!("entity type '{type_name}' not found"),
+            "not_found",
+        );
+    };
+    let (content_type, include_context) = negotiate_ngsi_ld(&req_headers, true);
+    let attr_details: Vec<Value> = summary
+        .type_attr_names
+        .get(&type_name)
+        .map(|names| {
+            names
+                .iter()
+                .map(|name| {
+                    let types: Vec<String> = summary
+                        .attr_info
+                        .get(name)
+                        .map(|i| i.attribute_types.iter().cloned().collect())
+                        .unwrap_or_else(|| vec!["Property".into()]);
+                    json!({
+                        "id": name,
+                        "type": "Attribute",
+                        "attributeName": name,
+                        "attributeTypes": types,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut obj = Map::new();
+    obj.insert("id".into(), Value::String(type_name.clone()));
+    obj.insert("type".into(), Value::String("EntityTypeInfo".into()));
+    obj.insert("typeName".into(), Value::String(type_name));
+    obj.insert("entityCount".into(), json!(count));
+    obj.insert("attributeDetails".into(), Value::Array(attr_details));
+    if include_context {
+        obj.insert("@context".into(), json!([NGSI_LD_CORE_CONTEXT]));
+    }
+    ngsi_json_response(Value::Object(obj), content_type)
+}
+
+async fn ngsi_list_attributes(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    req_headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let tenant = match extract_tenant_param(&req_headers, &query) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let summary = match collect_discovery(
+        &state,
+        &caller,
+        tenant.as_deref(),
+        query.get("visibility").map(String::as_str),
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let (content_type, include_context) = negotiate_ngsi_ld(&req_headers, true);
+    let details = query.get("details").map(String::as_str) == Some("true");
+    if details {
+        let list: Vec<Value> = summary
+            .attr_info
+            .iter()
+            .map(|(name, info)| {
+                let mut obj = Map::new();
+                obj.insert("id".into(), Value::String(name.clone()));
+                obj.insert("type".into(), Value::String("Attribute".into()));
+                obj.insert("attributeName".into(), Value::String(name.clone()));
+                obj.insert(
+                    "attributeTypes".into(),
+                    json!(info.attribute_types.iter().cloned().collect::<Vec<_>>()),
+                );
+                obj.insert(
+                    "typeNames".into(),
+                    json!(info.type_names.iter().cloned().collect::<Vec<_>>()),
+                );
+                if include_context {
+                    obj.insert("@context".into(), json!([NGSI_LD_CORE_CONTEXT]));
+                }
+                Value::Object(obj)
+            })
+            .collect();
+        return ngsi_json_response(Value::Array(list), content_type);
+    }
+    let names: Vec<String> = summary.attr_info.keys().cloned().collect();
+    let mut obj = Map::new();
+    obj.insert(
+        "id".into(),
+        Value::String("urn:ngsi-ld:AttributeList:default".into()),
+    );
+    obj.insert("type".into(), Value::String("AttributeList".into()));
+    obj.insert("attributeList".into(), json!(names));
+    if include_context {
+        obj.insert("@context".into(), json!([NGSI_LD_CORE_CONTEXT]));
+    }
+    ngsi_json_response(Value::Object(obj), content_type)
+}
+
+async fn ngsi_get_attribute(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    req_headers: HeaderMap,
+    Path(attr_name): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(attr_name) = clean_id(&attr_name, 128) else {
+        return problem_error(
+            StatusCode::BAD_REQUEST,
+            "invalid attribute name",
+            "invalid_attribute_name",
+        );
+    };
+    let tenant = match extract_tenant_param(&req_headers, &query) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let summary = match collect_discovery(
+        &state,
+        &caller,
+        tenant.as_deref(),
+        query.get("visibility").map(String::as_str),
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let Some(info) = summary.attr_info.get(&attr_name) else {
+        return problem_error(
+            StatusCode::NOT_FOUND,
+            &format!("attribute '{attr_name}' not found"),
+            "not_found",
+        );
+    };
+    let (content_type, include_context) = negotiate_ngsi_ld(&req_headers, true);
+    let mut obj = Map::new();
+    obj.insert("id".into(), Value::String(attr_name.clone()));
+    obj.insert("type".into(), Value::String("Attribute".into()));
+    obj.insert("attributeName".into(), Value::String(attr_name));
+    obj.insert("attributeCount".into(), json!(info.count));
+    obj.insert(
+        "attributeTypes".into(),
+        json!(info.attribute_types.iter().cloned().collect::<Vec<_>>()),
+    );
+    obj.insert(
+        "typeNames".into(),
+        json!(info.type_names.iter().cloned().collect::<Vec<_>>()),
+    );
+    if include_context {
+        obj.insert("@context".into(), json!([NGSI_LD_CORE_CONTEXT]));
+    }
+    ngsi_json_response(Value::Object(obj), content_type)
 }
 
 fn build_app(state: AppState) -> Router {
@@ -1619,6 +3549,32 @@ fn build_app(state: AppState) -> Router {
             get(export_entities),
         )
         .route("/v1/lds/datasources/{id}/stats", get(datasource_stats))
+        // ETSI NGSI-LD v1 API façade
+        .route(
+            "/ngsi-ld/v1/entities",
+            get(ngsi_list_entities).post(ngsi_create_entity),
+        )
+        .route(
+            "/ngsi-ld/v1/entities/{entityId}",
+            get(ngsi_get_entity).delete(ngsi_delete_entity),
+        )
+        .route(
+            "/ngsi-ld/v1/entities/{entityId}/attrs",
+            post(ngsi_append_entity_attrs).patch(ngsi_patch_entity_attrs),
+        )
+        .route(
+            "/ngsi-ld/v1/entities/{entityId}/attrs/{attrName}",
+            delete(ngsi_delete_entity_attr),
+        )
+        .route("/ngsi-ld/v1/entityOperations/upsert", post(ngsi_batch_upsert))
+        .route("/ngsi-ld/v1/entityOperations/create", post(ngsi_batch_create))
+        .route("/ngsi-ld/v1/entityOperations/update", post(ngsi_batch_update))
+        .route("/ngsi-ld/v1/entityOperations/delete", post(ngsi_batch_delete))
+        .route("/ngsi-ld/v1/entityOperations/query", post(ngsi_post_query))
+        .route("/ngsi-ld/v1/types", get(ngsi_list_types))
+        .route("/ngsi-ld/v1/types/{type}", get(ngsi_get_type))
+        .route("/ngsi-ld/v1/attributes", get(ngsi_list_attributes))
+        .route("/ngsi-ld/v1/attributes/{attrName}", get(ngsi_get_attribute))
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(state.clone(), guard))
         .layer(middleware::from_fn(audit_middleware))
@@ -1959,5 +3915,135 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["error"], "invalid_limit");
+    }
+
+    #[tokio::test]
+    async fn ngsi_ld_v1_facade_crud_query_and_context_compatibility() {
+        let app = build_app(state().await);
+        let (id, ds_body) = create(app.clone()).await;
+        let slug = ds_body["slug"].as_str().unwrap().to_string();
+        send(
+            app.clone(),
+            "PUT",
+            &format!("/v1/lds/datasources/{id}/attributes"),
+            Some(json!({
+                "attributes": [
+                    {"name": "name", "ngsiLdType": "Property", "visibility": "public"},
+                    {"name": "score", "ngsiLdType": "Property", "visibility": "public"},
+                    {"name": "location", "ngsiLdType": "GeoProperty", "visibility": "public"},
+                    {"name": "secret", "ngsiLdType": "Property", "visibility": "internal"}
+                ]
+            })),
+            "org-a",
+        )
+        .await;
+
+        // Create via POST /ngsi-ld/v1/entities with NGSILD-Tenant slug
+        let create_req = HttpRequest::builder()
+            .method("POST")
+            .uri("/ngsi-ld/v1/entities")
+            .header("content-type", "application/ld+json")
+            .header("ngsild-tenant", &slug)
+            .header("x-synapseone-user", "user-1")
+            .header("x-synapseone-org", "org-a")
+            .body(Body::from(
+                serde_json::to_vec(&json!({
+                    "id": "urn:ngsi-ld:Organization:acme-1",
+                    "type": "Organization",
+                    "name": {"type": "Property", "value": "ACME"},
+                    "score": {"type": "Property", "value": 95},
+                    "location": {"type": "GeoProperty", "value": {"type": "Point", "coordinates": [105.83, 21.03]}},
+                    "secret": {"type": "Property", "value": "classified"}
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(create_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(
+            resp.headers()["location"],
+            "/ngsi-ld/v1/entities/urn%3Angsi-ld%3AOrganization%3Aacme-1"
+        );
+
+        // Read via /ngsi-ld/v1/entities with q + geo + keyValues
+        let (status, headers, list) = send(
+            app.clone(),
+            "GET",
+            "/ngsi-ld/v1/entities?type=Organization&q=score%3E%3D90&georel=near;maxDistance==5000&geometry=Point&coordinates=%5B105.83,21.03%5D&options=keyValues",
+            None,
+            "org-a",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["ngsild-results-count"], "1");
+        assert!(headers["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("application/ld+json"));
+        assert_eq!(list[0]["id"], "urn:ngsi-ld:Organization:acme-1");
+        assert_eq!(list[0]["name"], "ACME");
+        assert!(list[0].get("secret").is_none());
+        let ctx = list[0]["@context"].as_array().unwrap();
+        assert_eq!(ctx[0], NGSI_LD_CORE_CONTEXT);
+        assert!(!ctx.iter().any(|c| c.as_str().unwrap_or("").contains("creativecommons.org")));
+
+        // Accept: application/json omits inline @context and supplies it via Link header
+        let json_req = HttpRequest::builder()
+            .method("GET")
+            .uri("/ngsi-ld/v1/entities/urn%3Angsi-ld%3AOrganization%3Aacme-1")
+            .header("accept", "application/json")
+            .header("x-synapseone-anon", "1")
+            .body(Body::empty())
+            .unwrap();
+        let json_resp = app.clone().oneshot(json_req).await.unwrap();
+        assert_eq!(json_resp.status(), StatusCode::OK);
+        assert!(json_resp.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("application/json"));
+        assert!(json_resp.headers()["link"]
+            .to_str()
+            .unwrap()
+            .contains("http://www.w3.org/ns/json-ld#context"));
+        let bytes = axum::body::to_bytes(json_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let entity: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(entity.get("@context").is_none());
+
+        // Anonymous write is blocked with 401 RFC 7807 problem+json
+        let anon_write = HttpRequest::builder()
+            .method("POST")
+            .uri("/ngsi-ld/v1/entities")
+            .header("content-type", "application/ld+json")
+            .header("x-synapseone-anon", "1")
+            .body(Body::from(b"{\"id\":\"urn:ngsi-ld:Organization:x\",\"type\":\"Organization\"}".to_vec()))
+            .unwrap();
+        let anon_resp = app.clone().oneshot(anon_write).await.unwrap();
+        assert_eq!(anon_resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(anon_resp.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("application/problem+json"));
+
+        // Types & Attributes discovery
+        let (status, _, types) = send(app.clone(), "GET", "/ngsi-ld/v1/types", None, "org-a").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(types["type"], "EntityTypeList");
+        assert!(types["typeList"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("Organization")));
+
+        // Delete entity
+        let (status, _, _) = send(
+            app.clone(),
+            "DELETE",
+            "/ngsi-ld/v1/entities/urn%3Angsi-ld%3AOrganization%3Aacme-1",
+            None,
+            "org-a",
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
     }
 }

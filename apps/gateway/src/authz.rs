@@ -324,7 +324,6 @@ impl AuthzService {
     ) -> AuthzOutcome {
         if self.mode == AuthzMode::Off
             || route.service.is_none()
-            || route.auth == crate::routes::AuthMode::None
             || principal.is_none()
             || method.eq_ignore_ascii_case("OPTIONS")
         {

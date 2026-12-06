@@ -106,7 +106,7 @@ picks one license per datasource at create/update time.
 The license surfaces on every export in three places:
 
 - `Link: <license-url>; rel="license"` response header,
-- the license URL inside the export `@context`, and
+- a JSON-LD core context `Link` header (`rel="http://www.w3.org/ns/json-ld#context"`), leaving `@context` containing only valid JSON-LD context documents (no HTML license pages inside `@context`), and
 - the license id in the `X-LDS-License` response header.
 
 ## API
@@ -188,8 +188,7 @@ attribute objects then carry the NGSI-LD `type` member. Reserved or malformed na
 
 ```json
 {
-  "@context": ["https://uri.etsi.org/ngsi-ld/v1/ngsi-ld-core-context-v1.9.jsonld",
-               "https://creativecommons.org/licenses/by/4.0/"],
+  "@context": ["https://uri.etsi.org/ngsi-ld/v1/ngsi-ld-core-context-v1.9.jsonld"],
   "id": "urn:ngsi-ld:AirQualityObserved:station-42",
   "type": "AirQualityObserved",
   "pm25": { "type": "Property", "value": 13.1, "unitCode": "GQ" },
@@ -197,9 +196,17 @@ attribute objects then carry the NGSI-LD `type` member. Reserved or malformed na
 }
 ```
 
-with `Link: <https://creativecommons.org/licenses/by/4.0/>; rel="license"` and
-`X-LDS-License: CC-BY-4.0` on the response. `internal` attributes and everything
+with `Link: <https://creativecommons.org/licenses/by/4.0/>; rel="license"`,
+`Link: <https://uri.etsi.org/ngsi-ld/v1/ngsi-ld-core-context-v1.9.jsonld>; rel="http://www.w3.org/ns/json-ld#context"; type="application/ld+json"`,
+and `X-LDS-License: CC-BY-4.0` on the response. `internal` attributes and everything
 outside `entity` + registered `attributes` are absent **by construction**.
+
+In addition to `/v1/lds/datasources/:id/entities`, the standard ETSI NGSI-LD v1 façade
+is exposed at `/ngsi-ld/v1/entities`, `/ngsi-ld/v1/entities/:entityId`,
+`/ngsi-ld/v1/entities/:entityId/attrs`, `/ngsi-ld/v1/entityOperations/*`
+(`upsert`, `create`, `update`, `delete`, `query`), `/ngsi-ld/v1/types`, and
+`/ngsi-ld/v1/attributes`, using `NGSILD-Tenant: <datasource-id-or-slug>` for
+datasource scoping.
 
 - `GET /v1/lds/datasources/:id/entities/:entityId` — one entity (URN, URL-encoded),
   same projection; not found or not visible to the caller → `404`.
@@ -243,7 +250,8 @@ received Webhook item is published to a datasource with no extra nodes.
 - [ ] Serializer regression proof: a new top-level field added to a stored record (next to `_core`) appears in no export.
 - [ ] `visibility=restricted` export requires an authenticated same-tenant call; cross-org callers get `404`, anonymous callers get `401`, never data.
 - [ ] `limit` is validated to 1..500 (`400` otherwise) and `offset` paging is stable and ordered.
-- [ ] Every export carries `Link rel="license"`, the license URL in `@context`, and the id in `X-LDS-License`; `LicenseRef-Proprietary` is reported as not-open.
+- [ ] Every export carries `Link rel="license"`, valid JSON-LD `@context` (no HTML license URLs), and the license id in `X-LDS-License`; `LicenseRef-Proprietary` is reported as not-open.
+- [ ] Standard ETSI NGSI-LD v1 routes (`/ngsi-ld/v1/entities`, `/entityOperations/*`, `/types`, `/attributes`) support `NGSILD-Tenant`, `Accept` content negotiation, `NGSILD-Results-Count`, `q`/`georel`/`attrs`/`options=keyValues`, and RFC 7807 `application/problem+json`.
 - [ ] `synapseone.api` save-time validation covers `lds.list-datasources` (no args) and `lds.publish-record` (requires `datasourceId`).
 - [ ] Template `webhook-to-lds` builds a valid webhook → publish → noOp definition.
 - [ ] `GET /v1/lds/datasources/:id/stats` reports the record count and public/restricted/internal attribute counts.
@@ -255,7 +263,7 @@ received Webhook item is published to a datasource with no extra nodes.
 | Metadata leak | A new admin field (`reviewState`, `ownerTeam`, …) is added to storage after LDS ships and is forgotten by a blacklist delete | Structural allowlist projection: the serializer reads only `entity.id`, `entity.type` and registered `attributes.*`; regression test asserts new top-level fields never appear |
 | Reserved-word squatting | Registering attributes named `@id`, `type`, `createdAt`, … to shadow or overwrite NGSI-LD identity/semantics | Reserved list rejected at registration (`400`); only registered attributes are ever exported; `_core` is never readable by the serializer |
 | Cross-tenant access | Guessing `:id`/`:entityId` values belonging to another org | Every management route tenant-scoped from the propagated principal; `restricted` requires an authenticated same-tenant query; misses return `404` and leak no existence hints. The anonymous channel serves only the public projection of a deliberately shared dataset and can never escalate (no writes, no restricted, no registry) |
-| License violation | Exporting under a license the datasource did not pick, or with no attribution at all | License is chosen per datasource from the fixed built-in catalog and frozen into every export via `Link rel="license"` + `@context`; proprietary content never gets an implicit open license |
+| License violation | Exporting under a license the datasource did not pick, or with no attribution at all | License is chosen per datasource from the fixed built-in catalog and frozen into every export via `Link rel="license"` + `X-LDS-License`; proprietary content never gets an implicit open license |
 
 Underscore is convention, not security: adding `_foo` to storage grants it no
 protection and removing the underscore grants it no exposure — only the registry
