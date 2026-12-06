@@ -93,7 +93,7 @@ OCS CSV/JSONL/Parquet preview/import Â· Authorize (simulator + live authorize) Â
 **Accounts** rows show active/retired status and offer org-admin
 retire/reactivate. **Security** (`/security`): turn on two-factor authentication (shows the TOTP secret
 and `otpauth://` link, confirms with a code, then shows 10 recovery codes once),
-replace recovery codes or turn MFA off. **Digital Signatures** (`/signing`): create,
+replace recovery codes or turn MFA off. **SynapseTSA** (`/signing`): create,
 rotate and revoke organization signing keys (private keys stay inside IAM), review the
 immutable signature log with payload hashes and RFC 3161 timestamp status, and re-verify
 envelopes against the stored payload hash. Key lifecycle needs Organization Administrator.

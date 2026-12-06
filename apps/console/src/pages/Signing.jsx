@@ -216,7 +216,7 @@ export default function Signing() {
   return (
     <>
       <PageTitle
-        title="Chữ ký số"
+        title="SynapseTSA"
         sub="Khóa ký tách rời, chữ ký và dấu thời gian RFC 3161 của tổ chức"
         right={<><Btn kind="secondary" onClick={refresh} loading={keysLoading || sigLoading}>Làm mới</Btn>{canManageKeys && <Btn onClick={openCreate}>Tạo khóa ký</Btn>}</>}
       />

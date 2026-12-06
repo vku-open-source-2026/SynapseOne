@@ -36,7 +36,7 @@ export const SERVICE_CATALOG = [
     iconColor: 'from-emerald-400 to-teal-600', bgGradient: 'linear-gradient(135deg, #34d399 0%, #0f766e 100%)', shadowColor: 'rgba(16, 185, 129, 0.28)',
   },
   {
-    id: 'signing', docsTab: 'iam', showInDocs: false, group: 'platform', label: 'Chữ ký số',
+    id: 'signing', docsTab: 'iam', showInDocs: false, group: 'platform', label: 'SynapseTSA',
     consoleRoute: '/signing', activePaths: ['/signing'], port: '4001', prefix: '/v1/signing',
     category: 'Identity & Access', desc: 'Detached signing keys, immutable signature log and RFC 3161 timestamps inside IAM',
     keywords: ['signing', 'signature', 'digital signature', 'chữ ký số', 'ed25519', 'ecdsa', 'timestamp', 'tsa', 'rfc 3161', 'key'],
