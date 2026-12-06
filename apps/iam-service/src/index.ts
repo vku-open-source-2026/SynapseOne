@@ -855,13 +855,14 @@ async function resolveOidcIdentity(
       return { error: 'reserved_org_slug', message: 'This organization slug is reserved for platform administration.' };
     }
     try {
-      org = await createOrganization(slug, slug);
+      // The first identity that creates an organization is its administrator.
+      const created = await createOrganizationWithAdmin(slug, slug, email, displayName, externalSub);
+      return { user: created.admin };
     } catch (e: any) {
       // Lost a concurrent-create race → fall back to the membership rule.
       org = await getOrgBySlug(slug);
       if (!org) throw e;
     }
-    return { user: await upsertUser(org.id, email, displayName, externalSub) };
   }
   const existing = await findUserByOrgEmail(org.id, email);
   if (!existing) {
@@ -870,8 +871,8 @@ async function resolveOidcIdentity(
       message: 'Your IdP identity is not a member of this organization. Ask an admin to invite you, or start a new organization.',
     };
   }
-  // Member re-login: refresh display name/external sub from the IdP claims.
-  return { user: await upsertUser(org.id, email, displayName, externalSub) };
+  // Keep the external identifier set at provisioning, including SCIM external IDs.
+  return { user: await upsertUser(org.id, email, displayName) };
 }
 export function isDevLoginEnabled(): boolean {
   if (IS_PROD) return false; // fail-closed in production regardless of env

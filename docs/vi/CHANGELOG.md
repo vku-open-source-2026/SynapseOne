@@ -9,6 +9,10 @@ của từng bản phát hành nằm trong `CHANGELOG.md` tiếng Anh.
 
 ### Thêm
 
+- **Đăng nhập và đăng ký bằng Authentik:** Console hiển thị đúng tên provider OIDC
+  (Authentik hoặc Keycloak) ở trang đăng nhập và đăng ký; `/register` có thể bắt
+  đầu luồng OIDC để tạo tổ chức mới. User OIDC đầu tiên tạo tổ chức trở thành
+  quản trị viên tổ chức. Để tham gia tổ chức hiện có, cần lời mời từ quản trị viên.
 - **Quota tổ chức cho dịch vụ dữ liệu:** SynapseBase, SynapseOCS/storage và
   SynapseFaststore dùng quota request minute/5h/ngày từ control plane IAM. OCS
   enforce `storageQuotaBytes`/`unlimited` theo org bằng reservation byte nguyên tử

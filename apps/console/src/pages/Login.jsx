@@ -12,6 +12,7 @@ import { Btn, Err, Field, Input } from '../components/ui.jsx';
 import SiteToggles from '../components/SiteToggles.jsx';
 import { useI18n } from '../lib/i18n-context.js';
 import { landingPath, requiresPasswordChange } from '../lib/auth-routing.js';
+import { ssoButtonLabel } from '../lib/sso.js';
 
 export default function Login() {
   const location = useLocation();
@@ -55,6 +56,7 @@ export default function Login() {
 
   const orgSlug = org.trim().toLowerCase();
   const ssoAvailable = sso ? (sso.ssoAvailable ?? sso.issuerPublic) !== false : null;
+  const ssoLabel = ssoButtonLabel(t, sso?.provider);
 
   const submitSso = async () => {
     setErr(null);
@@ -242,7 +244,7 @@ export default function Login() {
           title={ssoAvailable === false ? t.ssoUnavailable : undefined}
         >
           {busy && <span className="sdx-spinner h-4 w-4 border-2" />}
-          {busy ? t.redirecting : ssoAvailable === false ? t.ssoUnavailable : t.sso}
+          {busy ? t.redirecting : ssoAvailable === false ? t.ssoUnavailable : ssoLabel}
         </button>
         {ssoAvailable === false && (
           <p className="text-xs text-amber-600 mt-2">{t.ssoUnavailableHint}</p>

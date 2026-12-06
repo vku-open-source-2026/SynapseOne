@@ -220,11 +220,29 @@ describe('oidc authorization code flow (stub IdP)', () => {
     }
   });
 
+  it('makes the first OIDC identity of a new organization its administrator', async () => {
+    const slug = `sso-admin-${Date.now()}`;
+    const email = `sso-admin-${Date.now()}@example.com`;
+    const sub = `sso-admin-sub-${Date.now()}`;
+    const stub = await startStubIdp('RS256', { email, sub });
+    try {
+      setIdp(stub.url);
+      const start = await begin(stub, slug);
+      const cb = await call('POST', '/v1/auth/oidc/callback', { code: 'opaque-code', state: start.data.state }, start.cookie);
+      assert.equal(cb.status, 200, JSON.stringify(cb.data));
+      assert.equal(cb.data.user.email, email);
+      assert.equal(cb.data.user.is_org_admin, true);
+      assert.equal(cb.data.user.external_sub, sub);
+    } finally {
+      await stub.close();
+    }
+  });
+
   it('keeps OIDC sessions exempt for a pending local-password user', async () => {
     const slug = `sso-pending-${Date.now()}`;
     const email = `pending-${Date.now()}@example.com`;
     const org = await createOrganization(slug, 'Pending SSO User');
-    const user = await upsertUser(org.id, email, 'Pending SSO User');
+    const user = await upsertUser(org.id, email, 'Pending SSO User', `scim-${slug}`);
     await setUserPassword(user.id, await hashPassword('InitialPassword!2345'), { mustChangePassword: true });
     const stub = await startStubIdp('RS256', { email });
     try {
@@ -235,6 +253,7 @@ describe('oidc authorization code flow (stub IdP)', () => {
       assert.equal(cb.data.mustChangePassword, false);
       assert.equal(verifyAccess(cb.data.accessToken).pcr, false);
       assert.equal((await getUserById(user.id))?.must_change_password, true, 'OIDC must not clear the pending local-password flag');
+      assert.equal((await getUserById(user.id))?.external_sub, `scim-${slug}`);
 
       const me = await fetch(`${base}/v1/orgs`, {
         headers: { Authorization: `Bearer ${cb.data.accessToken}` },

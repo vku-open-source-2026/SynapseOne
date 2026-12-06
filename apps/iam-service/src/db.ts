@@ -325,6 +325,7 @@ export async function createOrganizationWithAdmin(
   display_name: string,
   adminEmail: string,
   adminDisplayName?: string,
+  externalSub?: string,
 ): Promise<{ organization: Organization; admin: User }> {
   if (db) {
     await ensureTables();
@@ -344,6 +345,7 @@ export async function createOrganizationWithAdmin(
           orgId: org.id,
           email: adminEmail,
           displayName: adminDisplayName || adminEmail,
+          externalSub: externalSub || null,
           isOrgAdmin: true,
         })
         .returning({
@@ -360,7 +362,7 @@ export async function createOrganizationWithAdmin(
     });
   }
   const organization = await createOrganization(slug, display_name);
-  const admin = await upsertUser(organization.id, adminEmail, adminDisplayName);
+  const admin = await upsertUser(organization.id, adminEmail, adminDisplayName, externalSub);
   const updated = (await setOrgAdmin(admin.id, true)) || admin;
   return { organization, admin: updated };
 }

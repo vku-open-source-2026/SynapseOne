@@ -1,23 +1,44 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: 2026 VKU.VIC
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link, Navigate, useNavigate } from 'react-router-dom';
 import { useAuth } from '../lib/auth.jsx';
-import { Btn, Card, Err, Field, Input } from '../components/ui.jsx';
+import { api } from '../lib/api.js';
+import { Btn, Err, Field, Input } from '../components/ui.jsx';
 import SiteToggles from '../components/SiteToggles.jsx';
 import { mfaEnabled } from '../lib/site.js';
+import { providerLabel, ssoButtonLabel } from '../lib/sso.js';
+import { useI18n } from '../lib/i18n-context.js';
 
 export default function Register() {
   const { auth, acceptInvite } = useAuth();
+  const { m } = useI18n();
+  const t = m.login;
   const nav = useNavigate();
   const [form, setForm] = useState({ token: '', password: '', confirm: '', displayName: '' });
   const [err, setErr] = useState(null);
   const [busy, setBusy] = useState(false);
   const [activating, setActivating] = useState(false);
+  const [sso, setSso] = useState(null);
+  const [org, setOrg] = useState('');
+  const [ssoErr, setSsoErr] = useState(null);
+  const [ssoBusy, setSsoBusy] = useState(false);
+  const [orgError, setOrgError] = useState('');
+
+  useEffect(() => {
+    let alive = true;
+    api.oidcConfig()
+      .then((cfg) => { if (alive) setSso(cfg); })
+      .catch(() => { if (alive) setSso(null); });
+    return () => { alive = false; };
+  }, []);
 
   // Once activation succeeds, the new auth state must not race the explicit
   // redirect. Offer MFA setup only on deployments where MFA is enabled.
   if (auth && !activating) return <Navigate to={auth.mustChangePassword ? '/change-password' : '/dashboard'} replace />;
+
+  const provider = providerLabel(sso?.provider);
+  const ssoAvailable = sso ? (sso.ssoAvailable ?? sso.issuerPublic) !== false : null;
 
   const submit = async (e) => {
     e.preventDefault();
@@ -40,6 +61,35 @@ export default function Register() {
       setErr(ex);
     } finally {
       setBusy(false);
+    }
+  };
+
+  const submitSso = async (event) => {
+    event.preventDefault();
+    setSsoErr(null);
+    const slug = org.trim().toLowerCase();
+    if (!slug) {
+      setOrgError(t.orgRequired);
+      return;
+    }
+    if (!/^[a-z0-9-]{1,64}$/.test(slug)) {
+      setOrgError(t.ssoRegisterInvalidSlug);
+      return;
+    }
+    setOrgError('');
+    setSsoBusy(true);
+    try {
+      const start = await api.oidcStart(slug);
+      if (!start || typeof start.authorizeUrl !== 'string' || !start.authorizeUrl || !start.state) {
+        throw new Error(t.ssoMissing);
+      }
+      // Bind the signed state to this browser tab; the callback refuses a
+      // state that was not issued by this tab (login CSRF protection).
+      try { sessionStorage.setItem('synapseone.oidc.state', String(start.state)); } catch { /* storage blocked */ }
+      window.location.href = start.authorizeUrl;
+    } catch (ex) {
+      setSsoErr(ex);
+      setSsoBusy(false);
     }
   };
 
@@ -78,6 +128,36 @@ export default function Register() {
             <span className="block w-full text-center">Activate account</span>
           </Btn>
         </form>
+
+        <div className="flex items-center gap-3 my-5">
+          <div className="flex-1 h-px bg-slate-200" />
+          <span className="text-xs text-normal-text">or</span>
+          <div className="flex-1 h-px bg-slate-200" />
+        </div>
+        <p className="text-xs text-normal-text mb-3">{t.ssoRegisterHint}</p>
+        <form onSubmit={submitSso}>
+          <Err e={ssoErr} />
+          <Field label={t.ssoRegisterOrg.replace('{provider}', provider)}>
+            <Input
+              value={org}
+              onChange={(e) => {
+                setOrg(e.target.value);
+                if (orgError) setOrgError('');
+              }}
+              placeholder="your-org"
+              autoComplete="organization"
+              aria-invalid={orgError ? 'true' : undefined}
+            />
+            {orgError && <p className="text-xs text-red-600 mt-1" role="alert">{orgError}</p>}
+          </Field>
+          <Btn type="submit" kind="secondary" loading={ssoBusy} disabled={busy || ssoAvailable === false} className="w-full">
+            {ssoAvailable === false ? t.ssoUnavailable : ssoButtonLabel(t, sso?.provider)}
+          </Btn>
+        </form>
+        {ssoAvailable === false && (
+          <p className="text-xs text-amber-600 mt-2">{t.ssoRegisterUnavailable}</p>
+        )}
+
         <p className="text-xs text-normal-text mt-4 text-center">
           Already activated? <Link to="/login" className="text-main-blue">Sign in</Link>
         </p>
