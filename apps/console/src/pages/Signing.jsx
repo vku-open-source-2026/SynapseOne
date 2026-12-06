@@ -6,7 +6,7 @@
  */
 // Digital signatures: organization signing-key lifecycle and the immutable
 // signature log exposed by IAM at /v1/signing. Private keys never leave IAM.
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useAuth } from '../lib/auth.jsx';
 import { api } from '../lib/api.js';
 import { Badge, Btn, Card, Empty, Err, Field, Input, Modal, PageTitle, Pager, Table, TableSkeleton } from '../components/ui.jsx';
@@ -44,7 +44,8 @@ function statusBadge(kind, value) {
 }
 
 export default function Signing() {
-  const { headers } = useAuth();
+  const { auth, headers } = useAuth();
+  const canManageKeys = !!auth?.user?.is_org_admin || !!auth?.apiKey;
   const [keys, setKeys] = useState([]);
   const [keysLoading, setKeysLoading] = useState(true);
   const [keysErr, setKeysErr] = useState(null);
@@ -53,6 +54,7 @@ export default function Signing() {
   const [sigLoading, setSigLoading] = useState(true);
   const [sigErr, setSigErr] = useState(null);
   const [sigOffset, setSigOffset] = useState(0);
+  const signatureRequest = useRef(0);
   const [filterKey, setFilterKey] = useState('');
   const [filterTimestamp, setFilterTimestamp] = useState('');
   const [notice, setNotice] = useState('');
@@ -86,6 +88,7 @@ export default function Signing() {
   }, [headers]);
 
   const loadSignatures = useCallback(async () => {
+    const request = ++signatureRequest.current;
     setSigLoading(true);
     setSigErr(null);
     try {
@@ -95,12 +98,13 @@ export default function Signing() {
         keyId: filterKey || undefined,
         timestampStatus: filterTimestamp || undefined,
       }, headers);
+      if (request !== signatureRequest.current) return;
       setSignatures(Array.isArray(result?.items) ? result.items : []);
       setSigTotal(Number(result?.total) || 0);
     } catch (error) {
-      setSigErr(error);
+      if (request === signatureRequest.current) setSigErr(error);
     } finally {
-      setSigLoading(false);
+      if (request === signatureRequest.current) setSigLoading(false);
     }
   }, [headers, sigOffset, filterKey, filterTimestamp]);
 
@@ -214,7 +218,7 @@ export default function Signing() {
       <PageTitle
         title="Chữ ký số"
         sub="Khóa ký tách rời, chữ ký và dấu thời gian RFC 3161 của tổ chức"
-        right={<><Btn kind="secondary" onClick={refresh} loading={keysLoading || sigLoading}>Làm mới</Btn><Btn onClick={openCreate}>Tạo khóa ký</Btn></>}
+        right={<><Btn kind="secondary" onClick={refresh} loading={keysLoading || sigLoading}>Làm mới</Btn>{canManageKeys && <Btn onClick={openCreate}>Tạo khóa ký</Btn>}</>}
       />
 
       {notice && <div role="status" className="mb-4 rounded-2xl bg-emerald-500/10 px-4 py-3 text-sm text-emerald-700">{notice}</div>}
@@ -256,16 +260,16 @@ export default function Signing() {
                   <td className="py-3 pr-4">
                     <div className="flex flex-wrap gap-1">
                       <Btn kind="secondary" className="!px-2.5 !py-1 !text-xs" onClick={() => { setDetailKey(key); setModalErr(null); }}>Chi tiết</Btn>
-                      {key.status === 'active' && <Btn kind="secondary" className="!px-2.5 !py-1 !text-xs" onClick={() => openRotate(key)}>Xoay vòng</Btn>}
-                      {key.status !== 'revoked' && <Btn kind="danger" className="!px-2.5 !py-1 !text-xs" onClick={() => openRevoke(key)}>Thu hồi</Btn>}
+                      {canManageKeys && key.status === 'active' && <Btn kind="secondary" className="!px-2.5 !py-1 !text-xs" onClick={() => openRotate(key)}>Xoay vòng</Btn>}
+                      {canManageKeys && key.status !== 'revoked' && <Btn kind="danger" className="!px-2.5 !py-1 !text-xs" onClick={() => openRevoke(key)}>Thu hồi</Btn>}
                     </div>
                   </td>
                 </tr>
               ))}
             </Table>
-          ) : (
+          ) : !keysErr && (
             <Empty title="Chưa có khóa ký" sub="Tạo khóa đầu tiên để IAM có thể ký bằng chứng và artifact cho tổ chức."
-              action={<Btn onClick={openCreate}>Tạo khóa ký</Btn>} />
+              action={canManageKeys && <Btn onClick={openCreate}>Tạo khóa ký</Btn>} />
           )}
         </div>
       </Card>
@@ -275,7 +279,7 @@ export default function Signing() {
           <div className="min-w-0">
             <h3 className="font-semibold text-main-text">Chữ ký đã phát hành</h3>
             <p className="mt-1 text-xs text-normal-text">
-              Bản ghi bất biến trong IAM. Xác minh lại chữ ký bằng public key hiện tại và kiểm tra dấu thời gian TSA.
+              Xác minh bản ghi bằng khóa công khai của phiên bản đã ký và kiểm tra dấu thời gian TSA.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -327,7 +331,7 @@ export default function Signing() {
               </Table>
               <Pager total={sigTotal} limit={limit} offset={sigOffset} onChange={setSigOffset} loading={sigLoading} />
             </>
-          ) : (
+          ) : !sigErr && (
             <Empty title="Chưa có chữ ký" sub="Chữ ký do IAM, SynapseDX hoặc client có scope signing:write tạo ra sẽ xuất hiện ở đây."
               action={<Btn kind="secondary" onClick={refresh}>Làm mới</Btn>} />
           )}
@@ -338,7 +342,7 @@ export default function Signing() {
         <Err e={modalErr} />
         <form onSubmit={submitCreate}>
           <Field label="Tên khóa" desc="Chữ, số và các ký tự . _ : - (tối đa 64 ký tự). Tên phải là duy nhất trong tổ chức.">
-            <Input value={newName} onChange={(event) => setNewName(event.target.value)} placeholder="synapsedx-evidence" autoFocus required pattern="[A-Za-z0-9._:-]{1,64}" />
+            <Input value={newName} onChange={(event) => setNewName(event.target.value)} placeholder="synapsedx-evidence" autoFocus required maxLength={64} pattern={'[A-Za-z0-9._:\\-]{1,64}'} />
           </Field>
           <Field label="Thuật toán">
             <select value={newAlgorithm} onChange={(event) => setNewAlgorithm(event.target.value)}
@@ -382,7 +386,7 @@ export default function Signing() {
             Chữ ký đã tạo trước đó chỉ còn được tin cậy nếu có timestamp TSA hợp lệ trước thời điểm thu hồi.
           </p>
           <Field label="Lý do thu hồi (bắt buộc)">
-            <Input value={revokeReason} onChange={(event) => setRevokeReason(event.target.value)} placeholder="Ví dụ: khóa bị lộ, hết hạn luân chuyển..." autoFocus required />
+            <Input value={revokeReason} onChange={(event) => setRevokeReason(event.target.value)} placeholder="Ví dụ: khóa bị lộ, hết hạn luân chuyển..." autoFocus required maxLength={500} />
           </Field>
           <div className="flex justify-end gap-2">
             <Btn kind="secondary" onClick={() => setRevokeKey(null)} disabled={!!busy}>Hủy</Btn>
@@ -460,7 +464,7 @@ export default function Signing() {
             <div><dt className="text-xs text-normal-text">Payload hash</dt><dd className="break-all font-mono text-[11px]">{verifyResult.result.payloadHash || verifyResult.record.payloadHash}</dd></div>
             {verifyResult.result.timestampGenTime && <div><dt className="text-xs text-normal-text">TSA genTime</dt><dd>{when(verifyResult.result.timestampGenTime)}</dd></div>}
           </dl>
-          <p className="text-xs text-normal-text">Xác minh dùng envelope đã lưu và payload hash gốc; thao tác này không thay đổi bản ghi.</p>
+          <p className="text-xs text-normal-text">Kết quả xác minh áp dụng cho envelope và mã SHA-256 đã lưu trong IAM.</p>
         </div>)}
       </Modal>
     </>

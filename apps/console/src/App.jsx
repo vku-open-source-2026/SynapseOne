@@ -26,7 +26,6 @@ import ChangePassword from './pages/ChangePassword.jsx';
 import OidcCallback from './pages/OidcCallback.jsx';
 import Landing from './pages/Landing.jsx';
 import About from './pages/About.jsx';
-import Hackathon from './pages/Hackathon.jsx';
 
 // Lazy-load heavy console pages so the first paint stays fast and every
 // route change shows a skeleton instead of a blank flash.
@@ -194,7 +193,7 @@ function AppRoutes() {
           <Route path="/" element={<Landing />} />
           <Route path="/welcome" element={<Navigate to="/" replace />} />
           <Route path="/about" element={<About />} />
-          <Route path="/hackathon" element={<Hackathon />} />
+          <Route path="/hackathon" element={<Navigate to="/" replace />} />
           <Route path="/login" element={<Login />} />
           <Route path="/register" element={<Register />} />
           <Route path="/change-password" element={<Guard><ChangePassword /></Guard>} />

@@ -241,11 +241,21 @@ export async function requestTimestamp(signatureBase64Url: string): Promise<Time
 }
 
 /** Re-verify a stored timestamp token against the current signature value. */
-export async function verifyTimestamp(signatureBase64Url: string, info?: TimestampInfo): Promise<TimestampInfo> {
-  if (!info || info.status === 'none') return { type: 'RFC3161', status: 'none' };
-  if (!info.token) return { ...info, status: 'invalid', error: 'missing_token' };
-  const dir = await mkdtemp(join(tmpdir(), 'synapseone-tsa-'));
+export async function verifyTimestamp(
+  signatureBase64Url: string, info?: TimestampInfo, recorded?: TimestampInfo,
+): Promise<TimestampInfo> {
+  if (!info?.token) {
+    if (recorded?.token || recorded?.status === 'valid' || (info && ['valid', 'invalid'].includes(info.status))) {
+      return { type: 'RFC3161', status: 'invalid', error: 'missing_token' };
+    }
+    if (recorded?.status === 'failed') {
+      return { type: 'RFC3161', status: 'failed', error: recorded.error };
+    }
+    return { type: 'RFC3161', status: 'none' };
+  }
+  let dir: string | undefined;
   try {
+    dir = await mkdtemp(join(tmpdir(), 'synapseone-tsa-'));
     // Verification is offline: only the CA chain is needed. The TSA URL can
     // be removed after issuance without invalidating archived tokens.
     const ca = tsaCa();
@@ -255,12 +265,11 @@ export async function verifyTimestamp(signatureBase64Url: string, info?: Timesta
     const caPath = await caFileFor(ca, dir);
     await verifyReply(replyPath, queryPath, caPath);
     const inspected = await inspectReply(replyPath, digest, dir);
-    const { error: _error, ...rest } = info;
-    return { ...rest, ...inspected, status: 'valid' };
+    return { ...inspected, status: 'valid', token: info.token };
   } catch (error) {
     const code = error instanceof TimestampError ? error.code : 'tsa_invalid_token';
-    return { ...info, status: 'invalid', error: code };
+    return { type: 'RFC3161', status: 'invalid', error: code };
   } finally {
-    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    if (dir) await rm(dir, { recursive: true, force: true }).catch(() => undefined);
   }
 }

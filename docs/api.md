@@ -307,10 +307,10 @@ Operational notes:
   valid token can be obtained; with the default `false`, the envelope is
   stamped `timestamp.status=failed` but remains usable for non-revoked keys.
   Basic auth is supported with `SIGNING_TSA_USERNAME`/`SIGNING_TSA_PASSWORD`.
-- The timestamp is over the raw signature value. It is outside the signed
-  header, so envelopes without a timestamp continue to verify. `genTime` is
-  compared with `revokedAt` (default clock skew 5 minutes,
-  `SIGNING_TSA_CLOCK_SKEW_MS`). See
+- The timestamp is over the raw signature value. Envelopes issued without a
+  timestamp can still be verified. If IAM recorded a token at issuance,
+  verification requires a valid token. For a revoked key, the verified
+  `genTime` must be strictly earlier than `revokedAt`. See
   [the phase-2 production guide](signing-tsa-phase2.md) for a licensed
   TSA/HSM/LTV rollout.
 - Keys and signatures are tenant-scoped by organization id; a valid envelope

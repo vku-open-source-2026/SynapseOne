@@ -28,6 +28,7 @@ let tsa: Server;
 let app: Server;
 let base = '';
 let tsaUrl = '';
+let pauseTimestamp: (() => Promise<void>) | undefined;
 
 before(async () => {
   for (const key of Object.keys(process.env)) {
@@ -77,10 +78,15 @@ before(async () => {
 
   let seq = 0;
   tsa = http.createServer((req, res) => {
+    if (req.url === '/unavailable') {
+      res.writeHead(503).end();
+      return;
+    }
     const chunks: Buffer[] = [];
     req.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
-    req.on('end', () => {
+    req.on('end', async () => {
       try {
+        if (pauseTimestamp) await pauseTimestamp();
         seq += 1;
         const query = join(fixtureDir, `query-${seq}.tsq`);
         const reply = join(fixtureDir, `reply-${seq}.tsr`);
@@ -180,6 +186,13 @@ describe('timestamp-aware signing API', () => {
     assert.equal(before.data.trusted, true);
     assert.equal(before.data.timestampStatus, 'valid');
 
+    const { timestamp, ...envelopeWithoutToken } = signed.data;
+    const stripped = await call('POST', '/v1/signing/verify', { envelope: envelopeWithoutToken }, token);
+    assert.equal(stripped.data.valid, true);
+    assert.equal(stripped.data.trusted, false);
+    assert.equal(stripped.data.timestampStatus, 'invalid');
+    assert.equal(stripped.data.timestampGenTime, undefined);
+
     const revoked = await call('POST', `/v1/signing/keys/${key.data.id}/revoke`, { reason: 'lost key' }, token);
     assert.equal(revoked.status, 200);
     const after = await call('POST', '/v1/signing/verify', { envelope: signed.data }, token);
@@ -208,11 +221,66 @@ describe('timestamp-aware signing API', () => {
     // establish historical trust.
     const record = __mem.signingKeys.get(key.data.id);
     record.status = 'revoked';
-    record.revoked_at = new Date(generated - 10 * 60_000).toISOString();
+    record.revoked_at = new Date(generated - 1000).toISOString();
     const verified = await call('POST', '/v1/signing/verify', { envelope: signed.data }, token);
     assert.equal(verified.status, 200, JSON.stringify(verified.data));
     assert.equal(verified.data.valid, true);
     assert.equal(verified.data.trusted, false);
     assert.equal(verified.data.reason, 'timestamp_after_revocation');
+  });
+
+  it('keeps an optional TSA outage distinct from a bad token', async () => {
+    process.env.SIGNING_TSA_URL = `${tsaUrl}/unavailable`;
+    process.env.SIGNING_TSA_REQUIRED = 'false';
+    try {
+      const register = await call('POST', '/v1/auth/register', {
+        email: 'tsa-outage@example.com', password: 'correct horse battery staple', orgSlug: 'tsa-outage',
+      });
+      assert.equal(register.status, 201);
+      const token = register.data.accessToken as string;
+      const key = await call('POST', '/v1/signing/keys', { name: 'tsa-outage' }, token);
+      assert.equal(key.status, 201);
+      const signed = await call('POST', '/v1/signing/sign', { keyId: key.data.id, payloadText: 'outage' }, token);
+      assert.equal(signed.status, 201, JSON.stringify(signed.data));
+      assert.equal(signed.data.timestamp.status, 'failed');
+      const verified = await call('POST', '/v1/signing/verify', signed.data, token);
+      assert.equal(verified.status, 200, JSON.stringify(verified.data));
+      assert.equal(verified.data.timestampStatus, 'failed');
+      assert.equal(verified.data.trusted, true);
+    } finally {
+      process.env.SIGNING_TSA_REQUIRED = 'true';
+      process.env.SIGNING_TSA_URL = tsaUrl;
+    }
+  });
+
+  it('does not issue a signature if the key was revoked while waiting for the TSA', async () => {
+    const register = await call('POST', '/v1/auth/register', {
+      email: 'tsa-race@example.com', password: 'correct horse battery staple', orgSlug: 'tsa-race',
+    });
+    assert.equal(register.status, 201);
+    const token = register.data.accessToken as string;
+    const key = await call('POST', '/v1/signing/keys', { name: 'tsa-race' }, token);
+    assert.equal(key.status, 201);
+    let releaseTimestamp = () => {};
+    const requested = new Promise<void>((resolve) => {
+      pauseTimestamp = () => new Promise<void>((release) => {
+        releaseTimestamp = release;
+        resolve();
+      });
+    });
+    const signing = call('POST', '/v1/signing/sign', { keyId: key.data.id, payloadText: 'in flight' }, token);
+    try {
+      await Promise.race([requested, signing.then(() => assert.fail('signing finished before requesting a timestamp'))]);
+      const revoked = await call('POST', `/v1/signing/keys/${key.data.id}/revoke`, { reason: 'revoked while signing' }, token);
+      assert.equal(revoked.status, 200);
+    } finally {
+      pauseTimestamp = undefined;
+      releaseTimestamp();
+    }
+    const result = await signing;
+    assert.equal(result.status, 409, JSON.stringify(result.data));
+    assert.equal(result.data.error, 'key_revoked');
+    const listed = await call('GET', `/v1/signing/signatures?keyId=${key.data.id}`, undefined, token);
+    assert.equal(listed.data.total, 0);
   });
 });

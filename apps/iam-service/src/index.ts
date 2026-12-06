@@ -3949,28 +3949,36 @@ async function auditMutation(req: express.Request, action: string, resource: str
         }
       }
       const stampedEnvelope: SignatureEnvelope = { ...envelope, timestamp };
-      await createSigningSignatureRecord({
-        id: signatureId,
-        org_id: org,
-        key_id: key.id,
-        payload_type: stampedEnvelope.payloadType,
-        payload_hash: stampedEnvelope.payloadHash,
-        ...(stampedEnvelope.purpose ? { purpose: stampedEnvelope.purpose } : {}),
-        envelope: stampedEnvelope as unknown as Record<string, unknown>,
-        signed_at: stampedEnvelope.signedAt,
-        timestamp_status: timestamp.status,
-        ...(timestamp.genTime ? { timestamp_gen_time: timestamp.genTime } : {}),
-        ...(timestamp.tsa ? { timestamp_tsa: timestamp.tsa } : {}),
-        ...(signerUserId ? { signer_user_id: signerUserId } : {}),
-        ...(signerAccount ? { signer_account_id: signerAccount } : {}),
-        signer_kind: stampedEnvelope.signer.kind,
-        created_at: new Date().toISOString(),
+      const keyStatus = await withTransaction(async () => {
+        // Fetch the TSA token before locking so slow TSA responses cannot delay revocation.
+        const current = await getSigningKeyRecord(org, key.id, true);
+        if (current?.status !== 'active') return current?.status || 'missing';
+        await createSigningSignatureRecord({
+          id: signatureId,
+          org_id: org,
+          key_id: key.id,
+          payload_type: stampedEnvelope.payloadType,
+          payload_hash: stampedEnvelope.payloadHash,
+          ...(stampedEnvelope.purpose ? { purpose: stampedEnvelope.purpose } : {}),
+          envelope: stampedEnvelope as unknown as Record<string, unknown>,
+          signed_at: stampedEnvelope.signedAt,
+          timestamp_status: timestamp.status,
+          ...(timestamp.genTime ? { timestamp_gen_time: timestamp.genTime } : {}),
+          ...(timestamp.tsa ? { timestamp_tsa: timestamp.tsa } : {}),
+          ...(signerUserId ? { signer_user_id: signerUserId } : {}),
+          ...(signerAccount ? { signer_account_id: signerAccount } : {}),
+          signer_kind: stampedEnvelope.signer.kind,
+          created_at: new Date().toISOString(),
+        });
+        await auditMutation(req, 'signing:sign', `signature:${signatureId}`, {
+          org, keyId: key.id, keyVersion: key.version, payloadType: stampedEnvelope.payloadType,
+          payloadHash: stampedEnvelope.payloadHash, purpose, timestampStatus: timestamp.status,
+          ...(timestamp.genTime ? { timestampGenTime: timestamp.genTime } : {}),
+        });
+        return 'active';
       });
-      await auditMutation(req, 'signing:sign', `signature:${signatureId}`, {
-        org, keyId: key.id, keyVersion: key.version, payloadType: stampedEnvelope.payloadType,
-        payloadHash: stampedEnvelope.payloadHash, purpose, timestampStatus: timestamp.status,
-        ...(timestamp.genTime ? { timestampGenTime: timestamp.genTime } : {}),
-      });
+      if (keyStatus === 'revoked') return res.status(409).json({ error: 'key_revoked', message: 'signing key is revoked' });
+      if (keyStatus !== 'active') return res.status(409).json({ error: 'key_not_active', message: 'signing key is no longer active; use its successor' });
       noStore(res);
       // The sign response is the envelope itself: clients can POST it straight
       // back to /verify. The immutable audit record is available by id.
@@ -3985,12 +3993,13 @@ async function auditMutation(req: express.Request, action: string, resource: str
     const org = await signingOrg(req, res);
     if (!org) return;
     const body = (req.body || {}) as Record<string, unknown>;
-    const rawEnvelope = body.envelope ?? body;
-    const parsed = validateEnvelope(rawEnvelope);
+    const wrapped = Object.prototype.hasOwnProperty.call(body, 'envelope');
+    const parsed = validateEnvelope(wrapped ? body.envelope : body);
     if ('error' in parsed) {
       return res.status(400).json({ valid: false, error: 'invalid_envelope', message: parsed.error });
     }
     const envelope = parsed.envelope;
+    if (!isUuid(envelope.keyId)) return res.status(400).json({ valid: false, error: 'invalid_envelope', message: 'invalid keyId' });
     const key = await getSigningKeyRecord(org, envelope.keyId);
     if (!key) return res.status(404).json({ valid: false, error: 'key_not_found' });
     if (key.algorithm !== envelope.algorithm) {
@@ -4001,7 +4010,7 @@ async function auditMutation(req: express.Request, action: string, resource: str
       return res.status(404).json({ valid: false, error: 'signature_not_found' });
     }
     let suppliedHash: string | undefined;
-    if (body.payload !== undefined || body.payloadText !== undefined || body.payloadBase64 !== undefined || body.payloadHash !== undefined) {
+    if (wrapped && (body.payload !== undefined || body.payloadText !== undefined || body.payloadBase64 !== undefined || body.payloadHash !== undefined)) {
       try {
         suppliedHash = describePayload(body).payloadHash;
       } catch (error: any) {
@@ -4011,20 +4020,11 @@ async function auditMutation(req: express.Request, action: string, resource: str
     const verdict = verifyEnvelope(envelope, key.public_key_pem, {
       ...(suppliedHash ? { payloadHash: suppliedHash } : {}),
     });
-    let timestamp: TimestampInfo;
-    try {
-      timestamp = await verifyTimestamp(envelope.signature, envelope.timestamp);
-    } catch (error: any) {
-      timestamp = {
-        type: 'RFC3161',
-        status: 'invalid',
-        error: error instanceof TimestampError ? error.code : 'tsa_invalid_token',
-      };
-    }
+    const recordedTimestamp = (record.envelope as unknown as SignatureEnvelope).timestamp;
+    const timestamp = await verifyTimestamp(envelope.signature, envelope.timestamp, recordedTimestamp);
     const timestampValid = timestamp.status === 'valid';
     const timestampMs = timestamp.genTime ? Date.parse(timestamp.genTime) : Number.NaN;
     const revokedMs = key.revoked_at ? Date.parse(key.revoked_at) : Number.NaN;
-    const skewMs = Math.max(0, Math.floor(Number(process.env.SIGNING_TSA_CLOCK_SKEW_MS) || 300_000));
     let trusted = false;
     let reason = verdict.reason;
     if (!verdict.valid) {
@@ -4036,7 +4036,7 @@ async function auditMutation(req: express.Request, action: string, resource: str
         reason = 'key_revoked_without_valid_timestamp';
       } else if (!Number.isFinite(revokedMs)) {
         reason = 'key_revoked_without_revocation_time';
-      } else if (timestampMs > revokedMs + skewMs) {
+      } else if (timestampMs >= revokedMs) {
         reason = 'timestamp_after_revocation';
       } else {
         trusted = true;

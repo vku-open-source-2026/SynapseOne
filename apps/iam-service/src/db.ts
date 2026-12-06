@@ -2519,11 +2519,12 @@ export async function createSigningKeyRecord(input: {
   return record;
 }
 
-export async function getSigningKeyRecord(orgId: string, id: string): Promise<SigningKeyRecord | null> {
+export async function getSigningKeyRecord(orgId: string, id: string, lockForSigning = false): Promise<SigningKeyRecord | null> {
   if (db) {
     await ensureTables();
-    const rows = await db.select().from(schema.signingKeys)
+    const query = db.select().from(schema.signingKeys)
       .where(and(eq(schema.signingKeys.orgId, orgId), eq(schema.signingKeys.id, id))).limit(1);
+    const rows = await (lockForSigning ? query.for('share') : query);
     return rows[0] ? signingKeyRow(rows[0]) : null;
   }
   const row = mem.signingKeys.get(id);

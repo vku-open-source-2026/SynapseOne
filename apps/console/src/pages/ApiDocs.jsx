@@ -147,7 +147,7 @@ export default function ApiDocs() {
 
   // Chatbot "Open in docs": load the agent suggestion into the try-it form below.
   const openInDocs = (sug, sugBody, sugPathVals) => {
-    const g = GROUPS.find((x) => x.endpoints.some((e) => e.method === sug.method && e.path === sug.path));
+    const g = GROUPS.find((x) => !x.hidden && x.endpoints.some((e) => e.method === sug.method && e.path === sug.path));
     if (!g) return false;
     setQuery('');
     setBody(sugBody);
@@ -163,8 +163,9 @@ export default function ApiDocs() {
 
   const groups = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return GROUPS;
-    return GROUPS.map((g) => ({
+    const visibleGroups = GROUPS.filter((g) => !g.hidden);
+    if (!q) return visibleGroups;
+    return visibleGroups.map((g) => ({
       ...g,
       endpoints: g.endpoints.filter((e) => `${e.method} ${e.path} ${e.desc}`.toLowerCase().includes(q)),
     })).filter((g) => g.endpoints.length > 0);

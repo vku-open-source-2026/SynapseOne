@@ -142,6 +142,11 @@ describe('signing HTTP API', () => {
     assert.equal(verified.data.valid, true);
     assert.equal(verified.data.trusted, true);
 
+    const direct = await call('POST', '/v1/signing/verify', signed.data, token);
+    assert.equal(direct.status, 200, JSON.stringify(direct.data));
+    assert.equal(direct.data.valid, true);
+    assert.equal(direct.data.trusted, true);
+
     const tampered = await call('POST', '/v1/signing/verify', {
       envelope: signed.data.envelope ?? signed.data,
       payload: { period: '2026-12', rows: 3 },

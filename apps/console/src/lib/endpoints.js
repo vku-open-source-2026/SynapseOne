@@ -30,6 +30,7 @@ export const GROUPS = [
   },
   {
     name: 'VIC Hackathon',
+    hidden: true,
     endpoints: [
       { method: 'POST', path: '/v1/hackathon/registrations', auth: 'none', desc: 'Public solo/individual or team (2–3) registration; per-member year and advanced skills', body: { registrationType: 'team', teamName: 'Synapse Builders', captainName: 'Nguyen Van A', captainEmail: 'captain@example.com', captainPhone: '0912345678', captainStudentId: '123456789', members: ['Tran Thi B'], memberYears: [2, 1], memberSkills: [[], []], acceptedRules: true } },
       { method: 'GET', path: '/v1/platform/hackathon/registrations', auth: 'platform', desc: 'Superadmin list/search registrations and delivery counts' },

@@ -282,17 +282,15 @@ try {
 };
 try {
   const html = renderToString(
-    <MemoryRouter initialEntries={['/hackathon']}>
+    <MemoryRouter initialEntries={['/']}>
       <AuthProvider><App /></AuthProvider>
     </MemoryRouter>,
   );
-  for (const copy of ['Đăng ký solo / cá nhân', 'không bắt buộc tìm đội', 'Đăng ký solo hoặc đội 2–3 người', 'BTC gửi API key đến email đã đăng ký.']) {
-    if (!html.includes(copy)) throw new Error(`missing solo registration copy: ${copy}`);
-  }
-  console.log(`ok [hackathon-solo-rules] (${html.length} chars)`);
+  if (html.includes('href="/hackathon"')) throw new Error('public header links to the hidden event');
+  console.log(`ok [public-navigation] (${html.length} chars)`);
 } catch (e: any) {
   failures++;
-  console.error(`FAIL [hackathon-solo-rules]: ${e?.message || e}`);
+  console.error(`FAIL [public-navigation]: ${e?.message || e}`);
 }
 
 for (const [name, Page, path, docsTab] of [
