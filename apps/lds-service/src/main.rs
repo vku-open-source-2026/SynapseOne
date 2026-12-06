@@ -3549,9 +3549,13 @@ fn build_app(state: AppState) -> Router {
             get(export_entities),
         )
         .route("/v1/lds/datasources/{id}/stats", get(datasource_stats))
-        // ETSI NGSI-LD v1 API façade
+        // ETSI NGSI-LD v1 API façade (with trailing-slash aliases for strict clients)
         .route(
             "/ngsi-ld/v1/entities",
+            get(ngsi_list_entities).post(ngsi_create_entity),
+        )
+        .route(
+            "/ngsi-ld/v1/entities/",
             get(ngsi_list_entities).post(ngsi_create_entity),
         )
         .route(
@@ -3567,13 +3571,20 @@ fn build_app(state: AppState) -> Router {
             delete(ngsi_delete_entity_attr),
         )
         .route("/ngsi-ld/v1/entityOperations/upsert", post(ngsi_batch_upsert))
+        .route("/ngsi-ld/v1/entityOperations/upsert/", post(ngsi_batch_upsert))
         .route("/ngsi-ld/v1/entityOperations/create", post(ngsi_batch_create))
+        .route("/ngsi-ld/v1/entityOperations/create/", post(ngsi_batch_create))
         .route("/ngsi-ld/v1/entityOperations/update", post(ngsi_batch_update))
+        .route("/ngsi-ld/v1/entityOperations/update/", post(ngsi_batch_update))
         .route("/ngsi-ld/v1/entityOperations/delete", post(ngsi_batch_delete))
+        .route("/ngsi-ld/v1/entityOperations/delete/", post(ngsi_batch_delete))
         .route("/ngsi-ld/v1/entityOperations/query", post(ngsi_post_query))
+        .route("/ngsi-ld/v1/entityOperations/query/", post(ngsi_post_query))
         .route("/ngsi-ld/v1/types", get(ngsi_list_types))
+        .route("/ngsi-ld/v1/types/", get(ngsi_list_types))
         .route("/ngsi-ld/v1/types/{type}", get(ngsi_get_type))
         .route("/ngsi-ld/v1/attributes", get(ngsi_list_attributes))
+        .route("/ngsi-ld/v1/attributes/", get(ngsi_list_attributes))
         .route("/ngsi-ld/v1/attributes/{attrName}", get(ngsi_get_attribute))
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(state.clone(), guard))
