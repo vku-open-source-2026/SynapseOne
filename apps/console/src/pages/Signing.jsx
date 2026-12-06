@@ -233,7 +233,7 @@ export default function Signing() {
         <Err e={keysErr} />
         <div className="mt-4">
           {keysLoading ? <TableSkeleton rows={3} cols={6} /> : keys.length ? (
-            <Table head={['Tên', 'Phiên bản', 'Thuật toán', 'Trạng thái', 'Fingerprint', 'Tạo lúc', 'Thao tác']}>
+            <Table head={['Tên', 'Phiên bản / thuật toán', 'Trạng thái', 'Fingerprint', 'Tạo lúc', 'Thao tác']}>
               {keys.map((key) => (
                 <tr key={key.id} className="border-t border-slate-100 align-top">
                   <td className="py-3 pr-4">
@@ -241,9 +241,11 @@ export default function Signing() {
                     <p className="mt-0.5 font-mono text-[11px] text-normal-text">{short(key.id, 18)}</p>
                     {key.revokeReason && <p className="mt-0.5 text-[11px] text-red-600">Lý do: {key.revokeReason}</p>}
                   </td>
-                  <td className="py-3 pr-4 tabular-nums">v{key.version}</td>
-                  <td className="py-3 pr-4 font-mono text-xs">{key.algorithm}</td>
-                  <td className="py-3 pr-4">{statusBadge('key', key.status)}</td>
+                  <td className="py-3 pr-4">
+                    <p className="tabular-nums">v{key.version}</p>
+                    <p className="font-mono text-[11px] text-normal-text">{key.algorithm}</p>
+                  </td>
+                  <td className="py-3 pr-4 whitespace-nowrap">{statusBadge('key', key.status)}</td>
                   <td className="py-3 pr-4">
                     <button type="button" title={key.fingerprint} onClick={() => copy(key.fingerprint, 'Đã sao chép fingerprint.')}
                       className="font-mono text-xs text-main-blue hover:underline">
@@ -297,16 +299,23 @@ export default function Signing() {
         <div className="mt-4">
           {sigLoading ? <TableSkeleton rows={4} cols={6} /> : signatures.length ? (
             <>
-              <Table head={['Mã chữ ký', 'Khóa', 'Payload', 'Hash', 'Ký lúc', 'Người ký', 'TSA', 'Thao tác']}>
+              <Table head={['Chữ ký', 'Khóa', 'Payload / hash', 'Ký bởi', 'TSA', 'Thao tác']}>
                 {signatures.map((record) => (
                   <tr key={record.id} className="border-t border-slate-100 align-top">
-                    <td className="py-3 pr-4 font-mono text-[11px] text-normal-text" title={record.id}>{short(record.id, 16)}</td>
+                    <td className="py-3 pr-4">
+                      <p className="font-mono text-[11px] text-normal-text" title={record.id}>{short(record.id, 16)}</p>
+                      {record.purpose && <p className="mt-0.5 text-[11px] text-normal-text">{record.purpose}</p>}
+                    </td>
                     <td className="py-3 pr-4 text-xs">{keyName(record.keyId)}</td>
-                    <td className="py-3 pr-4 text-xs">{record.payloadType}{record.purpose ? <span className="block text-[11px] text-normal-text">{record.purpose}</span> : null}</td>
-                    <td className="py-3 pr-4 font-mono text-[11px]" title={record.payloadHash}>{short(record.payloadHash, 16)}</td>
-                    <td className="py-3 pr-4 text-xs text-normal-text">{when(record.signedAt)}</td>
-                    <td className="py-3 pr-4 text-xs">{record.signerKind}{record.signerUserId ? <span className="block font-mono text-[11px] text-normal-text">{short(record.signerUserId, 12)}</span> : null}</td>
-                    <td className="py-3 pr-4">{statusBadge('tsa', record.timestampStatus)}</td>
+                    <td className="py-3 pr-4">
+                      <p className="text-xs">{record.payloadType}</p>
+                      <p className="font-mono text-[11px] text-normal-text" title={record.payloadHash}>{short(record.payloadHash, 16)}</p>
+                    </td>
+                    <td className="py-3 pr-4">
+                      <p className="text-xs text-normal-text">{when(record.signedAt)}</p>
+                      <p className="text-[11px] text-normal-text">{record.signerKind}{record.signerUserId ? ` · ${short(record.signerUserId, 10)}` : ''}</p>
+                    </td>
+                    <td className="py-3 pr-4 whitespace-nowrap">{statusBadge('tsa', record.timestampStatus)}</td>
                     <td className="py-3 pr-4">
                       <div className="flex flex-wrap gap-1">
                         <Btn kind="secondary" className="!px-2.5 !py-1 !text-xs" loading={busy === `verify:${record.id}`} onClick={() => verify(record)}>Xác minh</Btn>
