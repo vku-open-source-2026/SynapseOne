@@ -30,10 +30,17 @@ export const SERVICE_CATALOG = [
   },
   {
     id: 'iam', docsTab: 'iam', group: 'platform', label: 'IAM & Auth',
-    consoleRoute: '/orgs', activePaths: ['/orgs', '/accounts', '/users', '/roles', '/policies', '/keys', '/service-accounts', '/authorize', '/audit', '/security'], port: '4001', prefix: '/v1/auth, /v1/orgs, /v1/accounts, …',
+    consoleRoute: '/orgs', activePaths: ['/orgs', '/accounts', '/users', '/roles', '/policies', '/keys', '/signing', '/service-accounts', '/authorize', '/audit', '/security'], port: '4001', prefix: '/v1/auth, /v1/orgs, /v1/accounts, …',
     category: 'Identity & Access', desc: 'Organizations, accounts, users, roles, policies, keys, OIDC, optional MFA, audit and usage',
     keywords: ['iam', 'auth', 'identity', 'org', 'account', 'user', 'role', 'policy', 'api key', 'oidc', 'mfa', 'scim'],
     iconColor: 'from-emerald-400 to-teal-600', bgGradient: 'linear-gradient(135deg, #34d399 0%, #0f766e 100%)', shadowColor: 'rgba(16, 185, 129, 0.28)',
+  },
+  {
+    id: 'signing', docsTab: 'iam', showInDocs: false, group: 'platform', label: 'Chữ ký số',
+    consoleRoute: '/signing', activePaths: ['/signing'], port: '4001', prefix: '/v1/signing',
+    category: 'Identity & Access', desc: 'Detached signing keys, immutable signature log and RFC 3161 timestamps inside IAM',
+    keywords: ['signing', 'signature', 'digital signature', 'chữ ký số', 'ed25519', 'ecdsa', 'timestamp', 'tsa', 'rfc 3161', 'key'],
+    iconColor: 'from-sky-400 to-indigo-600', bgGradient: 'linear-gradient(135deg, #38bdf8 0%, #4f46e5 100%)', shadowColor: 'rgba(56, 189, 248, 0.28)',
   },
   {
     id: 'workflow', docsTab: 'workflow', group: 'platform', label: 'SynapseFlow',
@@ -144,7 +151,7 @@ export const DOC_GROUPS = ['start', 'platform', 'data', 'analytics', 'clients'];
 
 export const DOC_TABS = [
   { id: 'overview', group: 'start' },
-  ...SERVICE_CATALOG.map(({ id, group }) => ({ id, group })),
+  ...SERVICE_CATALOG.filter(({ showInDocs }) => showInDocs !== false).map(({ id, group }) => ({ id, group })),
   ...CLIENT_TABS,
 ];
 

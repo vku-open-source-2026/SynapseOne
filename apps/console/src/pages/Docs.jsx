@@ -1338,7 +1338,7 @@ const GUIDE_ICON = 'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg
 function Overview({ setTab }) {
   const { m } = useI18n();
   const d = m.docsPage;
-  const guides = [...SERVICE_CATALOG, ...CLIENT_TABS];
+  const guides = [...SERVICE_CATALOG.filter(({ showInDocs }) => showInDocs !== false), ...CLIENT_TABS];
   return (
     <div className="space-y-10">
       <DocHeader kicker={d.overviewKicker} title={d.overviewTitle}><p>{d.overviewLead}</p></DocHeader>

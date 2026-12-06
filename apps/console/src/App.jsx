@@ -41,6 +41,7 @@ const Users = lazyWithRetry(() => import('./pages/Users.jsx'));
 const Roles = lazyWithRetry(() => import('./pages/Roles.jsx'));
 const Policies = lazyWithRetry(() => import('./pages/Policies.jsx'));
 const Keys = lazyWithRetry(() => import('./pages/Keys.jsx'));
+const Signing = lazyWithRetry(() => import('./pages/Signing.jsx'));
 const ServiceAccounts = lazyWithRetry(() => import('./pages/ServiceAccounts.jsx'));
 const Quotas = lazyWithRetry(() => import('./pages/Quotas.jsx'));
 const Workflows = lazyWithRetry(() => import('./pages/Workflows.jsx'));
@@ -207,6 +208,7 @@ function AppRoutes() {
           <Route path="/roles" element={<Guard><ConsoleLayout><Roles /></ConsoleLayout></Guard>} />
           <Route path="/policies" element={<Guard><ConsoleLayout><Policies /></ConsoleLayout></Guard>} />
           <Route path="/keys" element={<Guard><ConsoleLayout><Keys /></ConsoleLayout></Guard>} />
+          <Route path="/signing" element={<Guard><ConsoleLayout><Signing /></ConsoleLayout></Guard>} />
           <Route path="/service-accounts" element={<Guard><ConsoleLayout><ServiceAccounts /></ConsoleLayout></Guard>} />
           <Route path="/quotas" element={<Guard><ConsoleLayout><Quotas /></ConsoleLayout></Guard>} />
           <Route path="/workflows" element={<Guard><ConsoleLayout><Workflows /></ConsoleLayout></Guard>} />

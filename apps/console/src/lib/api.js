@@ -135,6 +135,15 @@ const pageQs = (params = {}) => {
   }
   return `?${q.toString()}`;
 };
+// Plain query string for endpoints that do not use the paged envelope.
+const qs = (params = {}) => {
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null && String(v) !== '') q.set(k, String(v));
+  }
+  const s = q.toString();
+  return s ? `?${s}` : '';
+};
 
 async function uploadBinary(path, body, contentType, auth) {
   const headers = { 'Content-Type': contentType || 'application/octet-stream' };
@@ -248,6 +257,13 @@ export const api = {
       ...(opts.userId ? { userId: opts.userId } : {}),
     }, a),
   rotateKey: (id, graceSeconds, a) => post(`/v1/keys/${encodeURIComponent(id)}/rotate`, { graceSeconds: graceSeconds || 0 }, a),
+  signingKeys: (params, a) => get(`/v1/signing/keys${qs(params)}`, a),
+  signingKey: (id, a) => get(`/v1/signing/keys/${encodeURIComponent(id)}`, a),
+  createSigningKey: (body, a) => post('/v1/signing/keys', body, a),
+  rotateSigningKey: (id, body, a) => post(`/v1/signing/keys/${encodeURIComponent(id)}/rotate`, body, a),
+  revokeSigningKey: (id, reason, a) => post(`/v1/signing/keys/${encodeURIComponent(id)}/revoke`, { reason }, a),
+  signingSignatures: (params, a) => get(`/v1/signing/signatures${qs(params)}`, a),
+  verifySignature: (body, a) => post('/v1/signing/verify', body, a),
   sessions: (a) => get('/v1/auth/sessions', a),
   revokeSession: (id, a) => del(`/v1/auth/sessions/${encodeURIComponent(id)}`, a),
   managedPolicies: (a) => get('/v1/managed-policies', a),
