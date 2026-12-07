@@ -5,6 +5,26 @@ Node's built-in `fetch`. The tunnel connector uses the small, pinned `ws` runtim
 dependency, installed automatically with the CLI; no separate connector binary
 is needed.
 
+One install covers the platform and every deployed service:
+
+| Area | Commands |
+| --- | --- |
+| Gateway | `health` |
+| IAM / auth | `login`, `mfa`, `refresh`, `logout-all`, `verify`, `use-key`, `whoami`, `orgs`, `accounts`, `users`, `roles`, `policies`, `managed-policies`, `org-admin`, `sessions`, `attach`, `detach`, `assign`, `unassign`, `authz`, `sim`, `audit`, `keys`, `sa`, `credentials`, `usage`, `scim` |
+| SynapseTSA | `signing` |
+| Workflow | `workflows`, `runners`, `executions`, `templates`, `human-tasks`, `webhook` |
+| Secrets | `secrets` |
+| SynapseBase / Search | `base`, `search` |
+| SynapseLDS | `lds` |
+| Faststore / Queue / Stream | `faststore`, `queue`, `stream` |
+| SynapseOCS | `ocs` |
+| Notifications | `notifications` |
+| Inference / AI | `inference`, `ai` |
+| Warehouse / Lakehouse | `warehouse`, `lakehouse` |
+| SynapseDNS | `dns` |
+| Synapse Tunnel | `tunnel` |
+| New endpoints | `call` |
+
 ## Install
 
 ```bash
@@ -26,7 +46,7 @@ npm link ./tools/cli   # then call `synapseone ...` anywhere
 ## Quick start
 
 ```bash
-# Defaults to https://synapseone.space (or pass --base http://localhost:8080 for local dev)
+# Defaults to https://api.synapseone.space (or pass --base http://localhost:8080 for local dev)
 synapseone login --email demo@acme.local
 synapseone orgs
 synapseone accounts create prod Production
@@ -35,11 +55,20 @@ synapseone workflows create --template webhook-to-log --name demo
 synapseone audit --limit 20
 
 # Data plane
+synapseone base collections create kb
 synapseone faststore set cache:demo --value '{"ok":true}' --ttl 300
 synapseone queue send emails --payload '{"to":"a@b.c"}'
 synapseone stream publish telemetry --payload '{"value":25.4}'
 synapseone ocs put city-assets map.png --file ./map.png
 synapseone notifications send a@b.c --channel email --subject Hi --body Hello
+synapseone inference chat "summarize the incident"
+
+# Edge and evidence
+synapseone dns zones create example.com --nameserver ns1.example.com
+synapseone dns records create example.com --type A --name www --address 203.0.113.10
+synapseone tunnel http 3000 --subdomain myapp -d
+synapseone signing keys create evidence
+synapseone signing sign --key-name evidence --payload '{"invoice":42}' --purpose invoice:42
 ```
 
 For local container development: add `--base http://localhost:8080` (or `export SYNAPSEONE_BASE_URL=http://localhost:8080`).
@@ -49,6 +78,49 @@ MFA is disabled by default in the current deployment. If an operator sets
 `synapseone login --email … --password … --code 123456`.
 Manage it with `synapseone mfa status|setup|enable|recovery-codes|disable`
 (org admins: `mfa reset|unlock <user-id>`).
+
+## SynapseDNS
+
+Manage organization-owned authoritative zones and records through the gateway
+`/v1/dns` namespace. Cross-org access returns `404`.
+
+```bash
+synapseone dns zones list
+synapseone dns zones create example.com --nameserver ns1.example.com --nameserver ns2.example.com
+synapseone dns zones get example.com
+synapseone dns records list example.com
+synapseone dns records create example.com --type A --name www --address 203.0.113.10 --ttl 300
+synapseone dns records create example.com --type MX --name @ --priority 10 --target mail.example.com
+synapseone dns records create example.com --type TXT --name @ --text 'v=spf1 ~all'
+synapseone dns records update example.com <record-id> --ttl 60
+synapseone dns records delete example.com <record-id>
+synapseone dns zones delete example.com
+```
+
+Supported types: `A`, `AAAA`, `CNAME`, `MX`, `TXT`, `NS`, `SOA`, `SRV`, `CAA`,
+`PTR`. Any create/update also accepts a full JSON body with `--file` or
+`--data`.
+
+## SynapseTSA / signing
+
+Detached Ed25519/RSA-PSS/ECDSA envelopes over RFC 8785 canonical JSON or a
+SHA-256 digest. Private keys never leave IAM.
+
+```bash
+synapseone signing keys create evidence --algorithm ed25519
+synapseone signing keys list
+synapseone signing keys get <key-id>
+synapseone signing keys rotate <key-id>
+synapseone signing keys revoke <key-id> --reason "retired"
+
+synapseone signing sign --key-name evidence --payload '{"invoice":42}' --purpose invoice:42 > envelope.json
+synapseone signing sign --key-name evidence --payload-file ./artifact.tar.gz --purpose release:1
+synapseone signing verify --envelope-file envelope.json --payload '{"invoice":42}'
+synapseone signing verify --signature-id <sig-id>
+synapseone signing signatures list --key-id <key-id>
+```
+
+`sign` prints the full envelope JSON so it can be stored beside the artifact.
 
 ## Redirects, timeouts and response limits
 
@@ -116,16 +188,22 @@ connector aborts active upstream work and closes the WebSocket cleanly.
 
 ```bash
 synapseone tunnel http 3000 --subdomain myapp -d
+synapseone tunnel start 3000 --subdomain myapp
 synapseone tunnel status
 synapseone tunnel logs myapp -f
 synapseone tunnel stop myapp
+synapseone tunnel restart myapp
+synapseone tunnel list
+synapseone tunnel quota
+synapseone tunnel delete myapp
+synapseone tunnel rotate-token myapp
 synapseone tunnel run --help
 ```
 
 ## Stable releases
 
 Stable CLI packages are published from `cli-v<version>` tags (for example
-`cli-v0.12.0`). The tag must match this package's version. The release workflow
+`cli-v0.13.0`). The tag must match this package's version. The release workflow
 runs the CLI tests, publishes `@synapseone/cli` to npm and verifies the registry
 version before the release is considered complete.
 

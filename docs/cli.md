@@ -1,8 +1,43 @@
-# `synapseone` CLI — one install for platform and Tunnel commands (Node 18+)
+# `synapseone` CLI — one install for every SynapseOne service (Node 18+)
 
 Apache-2.0. Part of [SynapseOne](../README.md) Tier-1 PaaS. Platform commands use
 Node's built-in `fetch`; the outbound Tunnel connector bundles the pinned `ws`
-runtime dependency. Install once and use the same `synapseone` binary.
+runtime dependency. Install once and use the same `synapseone` binary for the
+control plane, every data service, SynapseDNS, Synapse Tunnel and SynapseTSA.
+
+## Service coverage
+
+Every deployed product service has first-class commands. The generic `call`
+escape hatch remains available for new endpoints, but it is not required for
+normal operation.
+
+| Service | Gateway namespace | CLI command group |
+| --- | --- | --- |
+| Gateway & Ops | `/health`, `/ready` | `health` |
+| IAM / auth | `/v1/auth`, `/v1/orgs`, `/v1/accounts`, `/v1/users`, `/v1/roles`, `/v1/policies`, `/v1/keys`, `/v1/service-accounts`, `/v1/audit`, `/v1/usage`, `/v1/scim` | `login`, `mfa`, `refresh`, `logout-all`, `verify`, `use-key`, `whoami`, `orgs`, `accounts`, `users`, `roles`, `policies`, `managed-policies`, `org-admin`, `sessions`, `attach`, `detach`, `assign`, `unassign`, `authz`, `sim`, `audit`, `keys`, `sa`, `credentials`, `usage`, `scim` |
+| SynapseTSA / digital signatures | `/v1/signing` | `signing` |
+| Workflow | `/v1/workflows`, `/v1/executions`, `/v1/templates`, `/webhook/*` | `workflows`, `executions`, `templates`, `webhook` |
+| Workflow runners | `/v1/workflow-runners` | `runners` |
+| Human tasks | `/v1/human-tasks` | `human-tasks` |
+| Secrets | `/v1/secrets` | `secrets` |
+| SynapseBase | `/v1/base` | `base` |
+| SynapseSearch | `/v1/search` | `search` |
+| SynapseLDS | `/v1/lds` | `lds` |
+| Synapse Faststore | `/v1/faststore` | `faststore` |
+| SynapseQueue | `/v1/queue` | `queue` |
+| SynapseStream | `/v1/stream` | `stream` |
+| SynapseOCS | `/v1/ocs`, `/v1/storage` | `ocs` |
+| SynapseNotifications | `/v1/notifications` | `notifications` |
+| Synapse Inference | `/v1/inference`, `/v1/inference-jobs` | `inference` |
+| Synapse AI assistant | `/v1/ai` | `ai` |
+| Synapse Warehouse | `/v1/warehouse` | `warehouse` |
+| Synapse Lakehouse | `/v1/lakehouse` | `lakehouse` |
+| SynapseDNS | `/v1/dns` | `dns` |
+| Synapse Tunnel | `/v1/tunnel` | `tunnel` |
+| Any other route | — | `call` |
+
+The Console is a browser UI and is not managed by the CLI. Platform-only
+`/v1/platform/*` operator flows use a separate step-up session in the Console.
 
 ## Install
 
@@ -45,9 +80,32 @@ synapseone accounts create prod Production
 synapseone authz <user-id> workflow:Execute "*" --context team=etl
 synapseone workflows create --template webhook-to-log --name demo
 synapseone audit --limit 20
+
+# Data plane
+synapseone faststore set cache:demo --value '{"ok":true}' --ttl 300
+synapseone queue send emails --payload '{"to":"a@b.c"}'
+synapseone stream publish telemetry --payload '{"value":25.4}'
+synapseone ocs put city-assets map.png --file ./map.png
+synapseone notifications send a@b.c --channel email --subject Hi --body Hello
+
+# Edge
+synapseone dns zones create example.com --nameserver ns1.example.com
+synapseone dns records create example.com --type A --name www --address 203.0.113.10
+synapseone tunnel http 3000 --subdomain myapp -d
+
+# Trusted evidence
+synapseone signing keys create evidence --algorithm ed25519
+synapseone signing sign --key-name evidence --payload '{"invoice":42}' --purpose invoice:42
 ```
 
-For local container development: add `--base http://localhost:8080` (or `export SYNAPSEONE_BASE_URL=http://localhost:8080`).
+For local container development: add `--base http://localhost:8080` (or
+`export SYNAPSEONE_BASE_URL=http://localhost:8080`).
+
+MFA is disabled by default in the current deployment. If an operator sets
+`SYNAPSEONE_MFA_ENABLED=true`, enrolled accounts can use
+`synapseone login --email … --password … --code 123456`.
+Manage it with `synapseone mfa status|setup|enable|recovery-codes|disable`
+(org admins: `mfa reset|unlock <user-id>`).
 
 ## Configuration
 
@@ -68,11 +126,14 @@ The CLI resolves credentials in this order (first match wins):
 2. `$SYNAPSEONE_TOKEN` / `$SYNAPSEONE_API_KEY` environment variables
 3. `token` / `apiKey` in `~/.synapseone/config.json`
 
-> **Security note:** Prefer env vars or config file over `--token`/`--apikey` flags, since flags are visible via `ps` and shell history.
+> **Security note:** Prefer env vars or the config file over `--token`/`--apikey`
+> flags, since flags are visible via `ps` and shell history.
 
 ### Config file
 
-`synapseone login` and `synapseone use-key` save credentials to `~/.synapseone/config.json` (file permissions `0600`, owner-only). The refresh token is also stored for `refresh` / `logout-all` reuse.
+`synapseone login` and `synapseone use-key` save credentials to
+`~/.synapseone/config.json` (file permissions `0600`, owner-only). The refresh
+token is also stored for `refresh` / `logout-all` reuse.
 
 ```bash
 # Show saved config (secrets are redacted)
@@ -87,133 +148,52 @@ synapseone config
 | `--token <jwt>` | Bearer token |
 | `--apikey <key>` | API key |
 | `--json` | Output raw JSON (script-friendly) |
-| `--context k=v` | Add context key-value (repeatable) |
-| `--file <path>` | Read a JSON body (or binary object for `ocs put`) from a file |
-| `--data <json\|path>` | Inline JSON or JSON file for workflow input / payloads (alias: `--input`) |
+| `--context k=v` | Authorization context key-value (repeatable) |
+| `--file <path>` | Read a JSON body (or a binary object for `ocs put` / `ocs part`) |
+| `--data <json\|path>` | Inline JSON or JSON file for bodies/payloads (alias: `--input`) |
 | `--input <json\|path>` | Same as `--data` |
-| `--value <json\|text>` | Value for faststore/queue/stream/set operations (JSON when parseable) |
+| `--value <json\|text>` | Value for faststore/queue/stream/secrets operations |
 | `--value-file <path>` | Read a literal string value from a file (secrets, credentials) |
-| `--ttl <seconds>` | TTL for faststore keys, queue locks/visibility |
-| `--payload <json\|text>` | Queue/stream event payload (alias: `--data`) |
+| `--text <string>` | Plain text value (TXT records, notification/template text) |
+| `--payload <json\|text>` | Queue/stream event payload; JSON payload for `signing sign` |
+| `--payload-text <text>` | Sign/verify a UTF-8 text payload |
+| `--payload-base64 <base64>` | Sign/verify exact base64-decoded bytes |
+| `--payload-file <path>` | Sign/verify the exact bytes in a file (sent as base64) |
+| `--payload-hash sha256:<hex>` | Sign/verify a pre-computed SHA-256 digest |
+| `--ttl <seconds>` | TTL for faststore keys, DNS records, locks and queue visibility |
 | `--output <path>` | Write binary `ocs get` output to a file |
-| `--channel <name>` | Notification channel (`email`\|`sms`\|`webhook`\|`push`\|`log`) |
-| `--to <recipient>` | Notification recipient (email, phone, or webhook URL) |
-| `--subject <s>` / `--body <s>` | Notification subject/body |
-| `--scope <s>` | Secret scope (`tenant`\|`account`\|`workflow`) |
-| `--from <ISO>` / `--to <ISO>` | Usage analytics time window |
-| `--column name:type` | Warehouse dataset column (repeatable) |
-| `--sql <query>` | Read-only warehouse SQL |
-| `--collection <name>` | Search/reindex collection filter (repeatable) |
-| `--filter k=v` | Search filter (repeatable) |
-| `--secret-version <N>` | Secret version for `secrets read`/`revoke` |
-| `--limit <N>` | Limit results (`0..9999`) |
-| `--offset <N>` | Skip N executions (`0..9999`, `0` = first page) |
-| `--workflow-id <ID>` | Filter executions by workflow (alias: `--workflow`, `--workflowId`) |
-| `--status <s>` | Filter executions (`success`\|`error`\|`running`) |
-| `--include-data` | Include per-node I/O (`includeData=true`) |
-| `--path <p>` | Webhook path for `webhook <path>` |
-| `--method <m>` | Webhook HTTP method (`GET`\|`POST`\|`PUT`\|`PATCH`\|`DELETE`\|`HEAD`); also `call <METHOD>` |
-| `--type <t>` | Credential type (`bearer`\|`basic`\|`apiKey`\|`oauth2`) |
-| `--secret <S>` | Credential secret (prefer `--secret-file`/env — flags leak via `ps`) |
-| `--secret-file <path>` | Read credential secret from file (preferred) |
-| `--expires-at <ISO>` | Credential expiry timestamp |
-| `--actor <id>` | Filter by actor |
-| `--name <name>` | Name for create operations |
-| `--template <name>` | Template name |
+| `--limit <N>` / `--offset <N>` | Pagination |
+| `--name <name>` | Name for create/update operations |
+| `--template <name>` | Workflow template name |
 | `--email <email>` | Email for login |
-| `--org <slug>` | Org slug |
+| `--org <slug>` | Org slug or org id, depending on the command |
+| `--account <id>` | Account id, depending on the command |
 | `--label <label>` | Label/name |
+| `--scope <s>` | Secret scope (`tenant`\|`account`\|`workflow`) |
+| `--timeout <MS>` | Request timeout (default 30000) |
+| `--max-redirects <N>` | Redirect budget (default 10) |
+| `--trusted-redirect-origin <URL>` | Allow a cross-origin redirect (repeatable) |
+
+## Redirects, timeouts and response limits
+
+- Redirects are handled manually. Same-origin redirects keep the
+  `Authorization`/`X-API-Key` headers. Cross-origin redirects are refused unless
+  the target origin is passed with `--trusted-redirect-origin` (or listed in
+  `SYNAPSEONE_TRUSTED_REDIRECT_ORIGINS`); trusted hops are followed **without**
+  credentials. Other cross-origin redirects fail before contacting the target.
+- `--timeout MS` (or `SYNAPSEONE_TIMEOUT_MS`, default 30000) covers connection,
+  headers and body reads, so a stalled body exits non-zero instead of hanging.
+  `--max-redirects N` / `SYNAPSEONE_MAX_REDIRECTS` defaults to 10.
+- JSON responses are capped at 8 MiB and binary downloads at 128 MiB. Override
+  with `SYNAPSEONE_MAX_JSON_BYTES` / `SYNAPSEONE_MAX_BINARY_BYTES`; `0` disables
+  a cap. Overflow is an explicit error, never a silently truncated file.
+- The gateway does not redirect normal API routes; use the canonical HTTPS base
+  URL instead of relying on an HTTP→HTTPS redirect (cross-origin, so it is
+  unauthenticated even when trusted).
 
 ## Commands
 
-### Auth
-
-#### `login`
-```bash
-synapseone login --email <email> [--org <slug>] [--base <url>]
-```
-Dev login. Saves token + refresh token to config.
-
-```bash
-synapseone login --email demo@acme.local
-synapseone login --email alice@acme.local --org acme
-```
-#### `login`
-```bash
-synapseone login --email <email> [--org <slug>] [--password <pw>] [--code <123456> | --recovery-code <code>] [--base <url>]
-```
-Signs in and saves token + refresh token to config. Without `--password` it uses the
-dev login (disabled when `IAM_ALLOW_DEV_LOGIN=false`). MFA is disabled in the current
-deployment (`SYNAPSEONE_MFA_ENABLED=false`). When an operator enables MFA and the
-account is enrolled, pass the authenticator code (or a recovery code); otherwise the
-command explains that MFA is required.
-
-```bash
-synapseone login --email demo@acme.local
-synapseone login --email alice@acme.local --org acme --password '...' --code 492039
-```
-
-#### `mfa`
-
-These commands are available only when `SYNAPSEONE_MFA_ENABLED=true`; the current
-deployment returns `403 mfa_disabled` for self-service MFA mutations.
-
-```bash
-synapseone mfa [status]                      # enabled? recovery codes left
-synapseone mfa setup                         # prints the secret + otpauth:// URL
-synapseone mfa enable <code>                 # turns MFA on, prints 10 recovery codes once
-synapseone mfa recovery-codes <code>         # replaces the recovery codes
-synapseone mfa disable --code <code>         # or --recovery-code <code>
-synapseone mfa reset <user-id>               # org admins: lost device
-synapseone mfa unlock <user-id>              # org admins: clear a sign-in lockout
-```
-One-time secrets (TOTP secret, recovery codes, new API keys) are written once to
-stdout, never to a log.
-
-#### `refresh`
-```bash
-synapseone refresh [refresh-token]
-```
-Rotates the access token (atomic server-side). Uses `$SYNAPSEONE_REFRESH_TOKEN` or config if no argument given.
-
-```bash
-synapseone refresh
-synapseone refresh eyJhbGciOi...
-```
-
-#### `logout-all`
-```bash
-synapseone logout-all [refresh-token]
-```
-Revokes ALL sessions of the token owner.
-
-```bash
-synapseone logout-all
-```
-
-#### `logout`
-```bash
-synapseone logout
-```
-Clears saved credentials from config.
-
-#### `verify`
-```bash
-synapseone verify
-```
-Checks the current Bearer token or API key.
-
-#### `use-key`
-```bash
-synapseone use-key <api-key>
-```
-Saves an API key to config (instead of a token).
-
-```bash
-synapseone use-key sk_live_abc123...
-```
-
-#### `health`
+### Gateway health
 
 ```bash
 synapseone health            # GET /health
@@ -224,135 +204,145 @@ synapseone health --ready --json
 A 2xx HTML response (wrong `--base`, e.g. the console host) is rejected with a
 clear error instead of printing the SPA.
 
-#### `whoami`
-```bash
-synapseone whoami
-```
-Shows the current user (`/v1/auth/me`).
+### Auth and session
 
-#### `config`
+#### `login`
+
 ```bash
-synapseone config
+synapseone login --email <email> [--org <slug>] [--password <pw>] [--code <123456> | --recovery-code <code>] [--base <url>]
 ```
-Shows saved config with secrets redacted.
+
+Signs in and saves the token + refresh token. Without `--password` it uses the
+dev login (disabled when `IAM_ALLOW_DEV_LOGIN=false`). When MFA is enabled and
+the account is enrolled, pass the authenticator code or a recovery code.
+
+```bash
+synapseone login --email demo@acme.local
+synapseone login --email alice@acme.local --org acme --password '...' --code 492039
+```
+
+#### `mfa`
+
+Available only when `SYNAPSEONE_MFA_ENABLED=true`; the current deployment
+returns `403 mfa_disabled` for self-service MFA mutations.
+
+```bash
+synapseone mfa [status]                      # enabled? recovery codes left
+synapseone mfa setup                         # prints the secret + otpauth:// URL
+synapseone mfa enable <code>                 # turns MFA on, prints 10 recovery codes once
+synapseone mfa recovery-codes <code>         # replaces the recovery codes
+synapseone mfa disable --code <code>         # or --recovery-code <code>
+synapseone mfa reset <user-id>               # org admins: lost device
+synapseone mfa unlock <user-id>              # org admins: clear a sign-in lockout
+```
+
+One-time secrets (TOTP secret, recovery codes, new API keys) are written once to
+stdout, never to a log.
+
+#### `refresh` / `logout-all` / `logout`
+
+```bash
+synapseone refresh [refresh-token]           # rotate the access token
+synapseone logout-all [refresh-token]        # revoke ALL sessions of the token owner
+synapseone logout                            # clear saved credentials
+```
+
+`refresh` and `logout-all` use `$SYNAPSEONE_REFRESH_TOKEN` or the config file
+when no argument is given.
+
+#### `verify` / `use-key` / `whoami` / `config`
+
+```bash
+synapseone verify                            # check the current Bearer token or API key
+synapseone use-key <api-key>                 # save an API key instead of a token
+synapseone whoami                            # GET /v1/auth/me
+synapseone config                            # show saved config with secrets redacted
+```
+
+#### `sessions`
+
+```bash
+synapseone sessions [list]                   # your refresh-token sessions
+synapseone sessions revoke <session-id>
+```
 
 ### Organizations
 
-#### `orgs`
 ```bash
-synapseone orgs
-synapseone orgs list
-```
-Lists all organizations.
-
-#### `orgs create`
-```bash
+synapseone orgs [list]
 synapseone orgs create <slug> [name]
+synapseone orgs get <org-id>
+synapseone orgs update <org-id> <display-name>
+synapseone orgs quotas <org-id>
 ```
-Creates an organization.
 
 ```bash
 synapseone orgs create acme2 "ACME 2"
+synapseone orgs quotas org_abc123
 ```
 
 ### Accounts
 
-#### `accounts`
 ```bash
-synapseone accounts [org]
-synapseone accounts list [org]
-```
-Lists accounts in an organization. If no org is given, uses the first available org.
-
-#### `accounts create`
-```bash
+synapseone accounts [org] [list]
 synapseone accounts create [org] <slug> [name]
+synapseone accounts get <account-id>
+synapseone accounts update <account-id> <display-name>
+synapseone accounts retire <account-id>
+synapseone accounts reactivate <account-id>
 ```
-Creates an account under an organization.
+
+If no org is given, `accounts` uses the first available org. `retire` is
+reversible with `reactivate`; revoked credentials are not restored.
 
 ```bash
 synapseone accounts create prod Production
 synapseone accounts create my-org prod Production
+synapseone accounts retire acc_abc123
 ```
 
 ### Users
 
-#### `users`
 ```bash
-synapseone users [org]
-synapseone users list [org]
-```
-Lists users in an organization.
-
-#### `users create`
-```bash
+synapseone users [org] [list]
 synapseone users create <org> <email> [name]
+synapseone users update <user-id> <display-name>
+synapseone users policies <user-id>          # effective policy documents
+synapseone users roles <user-id>             # assigned roles
 ```
-Creates a user in an organization.
 
 ```bash
 synapseone users create my-org alice@acme.local "Alice"
-```
-
-#### `users policies`
-```bash
-synapseone users policies <user-id>
-```
-Shows the effective policy documents of a user.
-
-```bash
 synapseone users policies usr_abc123
 ```
 
 ### Roles
 
-#### `roles`
 ```bash
-synapseone roles <account>
-synapseone roles list <account>
-```
-Lists roles in an account.
-
-#### `roles create`
-```bash
+synapseone roles <account> [list]
 synapseone roles create <account> <slug>
+synapseone roles update <role-id> <description>
+synapseone roles delete <role-id>
 ```
-Creates a role in an account.
 
 ```bash
 synapseone roles create acc_abc123 etl-runner
+synapseone roles update rol_abc123 "Nightly ETL only"
 ```
 
-#### `roles delete`
-```bash
-synapseone roles delete <role-id>
-```
-Deletes a role.
+### Policies and managed policies
 
 ```bash
-synapseone roles delete rol_abc123
-```
-
-### Policies
-
-#### `policies`
-```bash
-synapseone policies <account>
-synapseone policies list <account>
-```
-Lists policies in an account.
-
-#### `policies create`
-```bash
+synapseone policies <account> [list]
 synapseone policies create <account> <slug> --file <policy.json>
-```
-Creates an IAM policy from a JSON file.
-
-```bash
-synapseone policies create acc_abc123 wf-exec --file policy.json
+synapseone policies create <account> <slug> --managed ReadOnlyAccess
+synapseone policies update <policy-id> [--description D] [--file policy.json]
+synapseone policies delete <policy-id>
+synapseone managed-policies
 ```
 
 Example `policy.json`:
+
 ```json
 {
   "Version": "2012-17-10",
@@ -364,146 +354,95 @@ Example `policy.json`:
 }
 ```
 
-#### `policies delete`
 ```bash
-synapseone policies delete <policy-id>
-```
-Deletes a policy.
-
-```bash
-synapseone policies delete pol_abc123
+synapseone policies create acc_abc123 wf-exec --file policy.json
+synapseone managed-policies
 ```
 
-### Role-policy attachment
+### Role-policy and user-role attachment
 
-#### `attach`
 ```bash
 synapseone attach <role-id> <policy-id>
+synapseone detach <role-id> <policy-id>
+synapseone assign <user-id> <role-id>
+synapseone unassign <user-id> <role-id>
 ```
-Attaches a policy to a role.
 
 ```bash
 synapseone attach rol_abc123 pol_abc123
-```
-
-#### `assign`
-```bash
-synapseone assign <user-id> <role-id>
-```
-Assigns a role to a user.
-
-```bash
 synapseone assign usr_abc123 rol_abc123
 ```
 
-### Authorization
+### Organization administrators
 
-#### `authz`
+```bash
+synapseone org-admin <user-id> on|off
+```
+
+### Authorization and policy simulation
+
 ```bash
 synapseone authz <user-id> <action> <resource> [--context k=v]
-```
-Checks whether a user is authorized to perform an action on a resource.
-
-```bash
-synapseone authz usr_abc123 workflow:Execute "*"
-synapseone authz usr_abc123 workflow:Execute "wf_123" --context team=etl
-```
-
-#### `sim`
-```bash
 synapseone sim --file <policy.json> <action> <resource> [--context k=v]
 ```
-Dry-runs policy documents without a user (like AWS IAM Policy Simulator).
+
+`sim --file` can contain a single policy object or an array of policies.
 
 ```bash
-synapseone sim --file policy.json workflow:Execute "*"
-synapseone sim --file policies.json workflow:Execute "wf_123" --context env=prod
+synapseone authz usr_abc123 workflow:Execute "wf_123" --context team=etl
+synapseone sim --file policies.json workflow:Execute "*" --context env=prod
 ```
 
-The `--file` can contain a single policy object or an array of policies.
+### Audit, usage and SCIM
 
-### Audit
-
-#### `audit`
 ```bash
 synapseone audit [--limit <N>] [--actor <id>]
-```
-Reads the audit log.
+synapseone usage summary [--from ISO] [--to ISO] [--feature base] \
+  [--account UUID] [--actor UUID] [--method GET] [--status 200] \
+  [--status-class 4xx] [--q TEXT]
+synapseone usage events [--from ISO] [--to ISO] [--limit 200] [--offset 0]
 
-```bash
-synapseone audit
-synapseone audit --limit 20
-synapseone audit --limit 50 --actor usr_abc123
+synapseone scim tokens
+synapseone scim token create [--description okta] [--scopes scim:read,scim:write] [--ttl 86400]
+synapseone scim token revoke <id>
 ```
+
+`audit` is tenant-scoped and returns recent decisions. SCIM tokens are shown
+once on create.
 
 ### API keys
 
-#### `keys create`
 ```bash
-synapseone keys create <account> [--name <name>]
-```
-Creates an API key. The key is shown once — save it immediately.
-
-```bash
-synapseone keys create acc_abc123 --name ci-deploy
-```
-
-#### `keys revoke`
-```bash
-synapseone keys revoke <key-id>
-```
-Revokes an API key.
-
-```bash
-synapseone keys revoke key_abc123
-```
-
-#### `keys list`
-```bash
+synapseone keys create <account> [--name <name>] [--scopes a,b] [--user <user-id>]
 synapseone keys list <account>
-```
-Lists key metadata (id/prefix only — never secret values).
-
-```bash
-synapseone keys list acc_abc123
-```
-
-#### `keys verify`
-```bash
+synapseone keys get <key-id>
+synapseone keys rotate <key-id> [--grace <seconds>]
+synapseone keys revoke <key-id>
 synapseone keys verify <api-key>
 ```
-Checks a raw API key via the internal verify endpoint.
+
+`create` and `rotate` print the secret once. `rotate` accepts a zero-downtime
+grace window (up to 7 days) during which the old key remains valid.
 
 ```bash
-synapseone keys verify sk_live_abc123...
+synapseone keys create acc_abc123 --name ci-deploy --scopes 'workflow:*,*:read'
+synapseone keys rotate key_abc123 --grace 86400
 ```
 
 ### Service accounts
 
-#### `sa`
 ```bash
-synapseone sa <account>
-synapseone sa list <account>
-```
-Lists service accounts in an account.
-
-#### `sa create`
-```bash
+synapseone sa <account> [list]
 synapseone sa create <account> <slug>
+synapseone sa get <sa-id>
+synapseone sa token <sa-id>                  # short-lived JWT, shown once
+synapseone sa roles <sa-id>
+synapseone sa grant <sa-id> <role-id>
+synapseone sa revoke-role <sa-id> <role-id>
 ```
-Creates a service account.
 
 ```bash
 synapseone sa create acc_abc123 etl-bot
-```
-
-#### `sa token`
-```bash
-synapseone sa token <sa-id>
-```
-Mints a short-lived JWT for a service account. The token is shown once — save it immediately.
-
-```bash
 synapseone sa token sa_abc123
 ```
 
@@ -515,255 +454,225 @@ metadata only (`{id, name, type, accountId, expiresAt, version}`).
 Prefer `--secret-file` (or `$SYNAPSEONE_CREDENTIAL_SECRET`) over `--secret` —
 flags leak via `ps` and shell history.
 
-#### `credentials create`
 ```bash
-synapseone credentials create <account> --name <name> --type bearer|basic|apiKey|oauth2 (--secret <S> | --secret-file <path>) [--expires-at <ISO>]
-```
-
-```bash
-# Copy-paste: store a bearer token, then verify only metadata comes back.
-echo -n 'tok_live_abc' > /tmp/stripe-secret
-synapseone credentials create acc_abc123 --name stripe-live --type bearer --secret-file /tmp/stripe-secret --expires-at 2027-01-01T00:00:00Z
-synapseone credentials list acc_abc123
-```
-
-#### `credentials list` / `credentials get`
-```bash
+synapseone credentials create <account> --name <name> \
+  --type bearer|basic|apiKey|oauth2 (--secret <S> | --secret-file <path>) [--expires-at <ISO>]
 synapseone credentials [list] <account>
 synapseone credentials get <credential-id>
-```
-
-```bash
-synapseone credentials list acc_abc123
-synapseone credentials get cred_abc123
-```
-
-#### `credentials rotate`
-```bash
 synapseone credentials rotate <credential-id> (--secret <S> | --secret-file <path>)
-```
-Replaces the secret and bumps `version` (the old secret stops working).
-
-```bash
-echo -n 'tok_live_xyz' > /tmp/stripe-secret-v2
-synapseone credentials rotate cred_abc123 --secret-file /tmp/stripe-secret-v2
-```
-
-#### `credentials delete`
-```bash
 synapseone credentials delete <credential-id>
 ```
 
 ```bash
-synapseone credentials delete cred_abc123
-```
-
-### Generic call (escape hatch)
-
-Every supported service has a first-class command group (see
-[Synapse Faststore](#synapse-faststore), [SynapseQueue](#synapsequeue),
-[SynapseStream](#synapsestream), [SynapseOCS](#synapseocs),
-[SynapseNotifications](#synapsenotifications), and
-[Inference](#inference-chat-embeddings-decision-routing)).
-Use `call` only for new endpoints that do not have a command yet.
-
-#### `call`
-```bash
-synapseone call <METHOD> <path> [--data '{...}'|body.json] [--file body.json]
-```
-Calls any gateway endpoint directly.
-
-```bash
-synapseone call GET /v1/accounts/acc_abc123/credentials
-synapseone call POST /v1/workflows/test-run --data '{"definition":{"nodes":[],"connections":{}},"input":{}}'
+echo -n 'tok_live_abc' > /tmp/stripe-secret
+synapseone credentials create acc_abc123 --name stripe-live --type bearer \
+  --secret-file /tmp/stripe-secret --expires-at 2027-01-01T00:00:00Z
+synapseone credentials list acc_abc123
 ```
 
 ### Workflows
 
-#### `workflows`
 ```bash
-synapseone workflows
-synapseone workflows list
-```
-Lists all workflows.
-
-#### `workflows create` (from template)
-```bash
+synapseone workflows [list]
 synapseone workflows create --template <name> [--name <name>]
-```
-Instantiates a built-in template.
-
-```bash
-synapseone workflows create --template webhook-to-log --name my-webhook
-```
-
-#### `workflows create` (from file)
-```bash
 synapseone workflows create --file <definition.json> [--name <name>]
-```
-Creates a workflow from a raw workflow definition JSON file. The file can contain either a full body (`{"template": ..., "name": ...}` or `{"definition": ..., "name": ...}`) or a bare definition.
-
-```bash
-synapseone workflows create --file my-workflow.json --name my-wf
-```
-
-#### `workflows get`
-```bash
 synapseone workflows get <workflow-id>
-```
-Gets a single workflow by ID.
-
-```bash
-synapseone workflows get wf_abc123
-```
-
-#### `workflows activate`
-```bash
 synapseone workflows activate <workflow-id>
-```
-Activates a workflow.
-
-```bash
-synapseone workflows activate wf_abc123
-```
-
-#### `workflows deactivate`
-```bash
 synapseone workflows deactivate <workflow-id>
+synapseone workflows update <workflow-id> [--name <name>] [--file <definition.json>]
+synapseone workflows delete <workflow-id>    # rm is an alias
+synapseone workflows test-run --file <definition.json> [--input '<json>'|<file>] [--workflow-id <id>]
+synapseone workflows exec <workflow-id> [--data '<json>'|<file>] [--file <payload.json>] [--wait] [--timeout <MS>]
 ```
-Deactivates a workflow.
+
+`workflows create --file` accepts a full body (`{"template": ...}` or
+`{"definition": ..., "name": ...}`) or a bare definition. `test-run` executes a
+definition without saving it. `exec` sends the workflow input directly and
+returns `{queued:true, executionId}` unless `--wait` is used (default wait
+timeout 60s).
 
 ```bash
-synapseone workflows deactivate wf_abc123
-```
-
-#### `workflows exec`
-```bash
-synapseone workflows exec <workflow-id> [--data '{"k":v}'|input.json] [--file payload.json] [--wait] [--timeout MS]
-synapseone workflows execute <workflow-id> [--data ...] [--file ...] [--wait]
-```
-Triggers a manual execution (the request body IS the workflow input).
-`--data` takes inline JSON or a path to a JSON file; `--file` reads the
-payload from a file (a bare input object, or `{input: {...}}`).
-
-Queue mode returns `{queued:true, executionId}`; add `--wait` to block for the
-result (default timeout 60s, override with `--timeout MS`).
-
-```bash
-synapseone workflows exec wf_abc123
+synapseone workflows create --template code-transform --name demo-transform
+synapseone workflows activate wf_abc123
 synapseone workflows exec wf_abc123 --data '{"value":21}' --wait
-echo '{"value":21}' > input.json
-synapseone workflows exec wf_abc123 --data input.json
+synapseone templates code-transform --json > def.json
+synapseone workflows test-run --file def.json --input '{"value":42}'
 ```
 
-#### `runners`
+### Workflow runners
+
 ```bash
 synapseone runners [list]
-synapseone runners create --name <name> --account <account-id> [--mode custom|hybrid] [--queue Q] [--scopes S]
-synapseone runners get|connection|command|delete <runner-id>
+synapseone runners options
+synapseone runners create --name <name> --account <account-id> \
+  [--mode custom|hybrid] [--queue Q] [--scopes S]
+synapseone runners get <runner-id>
+synapseone runners connection <runner-id>
+synapseone runners instances <runner-id>
+synapseone runners command <runner-id> [--runner-key <key>]
+synapseone runners rm-instance <runner-id> <instance-id>
+synapseone runners delete <runner-id>
 ```
-Creates a self-hosted workflow runner: mints a scoped API key, registers the
-runner, and prints a copy-paste `docker run` command **including the API key**
-(shown once). `runners connection <id>` returns `connected: true` once the
-runner heartbeat arrives.
+
+`runners create` mints a scoped API key, registers the runner, and prints a
+copy-paste `docker run` command including the key (shown once).
+`runners connection` returns `connected: true` once a heartbeat arrives.
 
 ```bash
 synapseone runners create --name edge-eu --account "$ACCOUNT_ID"
 synapseone runners connection <runner-id>
 ```
 
-#### `workflows test-run`
-```bash
-synapseone workflows test-run --file <definition.json> [--input '{"k":v}'|input.json]
-```
-Tries a definition without saving (`POST /v1/workflows/test-run {definition, input}`).
-`--file` (required) holds a bare `{nodes, connections}` definition or
-`{definition, input}`; `--input` (inline JSON or JSON file) overrides the input.
+### Executions
+
+The engine always returns the envelope `{data: [...]}` for `GET /v1/executions`.
+The CLI unwraps it — list output is the plain execution array.
 
 ```bash
-# Copy-paste: try the code-transform template without saving.
-synapseone templates code-transform --json > def.json
-echo '{"value":21}' > input.json
-synapseone workflows test-run --file def.json --input input.json
-synapseone workflows test-run --file def.json --input '{"value":42}'
+synapseone executions [list] [--limit <N>] [--offset <N>] \
+  [--workflow-id <ID>] [--status success|error|running] \
+  [--triggered-by manual|webhook|cron|test] [--include-data]
+synapseone executions <execution-id> [--include-data]
 ```
 
-#### `workflows update`
 ```bash
-synapseone workflows update <workflow-id> [--name <name>] [--file <definition.json>]
-```
-Updates a workflow's name and/or definition (at least one of `--name`/`--file`).
-
-```bash
-synapseone workflows update wf_abc123 --name renamed
-```
-
-#### `workflows delete`
-```bash
-synapseone workflows delete <workflow-id>
-```
-Deletes a workflow on the engine (`rm` is an alias).
-
-```bash
-synapseone workflows delete wf_abc123
+synapseone executions list --workflow-id wf_abc123 --status success --limit 20
+synapseone executions exe_abc123 --include-data
 ```
 
 ### Templates
 
-#### `templates`
 ```bash
-synapseone templates
-synapseone templates list
-```
-Lists all built-in workflow templates.
-
-#### `templates <name>`
-```bash
+synapseone templates [list]
 synapseone templates <name>
+synapseone templates <name> --json
 ```
-Fetches a single built-in template definition by name.
 
 ```bash
 synapseone templates webhook-to-log
 ```
 
-### Executions
-
-> The engine always returns the envelope `{data: [...]}` for `GET /v1/executions`.
-> The CLI unwraps it — list output is the plain execution array.
-
-#### `executions`
-```bash
-synapseone executions
-synapseone executions list [--limit <N>] [--offset <N>] [--workflow-id <ID>] [--status success|error|running] [--include-data]
-```
-Lists workflow executions. Allowed filters mirror the server allowlist
-(`limit`/`offset` `0..9999`, `offset=0` = first page).
+### Human tasks
 
 ```bash
-synapseone executions
-synapseone executions list --limit 10
-synapseone executions list --workflow-id wf_abc123 --status success --limit 20 --offset 20
-synapseone executions list --limit 5 --include-data  # per-node I/O
+synapseone human-tasks [list] [--status pending] [--assignee u1] \
+  [--workflow-id wf] [--execution-id exe] [--limit 50]
+synapseone human-tasks get <id>
+synapseone human-tasks create "Approve deploy" [--description D] [--assignee u1] \
+  [--role approver]... [--deadline 2026-12-01T00:00:00Z] \
+  [--workflow-id wf] [--execution-id exe] [--node approve] \
+  [--data '{"k":"v"}'] [--decision-schema '<json>']
+synapseone human-tasks claim <id>
+synapseone human-tasks approve <id> [--note "LGTM"] [--decision '<json>']
+synapseone human-tasks reject <id> --note "missing rollback plan"
+synapseone human-tasks expire <id> [--force]
 ```
 
-#### `executions <id>`
-```bash
-synapseone executions <execution-id> [--include-data]
-```
-Gets a single execution by ID (`--include-data` adds per-node input/output).
+### Webhooks (public, no auth)
+
+`ANY /webhook/:path` triggers the ACTIVE workflow whose webhook node declares
+that `path`. No token is needed. The gateway does **not** proxy `/webhook/*` —
+point `--base` at the workflow-service origin (default `http://localhost:4002`
+for local dev), not the gateway.
 
 ```bash
-synapseone executions exe_abc123
-synapseone executions exe_abc123 --include-data
+synapseone webhook <path> [--data '{"k":v}'|payload.json] [--file payload.json] \
+  [--method POST] [--base http://localhost:4002]
 ```
+
+```bash
+synapseone webhook transform --data '{"value":21}' --base http://localhost:4002
+```
+
+### Secrets
+
+Versioned tenant secret vault. Values are never returned by `list`/`get`;
+`read` is an explicit, audited operation.
+
+```bash
+synapseone secrets [list]
+synapseone secrets create stripe --value-file ./secret.txt \
+  [--description 'Stripe live key'] [--scope tenant|account|workflow] [--account <id>]
+synapseone secrets get stripe
+synapseone secrets read stripe [--secret-version 2]
+synapseone secrets rotate stripe --value-file ./new.txt [--grace 86400]
+synapseone secrets revoke stripe [--secret-version 2]
+synapseone secrets delete stripe
+```
+
+### SynapseBase
+
+Collections, documents, change feed, property graph, GeoJSON/GIS, vector
+similarity and hybrid queries.
+
+```bash
+# Collections
+synapseone base collections [list]
+synapseone base collections create <name> [--description D] [--mapping '<json>'|--file <json>]
+synapseone base collections get <name>
+synapseone base collections update <name> [--name NEW] [--description D] [--mapping '<json>'|--file <json>]
+synapseone base collections stats <name>
+synapseone base collections delete <name>
+
+# Documents
+synapseone base documents list <col> [--limit 20] [--offset 0] [--as data|object] [--with-total]
+synapseone base documents insert <col> [--id <id>] (--file doc.json | --data '{"k":"v"}')
+synapseone base documents get <col> <id> [--as data|object]
+synapseone base documents update <col> <id> (--file patch.json | --data '{"k":"v"}') \
+  [--if-version N] [--replace] [--merge]
+synapseone base documents increment <col> <id> --field views [--by 1] [--if-version N]
+synapseone base documents batch <col> --file operations.json
+synapseone base documents delete <col> <id> [--if-version N]
+
+# Change feed
+synapseone base changes <col> --since <ISO> [--after <eventId>] [--limit 100] [--as data|object]
+
+# Property graph
+synapseone base graph nodes <col> --file nodes.json
+synapseone base graph edges <col> --file edges.json
+synapseone base graph get <col> <node-id> [--depth 1] [--limit 200]
+synapseone base graph query <col> --file query.json
+synapseone base graph stats <col>
+synapseone base graph delete <col> <node-id>
+
+# GeoJSON / PostGIS
+synapseone base geo features <col> [--bbox minLon,minLat,maxLon,maxLat] [--limit 200]
+synapseone base geo add <col> --file features.json
+synapseone base geo near <col> --lat <deg> --lng <deg> --radius <metres> [--limit 200]
+synapseone base geo within <col> --file geometry.json [--limit 200]
+synapseone base geo stats <col>
+synapseone base geo delete <col> <feature-id>
+
+# Vector and structured queries
+synapseone base vector-search <col> --vector '[0.1, 0.2, 0.3]' \
+  [--limit 10] [--metric cosine|l2|ip] [--where '{"category":"tech"}']
+synapseone base vector-search <col> --query "authentication guide" [--limit 5]
+synapseone base query <col> (--file query.json | --data '{"where":{"type":{"eq":"guide"}},"limit":10}')
+```
+
+Raw document objects are wrapped as `{"data": {...}}` automatically. A body
+that already contains `data` or `object` is sent unchanged. `--replace` uses
+`PUT`; the default update uses `PATCH` (deep merge, optional `unset`).
+
+### SynapseSearch
+
+```bash
+synapseone search "<query>" [--mode fulltext|semantic|hybrid] \
+  [--collection kb] [--limit 20] [--cursor C] [--filter status=published]
+synapseone search reindex [--collection kb]... [--max-per-collection 50000]
+synapseone search status
+```
+
+`--filter k=v` is repeatable; `--filters '{"status":"published"}'` accepts a
+JSON object or file.
 
 ### Linked Data (SynapseLDS)
 
-Publish licensed NGSI-LD open data. Reserved attribute names (id, type, @context,
-internalId, tenantId, …) are rejected with `400 reserved_attribute`; unregistered
-fields are stored but never exported (default deny — register them with `public`
-visibility first). `_core` metadata never appears in any response.
+Publish licensed NGSI-LD open data. Reserved attribute names (id, type,
+`@context`, `internalId`, `tenantId`, …) are rejected with
+`400 reserved_attribute`; unregistered fields are stored but never exported
+(default deny — register them with `public` visibility first). `_core` metadata
+never appears in any response.
 
 ```bash
 synapseone lds licenses
@@ -771,7 +680,9 @@ synapseone lds datasources list [--org <orgId>] [--account <accountId>]
 synapseone lds datasources create --name "Business Registry" --entity-type Organization \
   --license CC-BY-4.0 [--slug business-registry] \
   [--context https://data.example.vn/context/organization.jsonld]... [--visibility internal|public]
-synapseone lds datasources get <id> | update <id> [--license ODbL-1.0] | delete <id>
+synapseone lds datasources get <id>
+synapseone lds datasources update <id> [--license ODbL-1.0] [--name N] [--visibility public|internal]
+synapseone lds datasources delete <id>
 synapseone lds attributes list <id>
 synapseone lds attributes set <id> --file attributes.json   # [{name, ngsiLdType, visibility}]
 synapseone lds ingest <id> --file record.json               # {"id":"55001","name":"ACME"}
@@ -780,39 +691,10 @@ synapseone lds entity <id> <entityId>
 synapseone lds stats <id>
 ```
 
-`entities`/`entity` print pretty NGSI-LD JSON (each entity carries `@context`,
-and responses come back with `X-LDS-License` + `Link rel="license"`). The
-export read surface (`lds licenses`, `lds entities`, `lds entity`) is **public
-open data**: without any login it serves the public projection — that is the
-endpoint open-data consumers use. `--visibility restricted` needs a same-tenant
-session (other tenants only get `404`; no token + restricted → `401`).
-
-### Document DB & Vector Search (SynapseBase)
-
-Manage collections, document JSON storage, vector similarity search, and hybrid queries.
-
-```bash
-# Collections CRUD
-synapseone base collections list
-synapseone base collections create <name> [--description <desc>] [--mapping '<json>'|--file <json>]
-synapseone base collections get <name>
-synapseone base collections delete <name>
-
-# Documents CRUD
-synapseone base documents list <col> [--limit 20] [--offset 0] [--as data|object]
-synapseone base documents insert <col> [--id <id>] (--file doc.json | --data '{"k":"v"}')
-synapseone base documents get <col> <id> [--as data|object]
-synapseone base documents delete <col> <id>
-
-# Vector Similarity & Hybrid Search
-# Search by raw float vector:
-synapseone base vector-search <col> --vector '[0.1, 0.2, 0.3]' [--limit 10] [--metric cosine|l2|ip] [--where '{"category":"tech"}']
-# Search by natural language query (auto-embedded via inference service):
-synapseone base vector-search <col> --query "authentication guide" [--limit 5] [--metric cosine]
-
-# Structured Queries
-synapseone base query <col> (--file query.json | --data '{"where":{"type":{"eq":"guide"}},"limit":10}')
-```
+`entities`/`entity` print pretty NGSI-LD JSON. The export read surface
+(`lds licenses`, `lds entities`, `lds entity`) is public open data: without any
+login it serves the public projection. `--visibility restricted` needs a
+same-tenant session (other tenants get `404`; no token + restricted → `401`).
 
 ### Synapse Faststore
 
@@ -824,8 +706,7 @@ Tenant-scoped cache with Redis-compatible primitives. Values are JSON when
 synapseone faststore stats
 synapseone faststore keys [--prefix cache:] [--limit 100] [--cursor 0]
 synapseone faststore get cache:demo
-synapseone faststore set cache:demo --value '{"ok":true}' --ttl 300 \
-  [--if-not-exists | --if-exists]
+synapseone faststore set cache:demo --value '{"ok":true}' --ttl 300 [--if-not-exists|--if-exists]
 synapseone faststore del cache:demo
 synapseone faststore ttl cache:demo
 synapseone faststore expire cache:demo --ttl 60
@@ -833,7 +714,7 @@ synapseone faststore incr page:views --by 1 --ttl 3600
 synapseone faststore batch --file batch.json
 
 # Hashes
-synapseone faststore hashes set session --data '{"u1":"alice","u2":"bob"}'
+synapseone faststore hashes set session --data '{"u1":"alice"}'
 synapseone faststore hashes set session u1 --value alice
 synapseone faststore hashes get session [u1]
 synapseone faststore hashes del session [u1]
@@ -874,8 +755,8 @@ synapseone faststore locks release deploy:prod <token>
 
 ### SynapseQueue
 
-Queues with delayed/deduplicated publish, visibility timeouts, receipts,
-dead letters and replay.
+Queues with delayed/deduplicated publish, visibility timeouts, receipts, dead
+letters and replay.
 
 ```bash
 synapseone queue [list]
@@ -913,7 +794,7 @@ Append-only event topics with consumer groups.
 
 ```bash
 synapseone stream [topics]
-synapseone stream create telemetry [--max-len 100000] [--retention-ms 86400000]
+synapseone stream create telemetry [--max-len 100000] [--retention-ms 86400000] [--min-id 0-0]
 synapseone stream get telemetry
 synapseone stream stats telemetry
 synapseone stream delete telemetry
@@ -964,55 +845,36 @@ pipes: `synapseone ocs get b key | jq .`).
 
 ### SynapseNotifications
 
-Outbox-backed email/SMS/push/webhook notifications with retries and
+Outbox-backed email/SMS/push/webhook notifications with templates, retries and
 preferences.
 
 ```bash
 synapseone notifications [list] [--status queued] [--limit 50]
 synapseone notifications get <id>
 synapseone notifications cancel <id>
+synapseone notifications retry <id>
 
 synapseone notifications send a@b.c --channel email --subject Hi --body Hello \
   [--data '{"name":"Lan"}'] [--idempotency-key K]
 synapseone notifications send --to +84901234567 --channel sms --body '...'
 synapseone notifications send --to https://example.com/hook --channel webhook --body '...'
 
+# Templates
+synapseone notifications templates [list] [--q TEXT] [--limit 50]
+synapseone notifications templates create --slug welcome --name "Welcome" \
+  --subject "Hello {{name}}" --body-file ./welcome.txt
+synapseone notifications templates get <template-id>
+synapseone notifications templates update <template-id> [--name N] [--subject S] [--body B]
+synapseone notifications templates preview <template-id> --data '{"name":"Lan"}'
+synapseone notifications templates delete <template-id>
+
+# Preferences
 synapseone notifications prefs get a@b.c
 synapseone notifications prefs set a@b.c --channels email,sms [--unsubscribed]
 synapseone notifications unsubscribe a@b.c
 ```
 
-### Search
-
-Tenant-scoped search over SynapseBase documents.
-
-```bash
-synapseone search "authentication guide" [--mode fulltext|semantic|hybrid] \
-  [--collection kb] [--limit 20] [--cursor C] [--filter status=published]
-synapseone search reindex [--collection kb]... [--max-per-collection 50000]
-synapseone search status
-```
-
-`--filter k=v` is repeatable; `--filters '{"status":"published"}'` accepts a
-JSON object or file.
-
-### Secrets
-
-Versioned tenant secret vault. Values are never returned by `list`/`get`;
-`read` is an explicit, audited operation.
-
-```bash
-synapseone secrets [list]
-synapseone secrets create stripe --value-file ./secret.txt \
-  [--description 'Stripe live key'] [--scope tenant|account|workflow] [--account <id>]
-synapseone secrets get stripe
-synapseone secrets read stripe [--secret-version 2]
-synapseone secrets rotate stripe --value-file ./new.txt [--grace 86400]
-synapseone secrets revoke stripe [--secret-version 2]
-synapseone secrets delete stripe
-```
-
-### Inference: chat, embeddings, decision routing
+### Synapse Inference
 
 ```bash
 synapseone inference health
@@ -1020,7 +882,8 @@ synapseone inference chat "summarize the incident" \
   [--system "You are a terse SRE"] [--model <model>] [--temperature 0.7] [--max-tokens 1024]
 synapseone inference chat --file request.json
 synapseone inference embeddings "authentication guide" [--model <model>] [--dimensions 384]
-synapseone inference decision --state "..." --questions '{"intent":{"type":"choice","instructions":"Pick one","criteria":{"billing":"billing issue","tech":"technical issue"}}}'
+synapseone inference decision --state "..." \
+  --questions '{"intent":{"type":"choice","instructions":"Pick one","criteria":{"billing":"billing issue","tech":"technical issue"}}}'
 synapseone inference route --input "payment failed" \
   --choice billing="billing question" --choice tech="technical issue"
 
@@ -1028,12 +891,19 @@ synapseone inference jobs [list] [--status success] [--limit 20]
 synapseone inference jobs get <id>
 synapseone inference jobs submit --job-type chat --file payload.json \
   [--queue inference] [--wait] [--timeout-ms 120000]
-
-synapseone ai agent "What changed in the last deploy?" [--history '[...]']
 ```
 
 `inference chat` prints only the assistant message by default; `--json` prints
 the full OpenAI-compatible response.
+
+### Synapse AI assistant
+
+```bash
+synapseone ai agent "What changed in the last deploy?" [--history '[{"role":"user","text":"..."}]']
+```
+
+The assistant uses the decision model to select an endpoint and an LLM to draft
+path parameters and a JSON body. It is guidance only; review before executing.
 
 ### Synapse Warehouse
 
@@ -1043,6 +913,7 @@ synapseone warehouse dataset create incidents \
   --column id:string --column severity:string --column opened_at:timestamp \
   [--description D] [--mode batch|stream] [--stream-topic telemetry]
 synapseone warehouse dataset get <id>
+synapseone warehouse dataset update <id> [--name N] [--description D]
 synapseone warehouse dataset rows <id> --file rows.json
 synapseone warehouse dataset delete <id>
 
@@ -1055,7 +926,10 @@ synapseone warehouse job create nightly --dataset incidents --mode batch \
 synapseone warehouse job create ingest --dataset incidents --mode stream \
   --stream-topic telemetry [--stream-group g] [--batch-size 100] [--interval-ms 1000]
 synapseone warehouse job get|run|pause|resume|delete <id>
+synapseone warehouse job update <id> --name N
 synapseone warehouse etl-batch --dataset incidents --sql '...' [--name N] [--write-mode replace]
+synapseone warehouse etl-base --collection parks --dataset <id> [--database db] [--write-mode append]
+synapseone warehouse etl-lakehouse --namespace analytics --table events --dataset <id> [--snapshot <id>]
 synapseone warehouse etl-base-lakehouse --collection parks --namespace analytics \
   --table parks_changes [--database db] [--name N] [--backfill false]
 synapseone warehouse ocs-preview --bucket data --key exports/sensors.csv [--format csv]
@@ -1081,128 +955,197 @@ synapseone lakehouse snapshots analytics events
 synapseone lakehouse drop analytics events
 ```
 
-### Human tasks
+### SynapseDNS
+
+Organization-owned authoritative DNS zones and records. SynapseDNS serves DNS
+over UDP/TCP; the CLI manages zones and records through the gateway
+`/v1/dns` namespace. The gateway stamps the verified organization, and
+cross-org access returns `404`.
+
+Supported record types: `A`, `AAAA`, `CNAME`, `MX`, `TXT`, `NS`, `SOA`, `SRV`,
+`CAA`, `PTR`.
 
 ```bash
-synapseone human-tasks [list] [--status pending] [--assignee u1] \
-  [--workflow-id wf] [--execution-id exe] [--limit 50]
-synapseone human-tasks get <id>
-synapseone human-tasks create "Approve deploy" [--description D] [--assignee u1] \
-  [--role approver]... [--deadline 2026-12-01T00:00:00Z] \
-  [--workflow-id wf] [--execution-id exe] [--node approve] [--data '{"k":"v"}']
-synapseone human-tasks claim <id>
-synapseone human-tasks approve <id> [--note "LGTM"] [--decision '{"k":"v"}']
-synapseone human-tasks reject <id> --note "missing rollback plan"
-synapseone human-tasks expire <id> [--force]
+synapseone dns zones [list]
+synapseone dns zones create <zone> [--nameserver ns1]... [--ttl 3600]
+synapseone dns zones get <zone>
+synapseone dns zones delete <zone>
+
+synapseone dns records list <zone>
+synapseone dns records create <zone> --type <TYPE> --name <owner> [fields...] [--ttl N]
+synapseone dns records create <zone> --file record.json
+synapseone dns records update <zone> <record-id> [field flags | --file patch.json | --data '<json>']
+synapseone dns records delete <zone> <record-id>
 ```
 
-### Usage analytics
+Record flags by type:
+
+| Type | Required flags |
+| --- | --- |
+| `A`, `AAAA` | `--address <ip>` |
+| `CNAME`, `NS`, `PTR` | `--target <name>` |
+| `MX` | `--priority <n> --target <name>` |
+| `TXT` | `--text <text>` (or `--file` / `--data` for multiple strings) |
+| `SOA` | `--primary --admin --serial --refresh --retry --expiration --minimum` |
+| `SRV` | `--priority --weight --port --target` |
+| `CAA` | `--flags <n> --tag <tag> --value <value>` |
+
+Zone and record names are normalized by the service (canonical lower-case with
+a trailing dot). A `--data` / `--file` JSON body can always be used instead of
+individual flags.
 
 ```bash
-synapseone usage summary [--from ISO] [--to ISO] [--feature base] \
-  [--account UUID] [--actor UUID] [--method GET] [--status 200] [--status-class 4xx] [--q TEXT]
-synapseone usage events [--from ISO] [--to ISO] [--limit 200] [--offset 0]
+synapseone dns zones create example.com --nameserver ns1.example.com --nameserver ns2.example.com
+synapseone dns records create example.com --type A --name www --address 203.0.113.10 --ttl 300
+synapseone dns records create example.com --type MX --name @ --priority 10 --target mail.example.com
+synapseone dns records create example.com --type TXT --name @ --text 'v=spf1 include:_spf.example.com ~all'
+synapseone dns records update example.com <record-id> --ttl 60
+synapseone dns records list example.com
 ```
 
-### SCIM provisioning tokens
+> Do not delegate production NS until every record is migrated and verified.
+> The MVP has no DNSSEC, AXFR, recursion or HA.
+
+### Synapse Tunnel
+
+Run the outbound-only connector from the same installed binary. The connector
+opens one authenticated WebSocket to the ingress and forwards HTTP/HTTPS
+requests to the configured upstream. It does **not** open an inbound listening
+port. Response bodies, including SSE, stream back without waiting for the
+upstream response to finish.
 
 ```bash
-synapseone scim tokens
-synapseone scim token create [--description okta] [--scopes scim:read,scim:write] [--ttl 86400]
-synapseone scim token revoke <id>
+# ngrok-style managed subdomain, foreground
+synapseone tunnel http 3000 --subdomain myapp
+
+# background daemon
+synapseone tunnel http 3000 --subdomain myapp -d
+synapseone tunnel start 3000 --subdomain myapp
+synapseone tunnel status [name]
+synapseone tunnel logs myapp -f
+synapseone tunnel stop myapp
+synapseone tunnel restart myapp
+synapseone tunnel list
+synapseone tunnel quota
+synapseone tunnel delete myapp
+synapseone tunnel rotate-token myapp
 ```
 
-### Webhooks (public, no auth)
-
-`ANY /webhook/:path` triggers the ACTIVE workflow whose webhook node declares
-that `path`. No token needed. NOTE: the gateway does **not** proxy `/webhook/*` —
-point `--base` at the workflow-service origin (default `http://localhost:4002`
-for local dev), not the gateway.
-
-#### `webhook`
-```bash
-synapseone webhook <path> [--data '{"k":v}'|payload.json] [--file payload.json] [--method POST] [--base http://localhost:4002]
-```
-Fires a public inbound webhook.
-
-```bash
-# Copy-paste: activate the code-transform template, then fire its webhook.
-synapseone workflows create --template code-transform --name demo-transform
-synapseone workflows activate <wf-id>
-synapseone webhook transform --data '{"value":21}' --base http://localhost:4002
-```
-
-Raw curl equivalent:
-
-```bash
-curl -X POST http://localhost:4002/webhook/transform \
-  -H 'Content-Type: application/json' \
-  -d '{"value":21}'
-```
-
-### Synapse Tunnel connector
-
-Run the same outbound-only connector used by `synapse-tunnel-connector`, without
-installing a second binary:
-
-```bash
-npm install -g @synapseone/cli@latest
-read -rsp "Connector token: " SYNAPSETUNNEL_CONNECTOR_TOKEN; echo
-export SYNAPSETUNNEL_CONNECTOR_TOKEN
-synapseone tunnel run <connector-id> --server-url https://tunnel.example.com
-```
-
-Or read the token from an owner-only file:
+Direct connector mode (token already provisioned in Console):
 
 ```bash
 umask 077
 printf '%s\n' "$SYNAPSETUNNEL_CONNECTOR_TOKEN" > ./connector.token
-synapseone tunnel run --token-file ./connector.token \
-  --server-url https://tunnel.example.com --reconnect-delay-ms 1000
+
+synapseone tunnel run \
+  --token-file ./connector.token \
+  --server-url https://tunnel.example.com \
+  --reconnect-delay-ms 1000
 ```
 
-`<connector-id>` is optional and display-only; the `st_...` token authenticates
-and selects the server-side connector. The process opens no inbound listener. It
-forwards HTTP/HTTPS to the upstream configured in Console, streams response bodies
-and SSE, applies the limits from the protocol welcome message, and reconnects with
-exponential backoff and jitter. Stop it with `Ctrl-C` or `SIGTERM`.
+`[connector-id]` is an optional display-only UUID; it never selects or
+authenticates a connector. The bearer token selects the server-side connector.
+Prefer a `0600` token file or `SYNAPSETUNNEL_CONNECTOR_TOKEN`; `--token` is
+supported but discouraged because argv is visible in process listings and shell
+history. Tokens are sent only in the WebSocket `Authorization: Bearer ...`
+handshake and are never logged.
 
-| Flag | Environment | Default |
-|---|---|---|
-| `--token-file F` (preferred), `--token T` | `SYNAPSETUNNEL_CONNECTOR_TOKEN`, then `SYNAPSETUNNEL_TOKEN` | required |
-| `--server-url URL` | `SYNAPSETUNNEL_SERVER_URL` | `http://127.0.0.1:4016` |
-| `--reconnect-delay-ms MS` | `SYNAPSETUNNEL_RECONNECT_DELAY_MS` | `1000` |
-| — | `SYNAPSETUNNEL_WS_PATH` | `/_synapse/tunnel/connect` |
-| — | `SYNAPSETUNNEL_LOG_LEVEL` | `info` |
+| Setting | Flag | Environment | Default |
+|---|---|---|---|
+| Connector token | `--token-file F` (preferred), `--token T` | `SYNAPSETUNNEL_CONNECTOR_TOKEN`, then `SYNAPSETUNNEL_TOKEN` | required |
+| Ingress URL | `--server-url URL` | `SYNAPSETUNNEL_SERVER_URL` | `http://127.0.0.1:4016` |
+| WebSocket path | — | `SYNAPSETUNNEL_WS_PATH` | `/_synapse/tunnel/connect` |
+| Initial reconnect delay | `--reconnect-delay-ms MS` | `SYNAPSETUNNEL_RECONNECT_DELAY_MS` | `1000` ms |
+| Log level | — | `SYNAPSETUNNEL_LOG_LEVEL` | `info` |
 
-Prefer a `0600` token file or environment variable over `--token`, which can be
-visible in process listings and shell history. Tokens are sent only in the
-WebSocket handshake and are never logged. Public HTTPS/WSS termination and TLS
-certificates are configured on the server, not by the CLI.
+Explicit flags override environment settings, and `--token-file` takes precedence
+over `--token`. Server URLs must be HTTP(S) without embedded credentials, query
+strings, or fragments. Reconnects use exponential backoff with jitter. Request
+body/response limits, timeouts, and maximum concurrency come from the v1
+`welcome` message; oversized bodies, aborted requests, and busy connectors are
+reported using the tunnel protocol. Hop-by-hop headers are stripped and redirects
+are not followed. Logs are JSON lines on stderr. Stop with Ctrl-C (`SIGINT`) or
+`SIGTERM`; the connector aborts active upstream work and closes the WebSocket
+cleanly.
 
-Stable CLI packages use `cli-v<version>` tags (for example `cli-v0.12.0`). The tag
-must match `tools/cli/package.json`; the release workflow runs the CLI test suite,
-publishes the npm package and verifies the registry version.
+### SynapseTSA / digital signatures
 
-Quick ngrok-style and background daemon commands (v0.12.0+):
+Tier-1 detached signatures for evidence that must survive a database or object
+store change. Private keys are generated and sealed inside IAM with AES-256-GCM
+and are never returned by any route. JSON payloads are canonicalized with RFC
+8785 (JCS); files and snapshots should be signed by their `sha256:<hex>` digest.
+Signing key lifecycle requires an organization administrator or a machine
+credential with `signing:admin`/`*`.
 
 ```bash
-synapseone tunnel http 3000 --subdomain myapp -d
-synapseone tunnel start 3000 --subdomain myapp
-synapseone tunnel status
-synapseone tunnel logs myapp -f
-synapseone tunnel stop myapp
-synapseone tunnel quota
+# Key lifecycle
+synapseone signing keys [list] [--name N] [--status active|retired|revoked] [--limit 50] [--offset 0]
+synapseone signing keys create <name> [--algorithm ed25519|rsa-pss-sha256|ecdsa-p256-sha256] \
+  [--metadata '{"team":"dss"}']
+synapseone signing keys get <key-id>
+synapseone signing keys rotate <key-id> [--algorithm ...]
+synapseone signing keys revoke <key-id> [--reason "lost key"]
+
+# Sign exactly one payload form
+synapseone signing sign (--key-id <id> | --key-name <name>) \
+  (--payload '<json>' | --payload-text '<text>' | --payload-base64 '<b64>' \
+   | --payload-file <path> | --payload-hash sha256:<hex>) \
+  [--purpose '<text>']
+
+# Verify by signature id, envelope file or inline envelope
+synapseone signing verify --signature-id <sig-id> [--payload ...]
+synapseone signing verify --envelope-file envelope.json [--payload ...]
+synapseone signing verify --envelope '<json>' [--payload ...]
+
+# Immutable audit records
+synapseone signing signatures [list] [--key-id <id>] [--payload-hash sha256:<hex>] \
+  [--timestamp-status none|valid|invalid|failed] [--limit 50] [--offset 0]
+synapseone signing signatures get <signature-id>
+```
+
+`sign` prints the full envelope JSON (never a truncated table), so it can be
+stored beside the signed artifact and posted back to `verify`.
+
+```bash
+synapseone signing keys create evidence --algorithm ed25519
+synapseone signing sign --key-name evidence --payload '{"invoice":42}' --purpose invoice:42 > envelope.json
+synapseone signing verify --envelope-file envelope.json --payload '{"invoice":42}'
+synapseone signing signatures list --key-id <key-id>
+```
+
+Verification returns `valid` (cryptographic) and `trusted` (key-revocation and
+RFC 3161 timestamp policy). A revoked key keeps historical trust only when a
+valid timestamp proves the signature predates `revokedAt`; otherwise the
+envelope is `trusted:false` with a `reason`. See
+[`docs/signing-tsa-phase2.md`](signing-tsa-phase2.md) for TSA/HSM/LTV rollout.
+
+### Generic call (escape hatch)
+
+Every service above has first-class commands. `call` is only for new endpoints
+that do not have a command yet.
+
+```bash
+synapseone call <METHOD> <path> [--data '{...}'|body.json] [--file body.json]
+```
+
+```bash
+synapseone call GET /v1/accounts/acc_abc123/credentials
+synapseone call POST /v1/workflows/test-run --data '{"definition":{"nodes":[],"connections":{}},"input":{}}'
 ```
 
 ## Output format
 
-By default, the CLI prints a compact table (arrays) or key-value pairs (objects). Use `--json` for raw JSON output:
+By default, the CLI prints a compact table (arrays) or key-value pairs
+(objects). Use `--json` for raw JSON output:
 
 ```bash
 synapseone --json orgs
 synapseone --json workflows list
 ```
+
+Binary `ocs get` output goes to stdout unless `--output` is used. `signing sign`
+and key/signature detail commands always print JSON because the envelope or
+public key must be copied exactly.
 
 ## Environment variables
 
@@ -1212,7 +1155,18 @@ synapseone --json workflows list
 | `SYNAPSEONE_TOKEN` | Bearer JWT |
 | `SYNAPSEONE_API_KEY` | API key |
 | `SYNAPSEONE_REFRESH_TOKEN` | Refresh token (for `refresh` / `logout-all`) |
-| `SYNAPSEONE_CREDENTIAL_SECRET` | Credential secret (for `credentials create` / `rotate`, avoids `--secret` in `ps`) |
+| `SYNAPSEONE_CREDENTIAL_SECRET` | Credential secret (for `credentials create` / `rotate`) |
+| `SYNAPSEONE_TIMEOUT_MS` | Request timeout in milliseconds |
+| `SYNAPSEONE_MAX_REDIRECTS` | Redirect budget |
+| `SYNAPSEONE_TRUSTED_REDIRECT_ORIGINS` | Comma-separated trusted redirect origins |
+| `SYNAPSEONE_MAX_JSON_BYTES` | JSON response cap (default 8 MiB) |
+| `SYNAPSEONE_MAX_BINARY_BYTES` | Binary response cap (default 128 MiB) |
+| `SYNAPSEONE_TUNNEL_DIR` | Tunnel daemon state directory |
+| `SYNAPSETUNNEL_CONNECTOR_TOKEN` | Tunnel connector token |
+| `SYNAPSETUNNEL_SERVER_URL` | Tunnel ingress URL |
+| `SYNAPSETUNNEL_WS_PATH` | Tunnel WebSocket path |
+| `SYNAPSETUNNEL_RECONNECT_DELAY_MS` | Initial tunnel reconnect delay |
+| `SYNAPSETUNNEL_LOG_LEVEL` | Tunnel log level |
 | `DEMO_ORG_SLUG` | Default org slug when auto-resolving org ID (defaults to `acme`) |
 
 ## Full workflow example
@@ -1240,6 +1194,20 @@ synapseone workflows exec wf_abc123 --data '{"value":21}'
 synapseone workflows test-run --file def.json --input input.json
 synapseone executions list --workflow-id wf_abc123 --limit 20
 
-# 5. Check audit log
+# 6. Check audit log
 synapseone audit --limit 20
+
+# 7. Publish an edge service and sign the release evidence
+synapseone dns zones create example.com --nameserver ns1.example.com
+synapseone tunnel http 3000 --subdomain demo -d
+synapseone signing keys create release-evidence
+synapseone signing sign --key-name release-evidence --payload-file ./artifact.tar.gz \
+  --purpose release:demo
 ```
+
+## Secure releases
+
+Stable CLI packages are published from `cli-v<version>` tags (for example
+`cli-v0.13.0`). The tag must match `tools/cli/package.json`. The release workflow
+runs the CLI test suite, publishes `@synapseone/cli` to npm and verifies the
+registry version before the release is considered complete.

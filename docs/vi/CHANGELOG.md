@@ -28,6 +28,14 @@ của từng bản phát hành nằm trong `CHANGELOG.md` tiếng Anh.
   ngrok (`synapseone tunnel http <port|url> [--subdomain S] [-d]`), chạy ngầm
   daemon (`start`, `stop`, `restart`, `status`, `logs`), `quota`, `list`,
   `create`, `delete` và `rotate-token`.
+- **CLI 0.13.0 phủ toàn bộ dịch vụ:** bổ sung nhóm lệnh hạng nhất
+  `synapseone dns zones|records ...` cho SynapseDNS và
+  `synapseone signing keys|sign|verify|signatures ...` cho SynapseTSA. Mở rộng
+  `synapseone base` với cập nhật/thống kê collection, cập nhật/thay thế document,
+  tăng nguyên tử, ghi batch, change feed, property graph và GeoJSON/PostGIS.
+  Bổ sung quota tổ chức, retire/reactivate account và xem role của user.
+  `docs/cli.md` và README của package ánh xạ mọi dịch vụ đã triển khai sang nhóm
+  lệnh CLI tương ứng. Phát hành dưới tag `cli-v0.13.0`.
 - **Subdomain `synapsetunnel.site` & quota org cho Synapse Tunnel:** bổ sung
   `POST /v1/quick`, `GET /v1/quota`, `POST /v1/connectors/:id/rotate-token`,
   giới hạn 5 tên miền mỗi org chuẩn và không giới hạn cho org Tầng 2/3.

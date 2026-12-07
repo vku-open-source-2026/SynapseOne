@@ -6,7 +6,9 @@
 This directory is the canonical index of copyable, gateway-oriented SDK examples
 for every deployed product service. Start with the [API reference](../api.md) for
 the HTTP contract and [SDK service parity](../sdk-parity.md) for cross-language
-wrapper coverage and escape-hatch rules.
+wrapper coverage and escape-hatch rules. Every service also has a first-class
+CLI command group; see the [CLI reference](../cli.md) for the service-to-command
+map.
 
 ## Guides
 

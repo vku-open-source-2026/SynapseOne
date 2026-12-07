@@ -191,7 +191,7 @@ describe('synapseone base', () => {
     assert.equal(r.code, 0);
     assert.equal(last.method, 'POST');
     assert.equal(last.path, '/v1/base/collections/kb/documents');
-    assert.deepEqual(last.body, { id: 'doc1', ...doc });
+    assert.deepEqual(last.body, { id: 'doc1', data: doc });
   });
 
   it('base documents get and delete hit document paths', async () => {

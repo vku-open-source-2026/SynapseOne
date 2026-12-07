@@ -522,8 +522,18 @@ const FLAG_TARGETS = {
   key: 'key', error: 'error', headers: 'headers', attrs: 'attrs', 'ngsi-type': 'ngsiType',
   subdomain: 'subdomain', hostname: 'hostname', domain: 'hostname',
   upstream: 'upstream', port: 'port', 'path-prefix': 'pathPrefix', lines: 'lines',
+  nameserver: 'nameservers', nameservers: 'nameservers', address: 'address', target: 'target',
+  priority: 'priority', weight: 'weight', flags: 'dnsFlags', tag: 'tag', primary: 'primary',
+  admin: 'admin', serial: 'serial', refresh: 'refresh', expiration: 'expiration', minimum: 'minimum',
+  'record-type': 'recordType', algorithm: 'algorithm', metadata: 'metadata', reason: 'reason',
+  'payload-text': 'payloadText', 'payload-base64': 'payloadBase64', 'payload-file': 'payloadFile',
+  'payload-hash': 'payloadHash', 'key-id': 'keyId', 'key-name': 'keyName',
+  'signature-id': 'signatureId', 'timestamp-status': 'timestampStatus', purpose: 'purpose',
+  envelope: 'envelope', 'envelope-file': 'envelopeFile',
+  bbox: 'bbox', lat: 'lat', lng: 'lng', radius: 'radius', 'radius-m': 'radius', depth: 'depth',
+  'if-version': 'ifVersion', since: 'since', after: 'after',
 };
-const LIST_FLAGS = new Set(['collections', 'filters', 'columns', 'roles', 'candidateRoles', 'messages', 'choices', 'headers', 'members', 'values', 'receipts', 'ids']);
+const LIST_FLAGS = new Set(['collections', 'filters', 'columns', 'roles', 'candidateRoles', 'messages', 'choices', 'headers', 'members', 'values', 'receipts', 'ids', 'nameservers']);
 const BOOL_FLAGS = {
   ready: 'ready', 'with-scores': 'withScores', rev: 'rev', force: 'force', stats: 'stats',
   'no-requeue': 'noRequeue', requeue: 'requeue', 'if-not-exists': 'ifNotExists', 'if-exists': 'ifExists',
@@ -531,6 +541,7 @@ const BOOL_FLAGS = {
   'include-data': 'includeData', unsubscribed: 'unsubscribed',
   'ngsi-ld': 'ngsiLd', 'key-values': 'keyValues',
   daemon: 'daemon', background: 'daemon', all: 'all', follow: 'follow',
+  merge: 'merge', replace: 'replace', patch: 'patch', 'with-total': 'withTotal',
 };
 
 function parse(argv) {
@@ -800,6 +811,14 @@ async function cmdOrgs(o) {
     need(rest[0], 'org-id'); need(rest[1] || o.name, 'display-name');
     return out(await req('PATCH', `/v1/orgs/${encodeURIComponent(rest[0])}`, { displayName: rest[1] || o.name }, o), o);
   }
+  if (sub === 'get') {
+    need(rest[0], 'org-id');
+    return out(await GET(`/v1/orgs/${encodeURIComponent(rest[0])}`, o), o);
+  }
+  if (sub === 'quotas') {
+    need(rest[0], 'org-id');
+    return out(await GET(`/v1/orgs/${encodeURIComponent(rest[0])}/quotas`, o), o);
+  }
   throw new Error(`unknown orgs subcommand '${sub}'`);
 }
 async function orgId(o, maybeId) {
@@ -822,6 +841,10 @@ async function cmdAccounts(o) {
     need(rest[0], 'account-id'); need(rest[1] || o.name, 'display-name');
     return out(await req('PATCH', `/v1/accounts/${encodeURIComponent(rest[0])}`, { displayName: rest[1] || o.name }, o), o);
   }
+  if (sub === 'retire' || sub === 'reactivate') {
+    need(rest[0], 'account-id');
+    return out(await POST(`/v1/accounts/${encodeURIComponent(rest[0])}/${sub}`, {}, o), o);
+  }
   if (sub === 'get') {
     need(rest[0], 'account-id');
     return out(await GET(`/v1/accounts/${encodeURIComponent(rest[0])}`, o), o);
@@ -843,6 +866,10 @@ async function cmdUsers(o) {
   if (sub === 'policies') {
     need(rest[0], 'user-id');
     return out(await GET(`/v1/users/${encodeURIComponent(rest[0])}/policies`, o), o);
+  }
+  if (sub === 'roles') {
+    need(rest[0], 'user-id');
+    return out(await GET(`/v1/users/${encodeURIComponent(rest[0])}/roles`, o), o, ['slug', 'id']);
   }
   const org = await orgId(o, sub && sub !== 'list' ? sub : undefined);
   return out(await GET(`/v1/orgs/${encodeURIComponent(org)}/users`, o), o, ['email', 'display_name', 'id']);
@@ -1328,6 +1355,276 @@ async function cmdTunnel(o) {
     apiCall: (method, p, body) => req(method, p, body, o),
   });
 }
+// ---------- SynapseDNS (/v1/dns) ----------
+const DNS = '/v1/dns';
+
+function dnsValue(record) {
+  switch (record?.type) {
+    case 'A':
+    case 'AAAA': return record.address;
+    case 'MX': return `${record.priority} ${record.target}`;
+    case 'SRV': return `${record.priority} ${record.weight} ${record.port} ${record.target}`;
+    case 'TXT': return Array.isArray(record.data) ? record.data.join(' ') : record.data;
+    case 'SOA': return `${record.primary} ${record.admin} ${record.serial}`;
+    case 'CAA': return `${record.flags} ${record.tag} "${record.value}"`;
+    default: return record?.target;
+  }
+}
+
+function dnsRecordBody(o) {
+  if (o.file || o.input !== undefined) return readJsonArg(o, 'record JSON');
+  const type = String(o.recordType || o.credType || '').toUpperCase();
+  if (!type) throw new Error('dns records create needs --type <A|AAAA|CNAME|MX|TXT|NS|SOA|SRV|CAA|PTR> or --file record.json');
+  const body = { type, name: need(o.name, '--name (record owner)') };
+  if (o.ttl !== undefined) body.ttl = intOpt(o.ttl);
+  const required = (value, flag) => {
+    if (value === undefined || value === '') throw new Error(`dns record type ${type} needs ${flag}`);
+    return value;
+  };
+  if (type === 'A' || type === 'AAAA') body.address = String(required(o.address, '--address'));
+  else if (type === 'CNAME' || type === 'NS' || type === 'PTR') body.target = String(required(o.target, '--target'));
+  else if (type === 'MX') {
+    body.priority = intOpt(required(o.priority, '--priority'));
+    body.target = String(required(o.target, '--target'));
+  } else if (type === 'TXT') {
+    body.data = o.text !== undefined ? String(o.text) : required(o.value, '--text <text>');
+  } else if (type === 'SOA') {
+    body.primary = String(required(o.primary, '--primary'));
+    body.admin = String(required(o.admin, '--admin'));
+    body.serial = intOpt(required(o.serial, '--serial'));
+    body.refresh = intOpt(required(o.refresh, '--refresh'));
+    body.retry = intOpt(required(o.retry, '--retry'));
+    body.expiration = intOpt(required(o.expiration, '--expiration'));
+    body.minimum = intOpt(required(o.minimum, '--minimum'));
+  } else if (type === 'SRV') {
+    body.priority = intOpt(required(o.priority, '--priority'));
+    body.weight = intOpt(required(o.weight, '--weight'));
+    body.port = intOpt(required(o.port, '--port'));
+    body.target = String(required(o.target, '--target'));
+  } else if (type === 'CAA') {
+    body.flags = intOpt(required(o.dnsFlags, '--flags'));
+    body.tag = String(required(o.tag, '--tag'));
+    body.value = String(required(o.value, '--value'));
+  } else {
+    throw new Error(`unsupported DNS record type '${type}'`);
+  }
+  return body;
+}
+
+function dnsRecordPatch(o) {
+  if (o.file || o.input !== undefined) return readJsonArg(o, 'record patch JSON');
+  const patch = {};
+  if (o.name !== undefined) patch.name = String(o.name);
+  if (o.ttl !== undefined) patch.ttl = intOpt(o.ttl);
+  if (o.address !== undefined) patch.address = String(o.address);
+  if (o.target !== undefined) patch.target = String(o.target);
+  if (o.priority !== undefined) patch.priority = intOpt(o.priority);
+  if (o.weight !== undefined) patch.weight = intOpt(o.weight);
+  if (o.port !== undefined) patch.port = intOpt(o.port);
+  if (o.text !== undefined) patch.data = String(o.text);
+  if (o.dnsFlags !== undefined) patch.flags = intOpt(o.dnsFlags);
+  if (o.tag !== undefined) patch.tag = String(o.tag);
+  if (o.value !== undefined) patch.value = String(o.value);
+  if (o.primary !== undefined) patch.primary = String(o.primary);
+  if (o.admin !== undefined) patch.admin = String(o.admin);
+  if (o.serial !== undefined) patch.serial = intOpt(o.serial);
+  if (o.refresh !== undefined) patch.refresh = intOpt(o.refresh);
+  if (o.retry !== undefined) patch.retry = intOpt(o.retry);
+  if (o.expiration !== undefined) patch.expiration = intOpt(o.expiration);
+  if (o.minimum !== undefined) patch.minimum = intOpt(o.minimum);
+  if (!Object.keys(patch).length) {
+    throw new Error('dns records update needs --file patch.json, --data JSON or at least one record field flag');
+  }
+  return patch;
+}
+
+async function cmdDns(o) {
+  const [sub, ...rest] = o._;
+  if (!sub || sub === 'zones' || sub === 'zone') return dnsZones(o, rest);
+  if (sub === 'records' || sub === 'record') return dnsRecords(o, rest);
+  throw new Error('usage: synapseone dns zones [list|create|get|delete] | dns records [list|create|update|delete] <zone> ...');
+}
+
+async function dnsZones(o, args) {
+  const [action, zone] = args;
+  if (!action || action === 'list') {
+    const r = await GET(`${DNS}/zones`, o);
+    return out(r.zones || r, o, ['name', 'id', 'recordCount', 'orgId', 'updatedAt']);
+  }
+  if (action === 'create') {
+    let body;
+    if (o.file || o.input !== undefined) body = readJsonArg(o, 'zone JSON');
+    else {
+      body = { name: need(zone || o.name, 'zone name') };
+      const nameservers = listArg(o.nameservers);
+      if (nameservers.length) body.nameservers = nameservers;
+      if (o.ttl !== undefined) body.ttl = intOpt(o.ttl);
+    }
+    return out(await POST(`${DNS}/zones`, body, o), o);
+  }
+  if (action === 'get') {
+    need(zone, 'zone name');
+    return out(await GET(`${DNS}/zones/${encodeURIComponent(zone)}`, o), o);
+  }
+  if (action === 'delete' || action === 'rm') {
+    need(zone, 'zone name');
+    return out(await DEL(`${DNS}/zones/${encodeURIComponent(zone)}`, o), o);
+  }
+  throw new Error('usage: synapseone dns zones [list|create|get|delete] <zone> [--nameserver ns]... [--ttl N]');
+}
+
+async function dnsRecords(o, args) {
+  const [action, zone, recordId] = args;
+  if (!action || action === 'list') {
+    need(zone, 'zone name');
+    const r = await GET(`${DNS}/zones/${encodeURIComponent(zone)}/records`, o);
+    const rows = (r.records || r || []).map((record) => ({ ...record, value: dnsValue(record) }));
+    return out(rows, o, ['name', 'type', 'ttl', 'value', 'id']);
+  }
+  if (action === 'create') {
+    need(zone, 'zone name');
+    return out(await POST(`${DNS}/zones/${encodeURIComponent(zone)}/records`, dnsRecordBody(o), o), o);
+  }
+  if (action === 'update' || action === 'patch') {
+    need(zone, 'zone name');
+    need(recordId, 'record-id');
+    return out(await req('PATCH', `${DNS}/zones/${encodeURIComponent(zone)}/records/${encodeURIComponent(recordId)}`, dnsRecordPatch(o), o), o);
+  }
+  if (action === 'delete' || action === 'rm') {
+    need(zone, 'zone name');
+    need(recordId, 'record-id');
+    return out(await DEL(`${DNS}/zones/${encodeURIComponent(zone)}/records/${encodeURIComponent(recordId)}`, o), o);
+  }
+  throw new Error('usage: synapseone dns records [list|create|update|delete] <zone> [record-id] ...');
+}
+
+// ---------- Digital signatures / SynapseTSA (/v1/signing) ----------
+const SIGNING = '/v1/signing';
+
+function jsonOrFile(value, what) {
+  try {
+    return JSON.parse(String(value));
+  } catch {
+    try {
+      return readJson(String(value));
+    } catch {
+      throw new Error(`${what} must be JSON or a path to a JSON file`);
+    }
+  }
+}
+
+function signingPayload(o) {
+  const forms = [
+    o.payload !== undefined ? 'payload' : '',
+    o.payloadText !== undefined ? 'payloadText' : '',
+    o.payloadBase64 !== undefined ? 'payloadBase64' : '',
+    o.payloadFile !== undefined ? 'payloadFile' : '',
+    o.payloadHash !== undefined ? 'payloadHash' : '',
+  ].filter(Boolean);
+  if (forms.length !== 1) {
+    throw new Error('signing needs exactly one of --payload, --payload-text, --payload-file or --payload-hash');
+  }
+  if (o.payload !== undefined) return { payload: jsonOrFile(o.payload, '--payload') };
+  if (o.payloadText !== undefined) return { payloadText: String(o.payloadText) };
+  if (o.payloadBase64 !== undefined) return { payloadBase64: String(o.payloadBase64) };
+  if (o.payloadFile !== undefined) return { payloadBase64: fs.readFileSync(o.payloadFile).toString('base64') };
+  return { payloadHash: String(o.payloadHash) };
+}
+
+async function cmdSigning(o) {
+  const [sub, ...rest] = o._;
+  if (!sub) {
+    throw new Error('usage: synapseone signing keys [list|create|get|rotate|revoke] | signing sign | signing verify | signing signatures [list|get]');
+  }
+  if (sub === 'keys' || sub === 'key') return signingKeys(o, rest);
+  if (sub === 'sign') {
+    const body = signingPayload(o);
+    if (o.keyId) body.keyId = String(o.keyId);
+    if (o.keyName) body.keyName = String(o.keyName);
+    if (!body.keyId && !body.keyName) body.keyName = 'default';
+    if (o.purpose !== undefined) body.purpose = String(o.purpose);
+    const envelope = await POST(`${SIGNING}/sign`, body, o);
+    // The envelope is the artifact to store; never table-truncate it.
+    console.log(JSON.stringify(envelope, null, 2));
+    return;
+  }
+  if (sub === 'verify') {
+    const body = {};
+    if (o.signatureId) {
+      const record = await GET(`${SIGNING}/signatures/${enc(o.signatureId, 'signature-id')}`, o);
+      body.envelope = record.envelope || record;
+    } else if (o.envelopeFile) {
+      body.envelope = readJson(o.envelopeFile);
+    } else if (o.envelope !== undefined) {
+      body.envelope = jsonOrFile(o.envelope, '--envelope');
+    } else {
+      throw new Error('signing verify needs --signature-id, --envelope-file or --envelope JSON');
+    }
+    if (o.payloadHash !== undefined) body.payloadHash = String(o.payloadHash);
+    else if (o.payloadText !== undefined) body.payloadText = String(o.payloadText);
+    else if (o.payloadBase64 !== undefined) body.payloadBase64 = String(o.payloadBase64);
+    else if (o.payloadFile !== undefined) body.payloadBase64 = fs.readFileSync(o.payloadFile).toString('base64');
+    else if (o.payload !== undefined) body.payload = jsonOrFile(o.payload, '--payload');
+    return out(await POST(`${SIGNING}/verify`, body, o), o);
+  }
+  if (sub === 'signatures' || sub === 'signature') {
+    const [action, id] = rest;
+    if (action === 'get' || (action && action !== 'list')) {
+      const signatureId = action === 'get' ? id : action;
+      need(signatureId, 'signature-id');
+      const record = await GET(`${SIGNING}/signatures/${encodeURIComponent(signatureId)}`, o);
+      console.log(JSON.stringify(record, null, 2));
+      return;
+    }
+    const r = await GET(`${SIGNING}/signatures${queryOf({
+      keyId: o.keyId, payloadHash: o.payloadHash, timestampStatus: o.timestampStatus,
+      limit: o.limit, offset: o.offset,
+    })}`, o);
+    return out(r.items || r, o, ['id', 'keyId', 'payloadType', 'payloadHash', 'purpose', 'signedAt', 'timestampStatus']);
+  }
+  throw new Error(`unknown signing subcommand '${sub}'`);
+}
+
+async function signingKeys(o, args) {
+  const [action, id] = args;
+  if (!action || action === 'list') {
+    const r = await GET(`${SIGNING}/keys${queryOf({
+      name: o.name, status: o.status, limit: o.limit, offset: o.offset,
+    })}`, o);
+    return out(r.items || r, o, ['id', 'name', 'version', 'algorithm', 'status', 'fingerprint']);
+  }
+  if (action === 'create') {
+    const body = { name: need(id || o.name, 'key name') };
+    if (o.algorithm) body.algorithm = String(o.algorithm);
+    if (o.metadata !== undefined) body.metadata = jsonOrFile(o.metadata, '--metadata');
+    const key = await POST(`${SIGNING}/keys`, body, o);
+    console.log(JSON.stringify(key, null, 2));
+    return;
+  }
+  if (action === 'get') {
+    need(id, 'key-id');
+    const key = await GET(`${SIGNING}/keys/${encodeURIComponent(id)}`, o);
+    console.log(JSON.stringify(key, null, 2));
+    return;
+  }
+  if (action === 'rotate') {
+    need(id, 'key-id');
+    const body = {};
+    if (o.algorithm) body.algorithm = String(o.algorithm);
+    const key = await POST(`${SIGNING}/keys/${encodeURIComponent(id)}/rotate`, body, o);
+    console.log(JSON.stringify(key, null, 2));
+    return;
+  }
+  if (action === 'revoke') {
+    need(id, 'key-id');
+    const body = { reason: o.reason === undefined ? 'revoked by operator' : String(o.reason) };
+    const key = await POST(`${SIGNING}/keys/${encodeURIComponent(id)}/revoke`, body, o);
+    console.log(JSON.stringify(key, null, 2));
+    return;
+  }
+  throw new Error('usage: synapseone signing keys [list|create|get|rotate|revoke] ...');
+}
+
 async function cmdCall(o) {
   // Generic escape hatch: call any gateway endpoint directly.
   // Example: synapseone call GET /v1/accounts/acc123/credentials
@@ -1517,9 +1814,12 @@ async function cmdBase(o) {
   const [sub, ...rest] = o._;
   if (sub === 'collections') return baseCollections(o, rest);
   if (sub === 'documents') return baseDocuments(o, rest);
+  if (sub === 'changes') return baseChanges(o, rest);
+  if (sub === 'graph') return baseGraph(o, rest);
+  if (sub === 'geo' || sub === 'gis') return baseGeo(o, rest);
   if (sub === 'vector-search' || sub === 'vectorSearch') return baseVectorSearch(o, rest);
   if (sub === 'query') return baseQuery(o, rest);
-  throw new Error(`usage: synapseone base collections [list|create|get|delete] | base documents [list|insert|get|delete] <collection> | base vector-search <collection> | base query <collection>`);
+  throw new Error(`usage: synapseone base collections [list|create|get|update|stats|delete] | base documents [list|insert|get|update|increment|delete|batch] <collection> | base changes <collection> | base graph ... | base geo ... | base vector-search <collection> | base query <collection>`);
 }
 
 async function baseCollections(o, args) {
@@ -1546,45 +1846,182 @@ async function baseCollections(o, args) {
     need(name, 'collection name');
     return out(await GET(`${BASE}/collections/${encodeURIComponent(name)}`, o), o);
   }
+  if (sub === 'stats') {
+    need(name, 'collection name');
+    return out(await GET(`${BASE}/collections/${encodeURIComponent(name)}/stats`, o), o);
+  }
+  if (sub === 'update' || sub === 'patch') {
+    need(name, 'collection name');
+    const body = {};
+    if (o.name !== undefined) body.name = String(o.name);
+    if (o.description !== undefined) body.description = String(o.description);
+    if (o.mapping !== undefined) body.mapping = jsonOrFile(o.mapping, '--mapping');
+    else if (o.file) body.mapping = readJson(o.file);
+    if (!Object.keys(body).length) throw new Error('base collections update needs --name, --description and/or --mapping/--file');
+    return out(await req('PATCH', `${BASE}/collections/${encodeURIComponent(name)}`, body, o), o);
+  }
   if (sub === 'delete' || sub === 'rm') {
     need(name, 'collection name');
     return out(await DEL(`${BASE}/collections/${encodeURIComponent(name)}`, o), o);
   }
-  throw new Error(`unknown base collections subcommand '${sub}' (want list|create|get|delete)`);
+  throw new Error(`unknown base collections subcommand '${sub}' (want list|create|get|update|stats|delete)`);
+}
+
+function baseDocumentBody(payload, what = 'document JSON') {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new Error(`${what} must be a JSON object`);
+  }
+  if (payload.data !== undefined || payload.object !== undefined) return { ...payload };
+  return { data: payload };
 }
 
 async function baseDocuments(o, args) {
   const [sub, col, id] = args;
+  const collection = () => encodeURIComponent(need(col, 'collection name'));
   if (sub === 'list') {
     need(col, 'collection name');
     const qs = new URLSearchParams();
     if (o.limit) qs.set('limit', String(o.limit));
     if (o.offset) qs.set('offset', String(o.offset));
     if (o.as) qs.set('as', String(o.as));
+    if (o.withTotal) qs.set('withTotal', '1');
     const s = qs.toString();
-    const r = await GET(`${BASE}/collections/${encodeURIComponent(col)}/documents${s ? `?${s}` : ''}`, o);
+    const r = await GET(`${BASE}/collections/${collection()}/documents${s ? `?${s}` : ''}`, o);
     return out(o.json ? r : r.items || (Array.isArray(r) ? r : r.data || r), o, BASE_DOC_COLS);
   }
   if (sub === 'insert' || sub === 'create') {
-    need(col, 'collection name');
     const payload = readJsonArg(o, 'document JSON');
     const docId = id || o.docId || (payload && payload.id);
-    const body = { ...payload };
+    const raw = { ...payload };
+    delete raw.id;
+    const body = baseDocumentBody(raw);
     if (docId) body.id = docId;
-    return out(await POST(`${BASE}/collections/${encodeURIComponent(col)}/documents`, body, o), o);
+    return out(await POST(`${BASE}/collections/${collection()}/documents`, body, o), o);
+  }
+  if (sub === 'update' || sub === 'replace' || sub === 'patch') {
+    need(id, 'document id');
+    const payload = readJsonArg(o, 'document JSON');
+    let body;
+    if (sub === 'patch' || (sub === 'update' && !o.replace)) {
+      body = payload.data !== undefined || payload.object !== undefined || payload.unset !== undefined
+        ? { ...payload }
+        : { data: payload };
+      if (o.ifVersion !== undefined) body.ifVersion = intOpt(o.ifVersion);
+      return out(await req('PATCH', `${BASE}/collections/${collection()}/documents/${encodeURIComponent(id)}`, body, o), o);
+    }
+    body = baseDocumentBody(payload);
+    if (o.ifVersion !== undefined) body.ifVersion = intOpt(o.ifVersion);
+    if (o.merge) body.merge = true;
+    return out(await req('PUT', `${BASE}/collections/${collection()}/documents/${encodeURIComponent(id)}`, body, o), o);
+  }
+  if (sub === 'increment' || sub === 'incr') {
+    need(id, 'document id');
+    if (o.field === undefined) throw new Error('base documents increment needs --field <dot.path>');
+    const body = { field: String(o.field) };
+    if (o.by !== undefined) body.by = numOpt(o.by);
+    if (o.ifVersion !== undefined) body.ifVersion = intOpt(o.ifVersion);
+    return out(await POST(`${BASE}/collections/${collection()}/documents/${encodeURIComponent(id)}/increment`, body, o), o);
+  }
+  if (sub === 'batch') {
+    const raw = readJsonArg(o, 'batch JSON');
+    const body = Array.isArray(raw) ? { operations: raw } : raw;
+    if (!Array.isArray(body.operations)) throw new Error('batch JSON must be an array or {"operations":[...]}');
+    return out(await POST(`${BASE}/collections/${collection()}/documents:batch`, body, o), o);
   }
   if (sub === 'get') {
-    need(col, 'collection name');
     need(id, 'document id');
     const qs = o.as ? `?as=${encodeURIComponent(o.as)}` : '';
-    return out(await GET(`${BASE}/collections/${encodeURIComponent(col)}/documents/${encodeURIComponent(id)}${qs}`, o), o);
+    return out(await GET(`${BASE}/collections/${collection()}/documents/${encodeURIComponent(id)}${qs}`, o), o);
   }
   if (sub === 'delete' || sub === 'rm') {
-    need(col, 'collection name');
     need(id, 'document id');
-    return out(await DEL(`${BASE}/collections/${encodeURIComponent(col)}/documents/${encodeURIComponent(id)}`, o), o);
+    const qs = o.ifVersion !== undefined ? `?ifVersion=${encodeURIComponent(o.ifVersion)}` : '';
+    return out(await DEL(`${BASE}/collections/${collection()}/documents/${encodeURIComponent(id)}${qs}`, o), o);
   }
-  throw new Error(`unknown base documents subcommand '${sub}' (want list|insert|get|delete)`);
+  throw new Error(`unknown base documents subcommand '${sub}' (want list|insert|get|update|increment|delete|batch)`);
+}
+
+async function baseChanges(o, args) {
+  const [col] = args;
+  need(col, 'collection name');
+  if (o.since === undefined) throw new Error('base changes needs --since <ISO timestamp>');
+  const qs = queryOf({ since: o.since, after: o.after, limit: o.limit, as: o.as });
+  const r = await GET(`${BASE}/collections/${encodeURIComponent(col)}/changes${qs}`, o);
+  if (o.json) return out(r, o);
+  out(r.changes || r, o, ['id', 'version', 'operation', 'eventId', 'createdAt']);
+  if (r.nextSince) console.error(`next since: ${r.nextSince}`);
+  if (r.nextAfter) console.error(`next after: ${r.nextAfter}`);
+  return;
+}
+
+async function baseGraph(o, args) {
+  const [action, col, id] = args;
+  const collection = () => encodeURIComponent(need(col, 'collection name'));
+  if (action === 'nodes' || action === 'upsert-nodes') {
+    const raw = readJsonArg(o, 'nodes JSON');
+    const body = Array.isArray(raw) ? { nodes: raw } : raw;
+    if (!Array.isArray(body.nodes)) throw new Error('nodes JSON must be an array or {"nodes":[...]}');
+    return out(await POST(`${BASE}/collections/${collection()}/graph/nodes`, body, o), o);
+  }
+  if (action === 'edges' || action === 'upsert-edges') {
+    const raw = readJsonArg(o, 'edges JSON');
+    const body = Array.isArray(raw) ? { edges: raw } : raw;
+    if (!Array.isArray(body.edges)) throw new Error('edges JSON must be an array or {"edges":[...]}');
+    return out(await POST(`${BASE}/collections/${collection()}/graph/edges`, body, o), o);
+  }
+  if (action === 'get' || action === 'node') {
+    need(id, 'node-id');
+    return out(await GET(`${BASE}/collections/${collection()}/graph/nodes/${encodeURIComponent(id)}${queryOf({ depth: o.depth, limit: o.limit })}`, o), o);
+  }
+  if (action === 'query') {
+    const body = readJsonArg(o, 'graph query JSON');
+    return out(await POST(`${BASE}/collections/${collection()}/graph/query`, body, o), o);
+  }
+  if (action === 'stats') return out(await GET(`${BASE}/collections/${collection()}/graph/stats`, o), o);
+  if (action === 'delete' || action === 'rm') {
+    need(id, 'node-id');
+    return out(await DEL(`${BASE}/collections/${collection()}/graph/nodes/${encodeURIComponent(id)}`, o), o);
+  }
+  throw new Error('usage: synapseone base graph [nodes|edges|get|query|stats|delete] <collection> ...');
+}
+
+async function baseGeo(o, args) {
+  const [action, col, id] = args;
+  const collection = () => encodeURIComponent(need(col, 'collection name'));
+  if (action === 'add' || action === 'upsert' || action === 'features:batch') {
+    const raw = readJsonArg(o, 'features JSON');
+    const body = Array.isArray(raw) ? { features: raw } : raw;
+    if (!Array.isArray(body.features)) throw new Error('features JSON must be an array or {"features":[...]}');
+    return out(await POST(`${BASE}/collections/${collection()}/geo/features`, body, o), o);
+  }
+  if (action === 'features' || action === 'list' || !action) {
+    return out(await GET(`${BASE}/collections/${collection()}/geo/features${queryOf({ bbox: o.bbox, limit: o.limit })}`, o), o);
+  }
+  if (action === 'near') {
+    if (o.lat === undefined || o.lng === undefined || o.radius === undefined) {
+      throw new Error('base geo near needs --lat <degrees>, --lng <degrees> and --radius <metres>');
+    }
+    const body = {
+      lat: numOpt(o.lat),
+      lng: numOpt(o.lng),
+      radiusMeters: numOpt(o.radius),
+    };
+    if (o.limit !== undefined) body.limit = intOpt(o.limit);
+    return out(await POST(`${BASE}/collections/${collection()}/geo/near`, body, o), o);
+  }
+  if (action === 'within') {
+    const raw = readJsonArg(o, 'geometry JSON');
+    const geometry = raw && raw.geometry ? raw.geometry : raw;
+    const body = { geometry };
+    if (o.limit !== undefined) body.limit = intOpt(o.limit);
+    return out(await POST(`${BASE}/collections/${collection()}/geo/within`, body, o), o);
+  }
+  if (action === 'stats') return out(await GET(`${BASE}/collections/${collection()}/geo/stats`, o), o);
+  if (action === 'delete' || action === 'rm') {
+    need(id, 'feature-id');
+    return out(await DEL(`${BASE}/collections/${collection()}/geo/features/${encodeURIComponent(id)}`, o), o);
+  }
+  throw new Error('usage: synapseone base geo [features|add|near|within|stats|delete] <collection> ...');
 }
 
 async function baseVectorSearch(o, args) {
@@ -2688,9 +3125,9 @@ const COMMANDS = {
   config: { fn: cmdConfig, use: 'config', doc: 'Show saved config (secrets redacted)' },
   whoami: { fn: cmdMe, use: 'whoami', doc: 'Current user (/v1/auth/me)' },
   health: { fn: cmdHealth, use: 'health [--ready] [--json]', doc: 'Gateway /health or aggregate /ready (exit 3 when degraded)' },
-  orgs: { fn: cmdOrgs, use: 'orgs [list|create <slug> [name]|update <org-id> <name>]', doc: 'Organizations' },
-  accounts: { fn: cmdAccounts, use: 'accounts [org] [list] | accounts create [org] <slug> [name] | accounts get <id> | accounts update <id> <name>', doc: 'Accounts' },
-  users: { fn: cmdUsers, use: 'users [org] | users create <org> <email> [name] | users update <user-id> <name> | users policies <user-id>', doc: 'Users + effective policies' },
+  orgs: { fn: cmdOrgs, use: 'orgs [list|create <slug> [name]] | orgs get <org-id> | orgs update <org-id> <name> | orgs quotas <org-id>', doc: 'Organizations, display name and quotas' },
+  accounts: { fn: cmdAccounts, use: 'accounts [org] [list] | accounts create [org] <slug> [name] | accounts get <id> | accounts update <id> <name> | accounts retire|reactivate <id>', doc: 'Accounts, including retire/reactivate' },
+  users: { fn: cmdUsers, use: 'users [org] | users create <org> <email> [name] | users update <user-id> <name> | users policies|roles <user-id>', doc: 'Users, effective policies and roles' },
   roles: { fn: cmdRoles, use: 'roles <account> [list] | roles create <account> <slug> | roles update <role-id> <description> | roles delete <id>', doc: 'Roles' },
   policies: { fn: cmdPolicies, use: 'policies <account> [list] | policies create <account> <slug> (--file p.json | --managed ReadOnlyAccess) | policies update <id> [--description D] [--file p.json] | policies delete <id>', doc: 'Policies' },
   'managed-policies': { fn: cmdManagedPolicies, use: 'managed-policies', doc: 'AWS-style managed policies (AdministratorAccess, ReadOnlyAccess, ...)' },
@@ -2712,7 +3149,7 @@ const COMMANDS = {
   webhook: { fn: cmdWebhook, use: 'webhook <path> [--data \'{...}\'|payload.json] [--file payload.json] [--method POST] [--base http://localhost:4002]', doc: 'Fire a public inbound webhook (no auth; --base = workflow origin)' },
   templates: { fn: cmdTemplates, use: 'templates [list|<name>]', doc: 'Built-in templates' },
   lds: { fn: cmdLds, use: 'lds licenses | lds datasources [list] [--org <orgId>] [--account <accountId>] | lds datasources create --name N --entity-type T --license SPDX [--slug S] [--context URL]... [--visibility public|internal] [--description D] | lds datasources get|delete <id> | lds datasources update <id> [--name N] [--entity-type T] [--license SPDX] [--slug S] [--context URL]... [--visibility public|internal] [--description D] | lds attributes list <id> | lds attributes set <id> (--file attrs.json | --data \'[...]\') | lds ingest <id> (--file record.json | --data \'{...}\') | lds entities <id> [--limit N] [--offset N] [--visibility public|restricted] | lds entity <id> <entity-id> | lds stats <id>', doc: 'SynapseLDS: licenses, datasources, attribute registry, ingest, NGSI-LD entities' },
-  base: { fn: cmdBase, use: 'base collections [list|create|get|delete] | base documents [list|insert|get|delete] <col> | base vector-search <col> (--vector \'[...]\'|--query \'...\') [--limit N] [--metric cosine|l2|ip] [--where \'{...}\'] | base query <col>', doc: 'SynapseBase: collections, document CRUD, vector similarity search, and hybrid queries' },
+  base: { fn: cmdBase, use: 'base collections [list|create|get|update|stats|delete] | base documents [list|insert|get|update|increment|delete|batch] <col> | base changes <col> --since ISO | base graph [nodes|edges|get|query|stats|delete] <col> | base geo [features|add|near|within|stats|delete] <col> | base vector-search <col> (--vector \'[...]\'|--query \'...\') [--limit N] [--metric cosine|l2|ip] [--where \'{...}\'] | base query <col>', doc: 'SynapseBase: collections, documents, changes, graph, GIS, vector search and hybrid queries' },
   faststore: { fn: cmdFaststore, use: 'faststore [stats|keys|get|set|del|ttl|expire|incr|batch] [key] | faststore hashes|lists|sets|zsets|locks <action> ...', doc: 'Synapse Faststore: KV, hashes, lists, sets, sorted sets and distributed locks' },
   queue: { fn: cmdQueue, use: 'queue [list|create|get|delete|purge|stats] [name] | queue send|consume|ack|nack|heartbeat|peek|dead|replay <name> ...', doc: 'SynapseQueue: queues, publish/consume, receipts, dead letters' },
   stream: { fn: cmdStream, use: 'stream [topics|create|get|delete|stats|publish|read|range] <topic> | stream group create|read|ack|delete <topic> <group>', doc: 'SynapseStream: topics, events, consumer groups' },
@@ -2727,7 +3164,9 @@ const COMMANDS = {
   'human-tasks': { fn: cmdHumanTasks, use: 'human-tasks [list|get|create|claim|approve|reject|expire] ...', doc: 'Workflow human approval tasks' },
   usage: { fn: cmdUsage, use: 'usage summary|events [--from ISO] [--to ISO] [--feature F] [--limit N]', doc: 'Org usage analytics (summary and request events)' },
   scim: { fn: cmdScim, use: 'scim tokens | scim token create|revoke ...', doc: 'SCIM provisioning token lifecycle' },
-  tunnel: { fn: cmdTunnel, use: 'tunnel http <port|url> [--subdomain S] [-d] | tunnel start|stop|status|logs|list|quota | tunnel run [connector-id] [--token-file F | --token T] [--server-url URL]', doc: 'Expose local services via Synapse Tunnel (foreground or background daemon)' },
+  dns: { fn: cmdDns, use: 'dns zones [list|create|get|delete] [zone] [--nameserver ns]... [--ttl N] | dns records [list|create|update|delete] <zone> [record-id] [--type A|AAAA|CNAME|MX|TXT|NS|SOA|SRV|CAA|PTR] ...', doc: 'SynapseDNS: organization-owned zones and records' },
+  signing: { fn: cmdSigning, use: 'signing keys [list|create|get|rotate|revoke] ... | signing sign --key-name N (--payload JSON | --payload-text T | --payload-file F | --payload-hash H) | signing verify --signature-id ID | --envelope-file F | --envelope JSON | signing signatures [list|get]', doc: 'SynapseTSA detached signatures: key lifecycle, sign, verify, audit' },
+  tunnel: { fn: cmdTunnel, use: 'tunnel http <port|url> [--subdomain S] [-d] | tunnel start|stop|status|logs|list|quota|delete|rotate-token | tunnel run [connector-id] [--token-file F | --token T] [--server-url URL]', doc: 'Expose local services via Synapse Tunnel (foreground or background daemon)' },
   call: { fn: cmdCall, use: 'call <METHOD> <path> [--data \'{...}\'|body.json] [--file body.json]', doc: 'Generic gateway call (escape hatch for new endpoints)' },
 };
 
@@ -2741,7 +3180,7 @@ Auth defaults: --base > $SYNAPSEONE_BASE_URL > ~/.synapseone/config.json > https
   const names = Object.keys(COMMANDS);
   const w = Math.max(...names.map((n) => n.length));
   for (const n of names) console.log(`  ${n.padEnd(w)}  ${COMMANDS[n].doc}\n    usage: synapseone ${COMMANDS[n].use}`);
-  console.log('\nExamples:\n  synapseone login --email demo@acme.local\n  synapseone orgs create acme2 "ACME 2"\n  synapseone authz <uid> workflow:Execute "*" --context team=etl\n  synapseone --json workflows list\n  synapseone workflows create --template code-transform --name demo-transform\n  synapseone workflows test-run --file def.json --input input.json\n  synapseone workflows exec wf_abc123 --data \'{"value":21}\'\n  synapseone executions list --workflow-id wf_abc123 --status success --limit 20\n  synapseone webhook synapseone-event --data \'{"value":21}\' --base http://localhost:4002\n  synapseone base collections create kb --mapping \'{"fields":{"vec":{"path":"embedding","type":"vector","dimension":384}}}\'\n  synapseone base vector-search kb --query "authentication guide" --limit 5\n  synapseone faststore set cache:demo --value \'{"ok":true}\' --ttl 300\n  synapseone queue create emails --max-attempts 5\n  synapseone queue send emails --payload \'{"to":"a@b.c"}\'\n  synapseone stream create telemetry --max-len 100000\n  synapseone stream publish telemetry --payload \'{"value":25.4}\'\n  synapseone ocs bucket create city-assets\n  synapseone ocs put city-assets map.png --file ./map.png\n  synapseone notifications send a@b.c --channel email --subject Hi --body Hello\n  synapseone inference chat "summarize the incident" --model gpt-4o-mini\n  synapseone lds licenses\n  synapseone lds datasources create --name buildings --entity-type Building --license CC-BY-4.0\n  synapseone lds entities ds_123 --limit 20 --visibility public\n  synapseone tunnel run --token-file ./connector.token --server-url http://127.0.0.1:4016');
+  console.log('\nExamples:\n  synapseone login --email demo@acme.local\n  synapseone orgs create acme2 "ACME 2"\n  synapseone authz <uid> workflow:Execute "*" --context team=etl\n  synapseone --json workflows list\n  synapseone workflows create --template code-transform --name demo-transform\n  synapseone workflows test-run --file def.json --input input.json\n  synapseone workflows exec wf_abc123 --data \'{"value":21}\'\n  synapseone executions list --workflow-id wf_abc123 --status success --limit 20\n  synapseone webhook synapseone-event --data \'{"value":21}\' --base http://localhost:4002\n  synapseone base collections create kb --mapping \'{"fields":{"vec":{"path":"embedding","type":"vector","dimension":384}}}\'\n  synapseone base vector-search kb --query "authentication guide" --limit 5\n  synapseone faststore set cache:demo --value \'{"ok":true}\' --ttl 300\n  synapseone queue create emails --max-attempts 5\n  synapseone queue send emails --payload \'{"to":"a@b.c"}\'\n  synapseone stream create telemetry --max-len 100000\n  synapseone stream publish telemetry --payload \'{"value":25.4}\'\n  synapseone ocs bucket create city-assets\n  synapseone ocs put city-assets map.png --file ./map.png\n  synapseone notifications send a@b.c --channel email --subject Hi --body Hello\n  synapseone inference chat "summarize the incident" --model gpt-4o-mini\n  synapseone lds licenses\n  synapseone lds datasources create --name buildings --entity-type Building --license CC-BY-4.0\n  synapseone lds entities ds_123 --limit 20 --visibility public\n  synapseone dns zones create example.com --nameserver ns1.example.com\n  synapseone dns records create example.com --type A --name www --address 203.0.113.10\n  synapseone signing keys create evidence --algorithm ed25519\n  synapseone signing sign --key-name evidence --payload \'{"invoice":42}\' --purpose invoice:42\n  synapseone signing verify --envelope-file envelope.json --payload \'{"invoice":42}\'\n  synapseone tunnel run --token-file ./connector.token --server-url http://127.0.0.1:4016');
 }
 
 async function main() {

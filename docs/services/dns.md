@@ -13,6 +13,9 @@ standalone admin API.
 See [SynapseDNS operations](../synapsedns.md) and the
 [service README](../../apps/dns-service/README.md).
 
+The CLI manages the same tenant routes with `synapseone dns zones ...` and
+`synapseone dns records ...`; see the [CLI reference](../cli.md#synapsedns).
+
 ## Main gateway routes
 
 Tenant Console calls the `/v1/dns` gateway namespace. The gateway rewrites to the

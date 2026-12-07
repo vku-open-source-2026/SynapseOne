@@ -49,6 +49,15 @@ Format based on Keep a Changelog; versioning follows SemVer.
   ngrok-style `synapseone tunnel http <port|url> [--subdomain S] [-d]`,
   background daemon management (`start`, `stop`, `restart`, `status`, `logs`),
   `quota`, `list`, `create`, `delete`, and `rotate-token`.
+- **CLI 0.13.0 full-service coverage:** added first-class
+  `synapseone dns zones|records ...` for SynapseDNS and
+  `synapseone signing keys|sign|verify|signatures ...` for SynapseTSA. Extended
+  `synapseone base` with collection update/stats, document update/replace,
+  atomic increment, batch writes, the change feed, property graph and
+  GeoJSON/PostGIS commands. Added organization quotas, account
+  retire/reactivate and user-role lookups. `docs/cli.md` and the package README
+  now map every deployed service to its CLI command group. Published as
+  `cli-v0.13.0`.
 - **Synapse Tunnel managed subdomains & org quotas:** `POST /v1/quick`,
   `GET /v1/quota`, and `POST /v1/connectors/:id/rotate-token` support
   `*.synapsetunnel.site` subdomain provisioning with Cloudflare HTTPS/WSS

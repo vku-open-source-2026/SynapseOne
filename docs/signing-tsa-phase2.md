@@ -16,6 +16,9 @@ profile with the TSA provider and legal counsel.
 - The token is stored in `envelope.timestamp` and mirrored in
   `signing_signatures.timestamp_status`, `timestamp_gen_time` and
   `timestamp_tsa`.
+- Operators can run the whole flow from the CLI: `synapseone signing keys ...`,
+  `synapseone signing sign ...`, `synapseone signing verify ...` and
+  `synapseone signing signatures ...` (see the [CLI reference](cli.md#synapsetsa--digital-signatures)).
 - Verify re-checks the token and applies this policy:
   - active key, no TSA configured → `trusted:true`;
   - active key, valid timestamp → `trusted:true`;
