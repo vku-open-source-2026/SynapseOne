@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: 2026 VKU.VIC
 import React from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { useSearchParams } from 'react-router-dom';
 import { ArrowRight, LockKeyhole } from 'lucide-react';
-import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
-import BrandSymbol from '../components/BrandSymbol.jsx';
-import SiteToggles from '../components/SiteToggles.jsx';
+import { ConsoleNavLink, useConsolePathname } from '../components/ConsoleNavigation.jsx';
 import { coreNavItems } from '../components/Sidebar.jsx';
 import { Badge, Card, PageTitle, Table } from '../components/ui.jsx';
 import { SERVICE_CATALOG } from '../lib/service-catalog.js';
-import { SERVICE_ICONS } from '../lib/service-icons.js';
+import { GROUPS } from '../lib/endpoints.js';
 import { useI18n } from '../lib/i18n-context.js';
 
 const EXAMPLES = {
@@ -43,71 +41,70 @@ const EXAMPLES = {
   tunnel: ['preview.example.test', 'Connected'],
 };
 
-const guestPath = (id) => id === 'dashboard' ? '/guest' : `/guest/${id}`;
-
 export default function GuestConsole() {
   const { m } = useI18n();
-  const navigate = useNavigate();
-  const { feature } = useParams();
+  const pathname = useConsolePathname();
+  const [params] = useSearchParams();
   const consoleCopy = m.console;
-  const core = coreNavItems()
-    .filter(({ to }) => to !== '/signing')
-    .map(({ to, key, icon }) => ({ id: to.slice(1), label: consoleCopy.nav[key], icon }));
+  const core = coreNavItems().map(({ to, key }) => ({ id: to.slice(1), to, label: consoleCopy.nav[key] }));
   const services = SERVICE_CATALOG
     .filter(({ id }) => id !== 'gateway' && id !== 'iam')
-    .map((service) => {
-      const localized = m.services[service.id] || service;
-      return { id: service.id, label: localized.label, description: localized.desc, icon: SERVICE_ICONS[service.id] };
-    });
-  const groups = [[consoleCopy.core, core], [consoleCopy.servicesSection, services]];
-  const items = [...core, ...services];
-  const current = items.find(({ id }) => id === feature) || core[0];
+    .map((service) => ({
+      ...service,
+      to: service.consoleRoute,
+      label: m.services[service.id]?.label || service.label,
+      description: m.services[service.id]?.desc || service.desc,
+    }));
+  const documentation = pathname === '/docs' || pathname === '/api-docs';
+  const current = [...services, ...core].find(({ to }) => to === pathname) || core[0];
   const [example, status] = EXAMPLES[current.id] || EXAMPLES.dashboard;
+  const serviceDoc = SERVICE_CATALOG.find(({ docsTab }) => docsTab === params.get('tab'));
 
   return (
-    <div className="min-h-screen bg-background text-main-text">
-      <header className="border-b border-slate-200 bg-white">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
-          <Link to="/guest" className="inline-flex items-center gap-2 font-semibold">
-            <BrandSymbol className="h-8 w-8" />
-            {consoleCopy.title}
-          </Link>
-          <div className="flex items-center gap-3">
-            <SiteToggles />
-            <Link className="rounded-xl bg-main-blue px-4 py-2 text-sm font-medium text-white" to="/login">{m.nav.signIn}</Link>
-          </div>
-        </div>
-      </header>
-      <div className="mx-auto grid max-w-7xl gap-5 px-4 py-5 sm:px-6 lg:grid-cols-[15rem_minmax(0,1fr)]">
-        <label className="rounded-2xl bg-white p-3 text-sm font-medium lg:hidden">
-          {consoleCopy.servicesSection}
-          <select className="mt-1 block w-full rounded-lg border border-slate-200 p-2" value={current.id}
-            onChange={(event) => navigate(guestPath(event.target.value))}>
-            {groups.map(([group, entries]) => (
-              <optgroup key={group} label={group}>
-                {entries.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
-              </optgroup>
-            ))}
-          </select>
-        </label>
-        <nav className="hidden max-h-[calc(100vh-7rem)] overflow-auto rounded-2xl bg-white p-3 lg:block" aria-label={consoleCopy.servicesSection}>
-          {groups.map(([group, entries]) => (
-            <div key={group} className="mb-3 last:mb-0">
-              <p className="px-2 pb-1 text-xs font-semibold text-normal-text">{group}</p>
-              {entries.map(({ id, icon, label }) => (
-                <Link key={id} to={guestPath(id)} aria-current={id === current.id ? 'page' : undefined}
-                  className={`flex items-center gap-2 rounded-xl px-2 py-2 text-sm ${id === current.id ? 'bg-main-blue/10 font-semibold text-main-blue' : 'hover:bg-background'}`}>
-                  <FontAwesomeIcon icon={icon} className="w-4 shrink-0" aria-hidden="true" />{label}
-                </Link>
+    <div className="space-y-5">
+      <div className="rounded-2xl border border-main-blue/20 bg-main-blue/5 px-4 py-3 text-sm">
+        <strong>{consoleCopy.guestMode}</strong>
+        <p className="mt-1 text-normal-text">{consoleCopy.guestDescription}</p>
+      </div>
+      {documentation ? (
+        <Card>
+          <PageTitle title={pathname === '/docs' ? consoleCopy.nav.docs : consoleCopy.nav.apiDocs} />
+          {pathname === '/api-docs' ? (
+            <div className="space-y-5">
+              {GROUPS.filter(({ hidden }) => !hidden).map((group) => (
+                <section key={group.name}>
+                  <h2 className="mb-2 font-semibold">{group.name}</h2>
+                  <ul className="space-y-2 text-sm">
+                    {group.endpoints.map((entry) => (
+                      <li key={`${entry.method} ${entry.path}`} className="flex flex-wrap gap-2 rounded-xl bg-background px-3 py-2">
+                        <Badge tone="blue">{entry.method}</Badge>
+                        <code className="break-all">{entry.path}</code>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
               ))}
             </div>
-          ))}
-        </nav>
-        <main className="min-w-0 space-y-5">
-          <div className="rounded-2xl border border-main-blue/20 bg-main-blue/5 px-4 py-3 text-sm">
-            <strong>{consoleCopy.guestMode}</strong>
-            <p className="mt-1 text-normal-text">{consoleCopy.guestDescription}</p>
-          </div>
+          ) : serviceDoc ? (
+            <div className="space-y-2">
+              <h2 className="font-semibold">{m.services[serviceDoc.id]?.label || serviceDoc.label}</h2>
+              <p className="text-sm text-normal-text">{m.services[serviceDoc.id]?.desc || serviceDoc.desc}</p>
+              <code className="break-all text-sm">{serviceDoc.prefix}</code>
+            </div>
+          ) : (
+            <ul className="grid gap-2 sm:grid-cols-2">
+              {services.map((service) => (
+                <li key={service.id}>
+                  <ConsoleNavLink to={`/docs?tab=${service.docsTab}`} className="text-sm text-main-blue hover:underline">
+                    {service.label}
+                  </ConsoleNavLink>
+                </li>
+              ))}
+            </ul>
+          )}
+        </Card>
+      ) : (
+        <>
           <Card>
             <PageTitle title={current.label} sub={current.description}
               right={<span className="inline-flex cursor-default items-center gap-2 rounded-xl bg-background px-3 py-2 text-sm text-normal-text" aria-disabled="true">
@@ -134,15 +131,15 @@ export default function GuestConsole() {
           </Card>
           {current.id === 'dashboard' && (
             <div className="grid gap-3 sm:grid-cols-3">
-              {services.filter(({ id }) => ['base', 'workflow', 'ocs'].includes(id)).map(({ id, label }) => (
-                <Link key={id} to={guestPath(id)} className="flex items-center justify-between gap-2 rounded-2xl bg-white p-4 text-sm font-semibold hover:text-main-blue">
+              {services.filter(({ id }) => ['base', 'workflow', 'ocs'].includes(id)).map(({ id, label, to }) => (
+                <ConsoleNavLink key={id} to={to} className="flex items-center justify-between gap-2 rounded-2xl bg-white p-4 text-sm font-semibold hover:text-main-blue">
                   {label}<ArrowRight size={16} aria-hidden="true" />
-                </Link>
+                </ConsoleNavLink>
               ))}
             </div>
           )}
-        </main>
-      </div>
+        </>
+      )}
     </div>
   );
 }

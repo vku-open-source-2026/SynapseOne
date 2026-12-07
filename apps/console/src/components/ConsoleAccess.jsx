@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: 2026 VKU.VIC
 import React, { createContext, useContext, useEffect, useId, useState } from 'react';
 import { LockKeyhole } from 'lucide-react';
-import { Link, useLocation } from 'react-router-dom';
+import { useLocation } from 'react-router-dom';
+import { ConsoleNavLink } from './ConsoleNavigation.jsx';
 import { api } from '../lib/api.js';
 import { useAuth } from '../lib/auth.jsx';
 import { useI18n } from '../lib/i18n-context.js';
@@ -48,7 +49,7 @@ export function ConsoleLink({ to, className = '', lockedClassName = '', children
   const { m } = useI18n();
   const hint = useId();
 
-  if (enabled) return <Link to={to} className={className} {...props}>{children}</Link>;
+  if (enabled) return <ConsoleNavLink to={to} className={className} {...props}>{children}</ConsoleNavLink>;
 
   return (
     <span

@@ -5,11 +5,12 @@
  * Licensed under the Apache License, Version 2.0 (the "License");
  */
 import React, { Suspense, useState } from 'react';
-import { Navigate, Route, Routes, useLocation } from 'react-router-dom';
-import { useAuth } from './lib/auth.jsx';
+import { Navigate, Route, Routes, useLocation, useMatch } from 'react-router-dom';
+import { AuthProvider, useAuth } from './lib/auth.jsx';
 import { PlatformAuthProvider } from './lib/platform-auth.jsx';
 import Sidebar from './components/Sidebar.jsx';
 import { ConsoleAccessProvider, ConsoleRouteAccess } from './components/ConsoleAccess.jsx';
+import { GuestNavigationContext, useGuestNavigation } from './components/ConsoleNavigation.jsx';
 import ServicesSidebar from './components/ServicesSidebar.jsx';
 import Topbar from './components/Topbar.jsx';
 import AdminLayout from './components/AdminLayout.jsx';
@@ -113,12 +114,32 @@ function PublicLayout({ children }) {
 }
 
 // In-console pages (after sign-in): primary navigation via dual sidebars (Core on left, Services on right).
-function ConsoleLayout({ children }) {
+function ConsoleLayout({ children, guest = false }) {
+  if (guest) {
+    return (
+      <GuestNavigationContext.Provider value={true}>
+        <ConsoleShell>{children}</ConsoleShell>
+      </GuestNavigationContext.Provider>
+    );
+  }
+
+  return (
+    <ScopeProvider>
+      <ConsoleAccessProvider>
+        <ConsoleShell><ConsoleRouteAccess>{children}</ConsoleRouteAccess></ConsoleShell>
+      </ConsoleAccessProvider>
+    </ScopeProvider>
+  );
+}
+
+function ConsoleShell({ children }) {
+  const guest = useGuestNavigation();
+  const storageKey = guest ? 'synapseone.console.guest_services_open' : 'synapseone.console.services_open';
   const [servicesOpen, setServicesOpen] = useState(() => {
     try {
-      const saved = localStorage.getItem('synapseone.console.services_open');
+      const saved = localStorage.getItem(storageKey);
       if (saved !== null) return saved === 'true';
-      return typeof window !== 'undefined' ? window.innerWidth >= 1440 : true;
+      return guest || typeof window === 'undefined' || window.innerWidth >= 1440;
     } catch {
       return true;
     }
@@ -128,7 +149,7 @@ function ConsoleLayout({ children }) {
     setServicesOpen((prev) => {
       const next = !prev;
       try {
-        localStorage.setItem('synapseone.console.services_open', String(next));
+        localStorage.setItem(storageKey, String(next));
       } catch {
         /* ignore */
       }
@@ -138,24 +159,19 @@ function ConsoleLayout({ children }) {
 
   return (
     <div className="min-h-screen">
-      <ScopeProvider>
-        <ConsoleAccessProvider>
-          <Sidebar />
-          <ServicesSidebar open={servicesOpen} onToggle={toggleServices} />
-          <Topbar servicesOpen={servicesOpen} onToggleServices={toggleServices} />
-          <main
-            className={`transition-all duration-200 ${
-              servicesOpen ? 'console-layout-dual' : 'console-layout-single'
-            } px-4 lg:px-6 pt-20 pb-8 min-w-0 min-h-screen flex flex-col sdx-page-enter`}
-          >
-            {/* Column fills the window so the footer sits at the bottom even on short pages. */}
-            <div className="max-w-6xl mx-auto w-full flex-1 flex flex-col">
-              <div className="flex-1"><ConsoleRouteAccess>{children}</ConsoleRouteAccess></div>
-              <ConsoleFooter />
-            </div>
-          </main>
-        </ConsoleAccessProvider>
-      </ScopeProvider>
+      <Sidebar />
+      <ServicesSidebar open={servicesOpen} onToggle={toggleServices} />
+      <Topbar servicesOpen={servicesOpen} onToggleServices={toggleServices} />
+      <main
+        className={`transition-all duration-200 ${
+          servicesOpen ? 'console-layout-dual' : 'console-layout-single'
+        } px-4 lg:px-6 pt-20 pb-8 min-w-0 min-h-screen flex flex-col sdx-page-enter`}
+      >
+        <div className="max-w-6xl mx-auto w-full flex-1 flex flex-col">
+          <div className="flex-1">{children}</div>
+          <ConsoleFooter />
+        </div>
+      </main>
     </div>
   );
 }
@@ -176,12 +192,17 @@ function ResettingBoundary({ children }) {
 }
 
 export default function App() {
+  const guest = useMatch('/guest/:feature?');
   return (
     <ThemeProvider>
       <LanguageProvider>
-        <PlatformAuthProvider>
-          <AppRoutes />
-        </PlatformAuthProvider>
+        {guest ? <AppRoutes /> : (
+          <AuthProvider>
+            <PlatformAuthProvider>
+              <AppRoutes />
+            </PlatformAuthProvider>
+          </AuthProvider>
+        )}
       </LanguageProvider>
     </ThemeProvider>
   );
@@ -199,7 +220,7 @@ function AppRoutes() {
           <Route path="/about" element={<About />} />
           <Route path="/hackathon" element={<Navigate to="/" replace />} />
           <Route path="/login" element={<Login />} />
-          <Route path="/guest/:feature?" element={<GuestConsole />} />
+          <Route path="/guest/:feature?" element={<ConsoleLayout guest><GuestConsole /></ConsoleLayout>} />
           <Route path="/register" element={<Register />} />
           <Route path="/change-password" element={<Guard><ChangePassword /></Guard>} />
           <Route path="/oidc/callback" element={<OidcCallback />} />

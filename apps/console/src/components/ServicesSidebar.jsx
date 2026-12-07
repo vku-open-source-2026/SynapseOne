@@ -5,7 +5,7 @@
  * Licensed under the Apache License, Version 2.0 (the "License");
  */
 import React, { useState } from 'react';
-import { Link, useLocation } from 'react-router-dom';
+import { ConsoleNavLink, useConsolePathname, useGuestNavigation } from './ConsoleNavigation.jsx';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import {
   faCode,
@@ -21,7 +21,8 @@ import { ConsoleLink, useConsoleAccess } from './ConsoleAccess.jsx';
 export const PLATFORM_SERVICES = SERVICE_TRAY_CATALOG;
 
 export default function ServicesSidebar({ open = true, onToggle }) {
-  const { pathname } = useLocation();
+  const pathname = useConsolePathname();
+  const guest = useGuestNavigation();
   const [query, setQuery] = useState('');
   const { m } = useI18n();
   const copy = (svc) => m.services[svc.id] || svc;
@@ -45,7 +46,7 @@ export default function ServicesSidebar({ open = true, onToggle }) {
       <div className="w-full bg-white rounded-3xl p-4 shadow-md max-h-[85vh] flex flex-col">
         <div className="flex items-center justify-between pb-3 border-b border-slate-100">
           <div className="flex items-center gap-2">
-            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+            <span aria-hidden="true" className={`h-2 w-2 rounded-full ${guest ? 'bg-slate-400' : 'animate-pulse bg-emerald-500'}`} />
             <h2 className="font-semibold text-sm text-main-text">{m.console.servicesSection}</h2>
           </div>
           <div className="flex items-center gap-1.5">
@@ -109,9 +110,9 @@ export default function ServicesSidebar({ open = true, onToggle }) {
 
         <div className="mt-3 pt-3 border-t border-slate-100 text-[11px] text-normal-text flex items-center justify-between">
           <span>{m.console.servicesFooter}</span>
-          <Link to="/api-docs" className="text-main-blue hover:underline flex items-center gap-1">
+          <ConsoleNavLink to="/api-docs" className="text-main-blue hover:underline flex items-center gap-1">
             <FontAwesomeIcon icon={faCode} className="text-[10px]" /> API
-          </Link>
+          </ConsoleNavLink>
         </div>
       </div>
     </aside>
@@ -150,21 +151,21 @@ function ServiceCard({ service, localized, pathname, docsLabel }) {
         {icon}
         <div className="min-w-0 flex-1">
           <div className="flex items-center justify-between gap-2">
-            <Link to={service.consoleRoute} className={`truncate text-xs font-semibold ${active
+            <ConsoleNavLink to={service.consoleRoute} aria-current={active ? 'page' : undefined} className={`truncate text-xs font-semibold ${active
               ? 'text-main-blue' : 'text-main-text group-hover:text-main-blue'}`}>
               {label}
-            </Link>
+            </ConsoleNavLink>
             {active && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-main-blue" />}
           </div>
           <div className="flex items-center justify-between gap-2">
             <p className="truncate text-[10px] text-normal-text">{localized.category}</p>
-            <Link
+            <ConsoleNavLink
               to={`/docs?tab=${service.docsTab}`}
               className="shrink-0 text-[10px] font-medium text-main-blue hover:underline"
               title={`${docsLabel}: ${label}`}
             >
               {docsLabel}
-            </Link>
+            </ConsoleNavLink>
           </div>
         </div>
       </div>

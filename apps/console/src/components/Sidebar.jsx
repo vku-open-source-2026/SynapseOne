@@ -5,7 +5,7 @@
  * Licensed under the Apache License, Version 2.0 (the "License");
  */
 import React from 'react';
-import { Link, useLocation } from 'react-router-dom';
+import { ConsoleNavLink, useConsolePathname } from './ConsoleNavigation.jsx';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import {
   faHouse,
@@ -55,7 +55,7 @@ export function coreNavItems() {
 }
 
 export default function Sidebar() {
-  const { pathname } = useLocation();
+  const pathname = useConsolePathname();
   const { m } = useI18n();
   const items = coreNavItems();
   return (
@@ -63,12 +63,12 @@ export default function Sidebar() {
       aria-label="Core Navigation"
       className="fixed left-3 xl:left-5 top-0 h-screen w-64 xl:w-72 hidden lg:flex flex-col items-center z-30"
     >
-      <Link to="/" className="my-6 mt-8 ml-2 flex items-center gap-2">
+      <ConsoleNavLink to="/" className="my-6 mt-8 ml-2 flex items-center gap-2">
         <BrandSymbol className="h-8 w-8 shrink-0" />
         <p className="whitespace-nowrap text-xl xl:text-2xl font-semibold bg-gradient-to-b from-[#0A72C4] to-[#4FACFE] bg-clip-text text-transparent">
           {m.console.title}
         </p>
-      </Link>
+      </ConsoleNavLink>
       <nav className="w-full bg-white rounded-3xl py-4 px-3 flex flex-col text-normal-text shadow-md max-h-[82vh] overflow-y-auto s1-thin-scroll">
         <div className="px-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
           {m.console.core}
@@ -79,6 +79,7 @@ export default function Sidebar() {
             <ConsoleLink
               key={it.to}
               to={it.to}
+              aria-current={active ? 'page' : undefined}
               lockedClassName="my-0.5 px-4 py-2 text-sm"
               className={`flex items-center px-4 py-2 my-0.5 rounded-2xl text-sm transition-colors ${
                 active ? 'text-main-blue bg-main-blue/10 font-medium' : 'hover:bg-background'
@@ -98,16 +99,17 @@ export default function Sidebar() {
         {DOC_ITEMS.map((it) => {
           const active = it.match(pathname);
           return (
-            <Link
+            <ConsoleNavLink
               key={it.to}
               to={it.to}
+              aria-current={active ? 'page' : undefined}
               className={`flex items-center px-4 py-2 my-0.5 rounded-2xl text-sm transition-colors ${
                 active ? 'text-main-blue bg-main-blue/10 font-medium' : 'hover:bg-background'
               }`}
             >
               <FontAwesomeIcon icon={it.icon} className="mr-3 w-4" />
               {m.console.nav[it.key]}
-            </Link>
+            </ConsoleNavLink>
           );
         })}
       </nav>
