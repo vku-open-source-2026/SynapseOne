@@ -115,6 +115,33 @@ describe('iam principal authorization', () => {
     assert.equal(other.json.user.is_org_admin, false);
   });
 
+  it('returns the current session’s console access and honors service-scoped keys', async () => {
+    const unauthenticated = await call('GET', '/v1/auth/console-access');
+    assert.equal(unauthenticated.status, 401);
+
+    const admin = await call('GET', `/v1/auth/console-access?accountId=${accId}`, undefined, adminToken);
+    assert.equal(admin.status, 200);
+    assert.equal(admin.json.access['/roles'], true);
+    assert.equal(admin.json.access['/workflows'], true);
+
+    const member = await call('GET', '/v1/auth/console-access', undefined, memberToken);
+    assert.equal(member.status, 200);
+    assert.equal(member.json.access['/base'], true);
+    assert.equal(member.json.access['/orgs'], false);
+    assert.equal(member.json.access['/workflows'], false);
+
+    const issued = await call('POST', `/v1/accounts/${accId}/keys`, {
+      name: 'console-access-check', scopes: ['storage:read'],
+    }, adminToken);
+    assert.equal(issued.status, 201);
+    const key = await call('GET', '/v1/auth/console-access', undefined, undefined, {
+      'x-api-key': issued.json.apiKey,
+    });
+    assert.equal(key.status, 200);
+    assert.equal(key.json.access['/ocs'], true);
+    assert.equal(key.json.access['/base'], false);
+  });
+
   it('/internal/authorize requires the internal secret', async () => {
     const r = await fetch(base + '/internal/authorize', {
       method: 'POST',

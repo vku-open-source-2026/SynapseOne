@@ -48,6 +48,7 @@ export default function Landing() {
                   {t.openConsole}
                 </Link>
               )}
+              <Link to="/guest" className={SECONDARY_BTN}>{m.console.tryGuest}</Link>
               <Link to="/api-docs" className={SECONDARY_BTN}>
                 {t.exploreApi}
               </Link>

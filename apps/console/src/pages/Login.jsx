@@ -249,6 +249,9 @@ export default function Login() {
         {ssoAvailable === false && (
           <p className="text-xs text-amber-600 mt-2">{t.ssoUnavailableHint}</p>
         )}
+        <Link to="/guest" className="mt-4 block rounded-2xl border border-slate-200 px-4 py-2 text-center text-sm font-medium text-main-blue hover:bg-background">
+          {m.console.tryGuest}
+        </Link>
         <p className="text-xs text-normal-text mt-4 text-center">
           {t.note}
           <br />

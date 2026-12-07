@@ -15,6 +15,7 @@ import {
 import { useI18n } from '../lib/i18n-context.js';
 import { SERVICE_TRAY_CATALOG, matchesService } from '../lib/service-catalog.js';
 import { SERVICE_ICONS } from '../lib/service-icons.js';
+import { ConsoleLink, useConsoleAccess } from './ConsoleAccess.jsx';
 
 // Kept as a named export for Topbar and existing imports.
 export const PLATFORM_SERVICES = SERVICE_TRAY_CATALOG;
@@ -49,7 +50,7 @@ export default function ServicesSidebar({ open = true, onToggle }) {
           </div>
           <div className="flex items-center gap-1.5">
             <span className="text-[11px] font-medium text-main-blue bg-main-blue/10 px-2 py-0.5 rounded-full">
-              {filtered.length} {m.console.active}
+              {filtered.length}
             </span>
             {onToggle && (
               <button
@@ -100,56 +101,9 @@ export default function ServicesSidebar({ open = true, onToggle }) {
               </button>
             </div>
           ) : (
-            filtered.map((svc) => {
-              const active = matchesService(svc, pathname);
-              const localized = copy(svc);
-              const label = localized.label || svc.label;
-              return (
-                <div
-                  key={svc.id}
-                  className={`group block p-2.5 rounded-2xl border transition-all ${
-                    active
-                      ? 'border-main-blue bg-main-blue/10 shadow-sm'
-                      : 'border-slate-100 hover:border-slate-200 hover:bg-slate-50'
-                  }`}
-                >
-                  <div className="flex items-center gap-3">
-                    <div
-                      style={{
-                        background: svc.bgGradient,
-                        boxShadow: `0 3px 8px ${svc.shadowColor}`,
-                      }}
-                      className="w-8 h-8 rounded-xl flex items-center justify-center text-white shrink-0 group-hover:scale-105 transition-transform"
-                    >
-                      <FontAwesomeIcon icon={SERVICE_ICONS[svc.id]} className="w-3.5 h-3.5" />
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center justify-between gap-2">
-                        <Link
-                          to={svc.consoleRoute}
-                          className={`text-xs font-semibold truncate ${
-                            active ? 'text-main-blue' : 'text-main-text group-hover:text-main-blue'
-                          }`}
-                        >
-                          {label}
-                        </Link>
-                        {active && <span className="w-1.5 h-1.5 rounded-full bg-main-blue shrink-0" />}
-                      </div>
-                      <div className="flex items-center justify-between gap-2">
-                        <p className="text-[10px] text-normal-text truncate">{localized.category}</p>
-                        <Link
-                          to={`/docs?tab=${svc.docsTab}`}
-                          className="shrink-0 text-[10px] font-medium text-main-blue hover:underline"
-                          title={`${m.nav.docs}: ${label}`}
-                        >
-                          {m.nav.docs}
-                        </Link>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              );
-            })
+            filtered.map((svc) => (
+              <ServiceCard key={svc.id} service={svc} localized={copy(svc)} pathname={pathname} docsLabel={m.nav.docs} />
+            ))
           )}
         </nav>
 
@@ -161,5 +115,59 @@ export default function ServicesSidebar({ open = true, onToggle }) {
         </div>
       </div>
     </aside>
+  );
+}
+
+function ServiceCard({ service, localized, pathname, docsLabel }) {
+  const enabled = useConsoleAccess(service.consoleRoute);
+  const active = enabled && matchesService(service, pathname);
+  const label = localized.label || service.label;
+  const icon = (
+    <span
+      style={{ background: service.bgGradient, boxShadow: `0 3px 8px ${service.shadowColor}` }}
+      className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl text-white"
+    >
+      <FontAwesomeIcon icon={SERVICE_ICONS[service.id]} className="h-3.5 w-3.5" />
+    </span>
+  );
+  if (!enabled) {
+    return (
+      <ConsoleLink to={service.consoleRoute} lockedClassName="border border-slate-100 p-2.5">
+        {icon}
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-xs font-semibold">{label}</span>
+          <span className="block truncate text-[10px]">{localized.category}</span>
+        </span>
+      </ConsoleLink>
+    );
+  }
+
+  return (
+    <div className={`group rounded-2xl border p-2.5 transition-all ${active
+      ? 'border-main-blue bg-main-blue/10 shadow-sm'
+      : 'border-slate-100 hover:border-slate-200 hover:bg-slate-50'}`}>
+      <div className="flex items-center gap-3">
+        {icon}
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center justify-between gap-2">
+            <Link to={service.consoleRoute} className={`truncate text-xs font-semibold ${active
+              ? 'text-main-blue' : 'text-main-text group-hover:text-main-blue'}`}>
+              {label}
+            </Link>
+            {active && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-main-blue" />}
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <p className="truncate text-[10px] text-normal-text">{localized.category}</p>
+            <Link
+              to={`/docs?tab=${service.docsTab}`}
+              className="shrink-0 text-[10px] font-medium text-main-blue hover:underline"
+              title={`${docsLabel}: ${label}`}
+            >
+              {docsLabel}
+            </Link>
+          </div>
+        </div>
+      </div>
+    </div>
   );
 }

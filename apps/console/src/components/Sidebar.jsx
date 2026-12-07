@@ -25,6 +25,7 @@ import {
   faGauge,
 } from '@fortawesome/free-solid-svg-icons';
 import { useI18n } from '../lib/i18n-context.js';
+import { ConsoleLink } from './ConsoleAccess.jsx';
 import { mfaEnabled } from '../lib/site.js';
 import BrandSymbol from './BrandSymbol.jsx';
 
@@ -75,16 +76,17 @@ export default function Sidebar() {
         {items.map((it) => {
           const active = it.match(pathname);
           return (
-            <Link
+            <ConsoleLink
               key={it.to}
               to={it.to}
+              lockedClassName="my-0.5 px-4 py-2 text-sm"
               className={`flex items-center px-4 py-2 my-0.5 rounded-2xl text-sm transition-colors ${
                 active ? 'text-main-blue bg-main-blue/10 font-medium' : 'hover:bg-background'
               }`}
             >
               <FontAwesomeIcon icon={it.icon} className="mr-3 w-4" />
               {m.console.nav[it.key]}
-            </Link>
+            </ConsoleLink>
           );
         })}
 

@@ -220,6 +220,15 @@ export const vi = {
   },
 
   console: {
+    tryGuest: 'Thử chế độ khách',
+    guestMode: 'Chế độ khách',
+    guestDescription: 'Xem trước giao diện với dữ liệu mẫu ở chế độ chỉ đọc.',
+    accessDenied: 'Bạn chưa có quyền sử dụng dịch vụ này. Vui lòng liên hệ quản trị viên tổ chức.',
+    serviceLocked: 'Dịch vụ bị khóa',
+    guestExample: 'Ví dụ',
+    guestStatus: 'Trạng thái',
+    guestSample: 'Dữ liệu mẫu',
+    guestSignIn: 'Đăng nhập để sử dụng dịch vụ',
     title: 'SynapseOne Console',
     core: 'Nền tảng lõi',
     docsSection: 'Tài liệu',

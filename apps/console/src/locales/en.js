@@ -220,6 +220,15 @@ export const en = {
   },
 
   console: {
+    tryGuest: 'Try guest mode',
+    guestMode: 'Guest mode',
+    guestDescription: 'Read-only preview with sample data.',
+    accessDenied: 'You do not have access to this service. Please contact your organization admin.',
+    serviceLocked: 'Service locked',
+    guestExample: 'Example',
+    guestStatus: 'Status',
+    guestSample: 'Sample data',
+    guestSignIn: 'Sign in to use this service',
     title: 'SynapseOne Console',
     core: 'Core Platform',
     docsSection: 'Docs & References',

@@ -28,6 +28,7 @@ import SiteToggles from './SiteToggles.jsx';
 import StableLabel from './StableLabel.jsx';
 import { coreNavItems } from './Sidebar.jsx';
 import { useI18n } from '../lib/i18n-context.js';
+import { ConsoleLink } from './ConsoleAccess.jsx';
 
 const PICK = 'px-2 py-1.5 rounded-2xl border border-slate-200 text-xs bg-white outline-none w-32 truncate';
 
@@ -65,27 +66,29 @@ function ScopePicks({ scope, onDone }) {
 export function MobileCoreLinks({ onNavigate }) {
   const { m } = useI18n();
   return coreNavItems().map((item) => (
-    <Link
+    <ConsoleLink
       key={item.to}
       to={item.to}
+      lockedClassName="py-1.5 text-sm"
       onClick={onNavigate}
       className="block py-1.5 text-main-text text-sm hover:text-main-blue"
     >
       {m.console.nav[item.key]}
-    </Link>
+    </ConsoleLink>
   ));
 }
 
 export function MobileServiceLinks({ onNavigate }) {
   const { m } = useI18n();
   return PLATFORM_SERVICES.map((service) => (
-    <Link
+    <ConsoleLink
       key={service.id}
       to={service.consoleRoute}
+      lockedClassName="py-1.5 text-sm"
       onClick={onNavigate}
       className="flex items-center gap-2.5 py-1.5 text-main-text text-sm hover:text-main-blue group"
     >
-      <div
+      <span
         style={{
           background: service.bgGradient,
           boxShadow: `0 2px 6px ${service.shadowColor}`,
@@ -93,9 +96,9 @@ export function MobileServiceLinks({ onNavigate }) {
         className="w-6 h-6 rounded-lg flex items-center justify-center text-white text-xs shrink-0 group-hover:scale-105 transition-transform"
       >
         <FontAwesomeIcon icon={SERVICE_ICONS[service.id]} className="w-3 h-3" />
-      </div>
+      </span>
       <span className="font-medium text-xs">{m.services[service.id]?.label || service.label}</span>
-    </Link>
+    </ConsoleLink>
   ));
 }
 

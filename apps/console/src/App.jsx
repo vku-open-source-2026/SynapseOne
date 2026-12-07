@@ -9,6 +9,7 @@ import { Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { useAuth } from './lib/auth.jsx';
 import { PlatformAuthProvider } from './lib/platform-auth.jsx';
 import Sidebar from './components/Sidebar.jsx';
+import { ConsoleAccessProvider, ConsoleRouteAccess } from './components/ConsoleAccess.jsx';
 import ServicesSidebar from './components/ServicesSidebar.jsx';
 import Topbar from './components/Topbar.jsx';
 import AdminLayout from './components/AdminLayout.jsx';
@@ -33,6 +34,7 @@ import About from './pages/About.jsx';
 // asset (Quotas-*.js), tab dang mo giu index.html cu se fetch chunk cu 404
 // ("Failed to fetch dynamically imported module"). Retry + reload 1 lan
 // se tu lay index.html moi thay vi ket o ErrorBoundary.
+const GuestConsole = lazyWithRetry(() => import('./pages/GuestConsole.jsx'));
 const Dashboard = lazyWithRetry(() => import('./pages/Dashboard.jsx'));
 const Orgs = lazyWithRetry(() => import('./pages/Orgs.jsx'));
 const Accounts = lazyWithRetry(() => import('./pages/Accounts.jsx'));
@@ -137,20 +139,22 @@ function ConsoleLayout({ children }) {
   return (
     <div className="min-h-screen">
       <ScopeProvider>
-        <Sidebar />
-        <ServicesSidebar open={servicesOpen} onToggle={toggleServices} />
-        <Topbar servicesOpen={servicesOpen} onToggleServices={toggleServices} />
-        <main
-          className={`transition-all duration-200 ${
-            servicesOpen ? 'console-layout-dual' : 'console-layout-single'
-          } px-4 lg:px-6 pt-20 pb-8 min-w-0 min-h-screen flex flex-col sdx-page-enter`}
-        >
-          {/* Column fills the window so the footer sits at the bottom even on short pages. */}
-          <div className="max-w-6xl mx-auto w-full flex-1 flex flex-col">
-            <div className="flex-1">{children}</div>
-            <ConsoleFooter />
-          </div>
-        </main>
+        <ConsoleAccessProvider>
+          <Sidebar />
+          <ServicesSidebar open={servicesOpen} onToggle={toggleServices} />
+          <Topbar servicesOpen={servicesOpen} onToggleServices={toggleServices} />
+          <main
+            className={`transition-all duration-200 ${
+              servicesOpen ? 'console-layout-dual' : 'console-layout-single'
+            } px-4 lg:px-6 pt-20 pb-8 min-w-0 min-h-screen flex flex-col sdx-page-enter`}
+          >
+            {/* Column fills the window so the footer sits at the bottom even on short pages. */}
+            <div className="max-w-6xl mx-auto w-full flex-1 flex flex-col">
+              <div className="flex-1"><ConsoleRouteAccess>{children}</ConsoleRouteAccess></div>
+              <ConsoleFooter />
+            </div>
+          </main>
+        </ConsoleAccessProvider>
       </ScopeProvider>
     </div>
   );
@@ -195,6 +199,7 @@ function AppRoutes() {
           <Route path="/about" element={<About />} />
           <Route path="/hackathon" element={<Navigate to="/" replace />} />
           <Route path="/login" element={<Login />} />
+          <Route path="/guest/:feature?" element={<GuestConsole />} />
           <Route path="/register" element={<Register />} />
           <Route path="/change-password" element={<Guard><ChangePassword /></Guard>} />
           <Route path="/oidc/callback" element={<OidcCallback />} />
