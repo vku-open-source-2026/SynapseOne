@@ -68,6 +68,7 @@ import {
   requestTimestamp, tsaConfigured, tsaRequired, verifyTimestamp,
   TimestampError, type TimestampInfo,
 } from './timestamp';
+import { consoleAccess } from './console-access';
 import { decideForPrincipal, managedPolicyList, MANAGED_POLICIES, type PrincipalInput } from './authz';
 import { secretsEqual, hashCandidates, withTransaction } from './db';
 import {
@@ -1509,11 +1510,13 @@ async function auditMutation(req: express.Request, action: string, resource: str
     Math.max(1, Number(process.env.IAM_AUTH_RATE_LIMIT_PER_MIN) || 60),
     60_000,
   );
+  const consoleAccessLimiter = rateLimit(120, 60_000);
   // `/v1/auth/verify` is a machine-to-machine token check that Tier-2 calls on
   // every write. Keep the brute-force ceiling for credential endpoints while
   // letting verification use the internal-service traffic path.
   app.use('/v1/auth/', ((req: express.Request, res: express.Response, next: express.NextFunction) => {
     if (req.path === '/verify') return next();
+    if (req.path === '/console-access') return consoleAccessLimiter(req, res, next);
     return authLimiter(req, res, next);
   }) as any);
   // SCIM is machine-to-machine but still needs a brute-force / abuse ceiling.
@@ -2751,6 +2754,53 @@ async function auditMutation(req: express.Request, action: string, resource: str
     }
   });
 
+
+  // Read only the current credential's effective access to console entry points.
+  app.get('/v1/auth/console-access', async (req, res, next) => {
+    noStore(res);
+    try {
+      const bearer = firstHeader(req.headers.authorization as any);
+      const selected = req.query.accountId;
+      if (selected !== undefined && (typeof selected !== 'string' || !isUuid(selected))) {
+        return res.status(400).json({ error: 'invalid_account' });
+      }
+      if (bearer.startsWith('Bearer ')) {
+        let claims: ReturnType<typeof verifyAccess>;
+        try { claims = verifyAccess(bearer.slice(7)); }
+        catch { return res.status(401).json({ error: 'invalid_token' }); }
+        if (!isUserSessionClaims(claims)) return res.status(403).json({ error: 'user_session_required' });
+        const status = await claimsUserStatus(claims);
+        if (status === 'org_suspended') return orgSuspendedResponse(res);
+        if (status === 'password_change_required') return passwordChangeRequiredResponse(res);
+        if (status !== 'ok') return res.status(401).json({ error: 'invalid_session' });
+        const user = await getUserById(claims.sub);
+        if (!user) return res.status(401).json({ error: 'invalid_session' });
+        const candidateId = selected || claims.account;
+        const account = candidateId ? await getAccountById(candidateId) : null;
+        const accountId = account?.org_id === user.org_id ? account?.id : undefined;
+        return res.json({ access: await consoleAccess({
+          user, orgId: claims.org, account: claims.account, selectedAccount: accountId,
+          selectedOrg: user.org_id, scopes: claims.scopes?.length ? claims.scopes : ['*'],
+        }) });
+      }
+
+      const rawKey = firstHeader(req.headers['x-api-key'] as any);
+      const key = rawKey ? await verifyApiKey(rawKey) : null;
+      if (!key) return res.status(401).json({ error: 'unauthorized' });
+      const account = await getAccountById(key.account_id);
+      if (!account || account.status === 'retired') return res.status(401).json({ error: 'invalid_api_key' });
+      const org = await getOrgById(account.org_id);
+      if (org?.status === 'suspended') return orgSuspendedResponse(res);
+      const user = key.user_id ? await getUserById(key.user_id) : null;
+      if (key.user_id && (!user || user.active === false)) return res.status(401).json({ error: 'invalid_api_key' });
+      return res.json({ access: await consoleAccess({
+        user, orgId: account.org_id, account: account.id, selectedAccount: account.id,
+        selectedOrg: account.org_id, scopes: key.scopes,
+      }) });
+    } catch (err) {
+      return next(err);
+    }
+  });
 
   /** Authorized contexts for the signed-in email. Read-only metadata; no
    *  tokens are minted here. Platform context still requires its own MFA

@@ -17,7 +17,7 @@
  * accounts that hold no roles) are bounded by their scopes alone, which keeps
  * existing integrations working once enforcement is switched on.
  */
-import type { PolicyDoc } from './db';
+import type { PolicyDoc, User } from './db';
 import { getUserById, policiesForServiceAccount, policiesForUser, getServiceAccount, rolesForServiceAccount, getPlatformAdmin } from './db';
 import { evaluatePolicies, matchPattern, type ConditionContext } from './policy';
 import { findApiKeyById } from './tokens';
@@ -130,23 +130,25 @@ async function decideForUser(userId: string, action: string, resource: string, c
   const user = await getUserById(userId);
   if (!user) return { allowed: false, reason: 'unknown-principal', principal: userId };
   const docs = await policiesForUser(userId);
-  const verdict = evaluatePolicies(docs, { action, resource }, { ...ctx, user: user.id, org: user.org_id, email: user.email });
-  const who = { principal: userId, org: user.org_id };
-  if (verdict.matchedBy === 'Deny') return { allowed: false, reason: 'explicit-deny', ...who };
-  // Platform-plane actions are never granted by tenant org-admin status or
-  // tenant policies. They require an active row in platform_admins.
-  if (String(action).toLowerCase().startsWith('platform:')) {
+  const result = decideFromUserPolicies(user, docs, action, resource, ctx);
+  if (result.reason !== 'explicit-deny' && action.toLowerCase().startsWith('platform:')) {
     const pa = await getPlatformAdmin(userId);
-    if (pa && !pa.revoked_at) return { allowed: true, reason: 'platform-admin', ...who };
-    return { allowed: false, reason: 'implicit-deny', ...who };
+    if (pa && !pa.revoked_at) return { ...result, allowed: true, reason: 'platform-admin' };
   }
+  return result;
+}
+
+export function decideFromUserPolicies(
+  user: User, docs: PolicyDoc[], action: string, resource: string, ctx: ConditionContext = {},
+): Decision {
+  const verdict = evaluatePolicies(docs, { action, resource }, { ...ctx, user: user.id, org: user.org_id, email: user.email });
+  const who = { principal: user.id, org: user.org_id };
+  if (verdict.matchedBy === 'Deny') return { allowed: false, reason: 'explicit-deny', ...who };
+  // Platform actions require a separate lookup in platform_admins.
+  if (action.toLowerCase().startsWith('platform:')) return { allowed: false, reason: 'implicit-deny', ...who };
   if (user.is_org_admin) return { allowed: true, reason: 'org-admin', ...who };
-  // Tier-1 stamps ordinary member tokens with wildcard *data-plane* authority
-  // (tenant isolation is enforced by each service). A member with no explicit
-  // role/policy must still be able to use Base/LDS/Queue/Storage/... in its own
-  // tenant; otherwise AUTHZ_MODE=enforce would lock every non-admin out of the
-  // product. Control-plane families still require an explicit policy.
-  const family = String(action).split(':')[0]?.toLowerCase() || '';
+  // Existing member data-plane access applies in the absence of attached policies.
+  const family = action.split(':')[0]?.toLowerCase();
   const memberDataPlane = !docs.length && [
     'base', 'faststore', 'queue', 'stream', 'storage', 'lds', 'warehouse',
     'notifications', 'ai', 'inference', 'ocs', 'dns', 'tunnel',

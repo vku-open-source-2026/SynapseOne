@@ -206,6 +206,7 @@ export const api = {
   logoutServer: (refreshToken) =>
     post('/v1/auth/logout', { refreshToken }).catch(() => ({ ok: false })),
   me: (a) => get('/v1/auth/me', a),
+  consoleAccess: (accountId, a) => get(`/v1/auth/console-access${qs({ accountId })}`, a),
   changePassword: (currentPassword, newPassword, a) => post('/v1/auth/password/change', { currentPassword, newPassword }, a),
   authContexts: (a) => get('/v1/auth/contexts', a),
   switchContext: (orgId, password, a) => post('/v1/auth/contexts/switch', { orgId, password }, a),

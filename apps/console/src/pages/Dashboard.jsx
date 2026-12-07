@@ -5,7 +5,7 @@
  * Licensed under the Apache License, Version 2.0 (the "License");
  */
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { ConsoleLink as Link } from '../components/ConsoleAccess.jsx';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import {
   faBoxes,
