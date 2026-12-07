@@ -294,9 +294,7 @@ class LdsService:
             headers=self._ngsi_headers(tenant, accept=accept),
         )
 
-    def ngsi_create_entity(
-        self, entity: dict, *, tenant: str | None = None
-    ) -> Any:
+    def ngsi_create_entity(self, entity: dict, *, tenant: str | None = None) -> Any:
         """Create one NGSI-LD entity via POST /ngsi-ld/v1/entities."""
         return self._http.request(
             "POST",
@@ -335,9 +333,7 @@ class LdsService:
             headers=self._ngsi_headers(tenant, content_type="application/ld+json"),
         )
 
-    def ngsi_delete_entity(
-        self, entity_id: str, *, tenant: str | None = None
-    ) -> Any:
+    def ngsi_delete_entity(self, entity_id: str, *, tenant: str | None = None) -> Any:
         """Delete one entity via DELETE /ngsi-ld/v1/entities/{id}."""
         return self._http.request(
             "DELETE",
@@ -383,9 +379,7 @@ class LdsService:
         accept: str = "application/ld+json",
     ) -> list:
         """Batch query entities via POST /ngsi-ld/v1/entityOperations/query."""
-        qs = self._ngsi_qs(
-            {"limit": limit, "offset": offset, "visibility": visibility}
-        )
+        qs = self._ngsi_qs({"limit": limit, "offset": offset, "visibility": visibility})
         return self._http.request(
             "POST",
             f"/ngsi-ld/v1/entityOperations/query{qs}",
