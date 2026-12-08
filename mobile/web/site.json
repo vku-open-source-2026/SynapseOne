@@ -1,0 +1,8 @@
+{
+  "slug": "synapseone",
+  "origin": "https://synapseone.space",
+  "applicationId": "space.synapseone.mobile",
+  "previewRoute": "health",
+  "previewHeading": "Trạng thái dịch vụ",
+  "apiCheck": "https://api.synapseone.space/ready"
+}
