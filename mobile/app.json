@@ -1,0 +1,23 @@
+{
+  "expo": {
+    "name": "SynapseOne",
+    "slug": "synapseone",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "scheme": "synapseone",
+    "userInterfaceStyle": "light",
+    "icon": "./assets/icon.png",
+    "android": {
+      "package": "space.synapseone.mobile",
+      "versionCode": 1
+    },
+    "web": {
+      "bundler": "metro",
+      "output": "single",
+      "favicon": "./assets/icon.png"
+    },
+    "experiments": {
+      "baseUrl": "/mobile-preview"
+    }
+  }
+}
