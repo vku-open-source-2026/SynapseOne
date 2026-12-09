@@ -152,6 +152,19 @@ erDiagram
     }
 ```
 
+### Data Standards and Schema Constraints
+
+| Standard | What it defines | Role in this repository |
+| --- | --- | --- |
+| [CAP](https://docs.oasis-open.org/emergency/cap/v1.2/CAP-v1.2-os.html) | OASIS Common Alerting Protocol, a message format for exchanging emergency alerts. | Reference only. |
+| [NGSI-LD](https://www.etsi.org/deliver/etsi_gs/CIM/001_099/009/01.09.01_60/gs_CIM009v010901p.pdf) | ETSI context information model and API for entities, properties, and relationships. | SynapseLDS provides entity reads and writes at `/ngsi-ld/v1/entities` and exports datasource projections via `/v1/lds`. [LDS routes](apps/lds-service/src/main.rs#L3543) |
+| [SOSA](https://www.w3.org/TR/vocab-ssn/) | W3C Sensor, Observation, Sample, and Actuator vocabulary. | Reference only. SynapseLDS accepts datasource-supplied JSON-LD contexts. [Context handling](apps/lds-service/src/projector.rs#L545) |
+| [GeoJSON](https://www.rfc-editor.org/rfc/rfc7946.html) | RFC 7946 format for geographic geometries and features. Positions put longitude before latitude. | SynapseBase converts incoming GeoJSON geometry to PostGIS for storage and returns GeoJSON in GIS query results. [GIS storage](apps/base-service/src/gis.rs#L157) · [Spatial query](apps/base-service/src/gis.rs#L509) |
+
+A **standard** defines shared interoperability rules. A **schema** defines a record’s fields, types, and required values. A **constraint** is a rule enforced by the system.
+
+SynapseLDS adds a SQL foreign key in PostgreSQL that requires every `lds_records.datasource_id` to reference an existing `lds_datasources.id`. [SQL migration](apps/lds-service/drizzle/0000_absent_nemesis.sql#L48)
+
 ## Quickstart
 
 ### 1. Try the Live Demo (Zero Install)
