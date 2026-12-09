@@ -64,6 +64,34 @@ export default function Landing() {
           </div>
         </section>
 
+        <section className="mt-20">
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
+            <div>
+              <p className="font-mono text-xs uppercase tracking-wider text-s1-accent">{t.launchVideoBadge}</p>
+              <h2 className="mt-1 text-2xl font-semibold tracking-tight">{t.launchVideoTitle}</h2>
+              <p className="mt-2 max-w-2xl text-sm text-s1-muted">{t.launchVideoLead}</p>
+            </div>
+          </div>
+          <div className="mt-5 overflow-hidden rounded-2xl border border-s1-border bg-s1-surface shadow-sm">
+            <video
+              controls
+              playsInline
+              preload="metadata"
+              poster="/videos/synapseone-launch-poster.jpg"
+              className="aspect-video w-full bg-slate-950 object-cover"
+            >
+              <source src="/videos/synapseone-launch.mp4" type="video/mp4" />
+              <track
+                kind="captions"
+                src="/videos/synapseone-launch-en.vtt"
+                srcLang="en"
+                label="English"
+                default
+              />
+            </video>
+          </div>
+        </section>
+
         <section className="mt-24">
           <h2 className="text-2xl font-semibold tracking-tight">{t.featuresHeading}</h2>
           <FeatureGrid items={t.features} icons={FEATURE_ICONS} />

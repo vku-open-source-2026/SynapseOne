@@ -39,6 +39,7 @@
 
 Live developer workbench recording against `https://api.synapseone.space` (`acme` tenant) with English captions: inspect 13/13 Tier-1 service readiness (`synapseone health --ready`) and IAM context (`whoami`, `orgs`) → write & read Valkey Faststore TTL state (`sensor:dn-pump-01`) and list active workflows via CLI → author `danang_ingest_worker.py` using `synapseone-sdk` (`SynapseBase`, `Faststore`, `SynapseQueue`, and `SynapseFlow` templates) → execute the live Python worker and verify immutable `synapseone audit --limit 5` entries. All temporary demo collections, queues, and KV keys were cleaned up and verified (`404`) afterwards.
 Full-quality video: [synapseone.mp4](docs/demos/synapseone.mp4) (poster: [synapseone-poster.png](docs/demos/synapseone-poster.png)). Recorded 2026-12-02 against the live production gateway.
+Product launch film (hosted on [`synapseone.space`](https://synapseone.space)): [synapseone-launch.mp4](docs/demos/synapseone-launch.mp4) (poster: [synapseone-launch-poster.jpg](docs/demos/synapseone-launch-poster.jpg)).
 
 ## Key Capabilities
 
