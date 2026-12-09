@@ -56,6 +56,102 @@ Full-quality video: [synapseone.mp4](docs/demos/synapseone.mp4) (poster: [synaps
   <img src="docs/screenshots/architecture-light.png" width="100%" alt="SynapseOne Tier-1 PaaS Architecture">
 </p>
 
+```mermaid
+erDiagram
+    organizations ||--o{ accounts : "org_id"
+    organizations ||--o{ users : "org_id"
+    accounts ||--o{ roles : "account_id"
+    accounts ||--o{ policies : "account_id"
+    users ||--o{ user_roles : "user_id"
+    roles ||--o{ user_roles : "role_id"
+    roles ||--o{ role_policies : "role_id"
+    policies ||--o{ role_policies : "policy_id"
+    synapseone_base_databases ||--o{ synapseone_base_collections : "database_id"
+    synapseone_base_collections ||--o{ synapseone_base_documents : "collection_id"
+    synapseone_workflows |o..o{ synapseone_executions : "workflow_id lookup"
+    WarehouseDataset |o..o{ WarehouseJob : "target_dataset_id lookup"
+    WarehouseDataset ||..o{ WarehouseIngestEvent : "dataset_id lookup"
+    WarehouseJob |o..o{ WarehouseIngestEvent : "job_id lookup"
+    WarehouseJob }o..o| iceberg_tables : "Lakehouse table API"
+    organizations {
+        uuid id PK
+        text slug UK
+    }
+    accounts {
+        uuid id PK
+        uuid org_id FK
+    }
+    users {
+        uuid id PK
+        uuid org_id FK
+        text email
+    }
+    roles {
+        uuid id PK
+        uuid account_id FK
+    }
+    policies {
+        uuid id PK
+        uuid account_id FK
+        jsonb document
+    }
+    user_roles {
+        uuid user_id PK, FK
+        uuid role_id PK, FK
+    }
+    role_policies {
+        uuid role_id PK, FK
+        uuid policy_id PK, FK
+    }
+    synapseone_base_databases {
+        text id PK
+        text name
+    }
+    synapseone_base_collections {
+        text id PK
+        text database_id FK
+        jsonb mapping
+    }
+    synapseone_base_documents {
+        text collection_id PK, FK
+        text id PK
+        jsonb data
+        integer version
+    }
+    synapseone_workflows {
+        text id PK
+        integer revision
+        jsonb nodes
+    }
+    synapseone_executions {
+        text id PK
+        text workflow_id
+        integer workflow_revision
+        text pause_task_id
+    }
+    WarehouseDataset["DuckDB · _datasets"] {
+        varchar id PK
+        varchar columns_json
+    }
+    WarehouseJob["DuckDB · _jobs"] {
+        varchar id PK
+        varchar target_dataset_id
+        varchar lakehouse_namespace
+        varchar lakehouse_table
+    }
+    WarehouseIngestEvent["DuckDB · _ingest_events"] {
+        varchar event_id PK
+        varchar dataset_id PK
+        varchar job_id
+    }
+    iceberg_tables["Lakehouse · iceberg_tables"] {
+        varchar catalog_name PK
+        varchar table_namespace PK
+        varchar table_name PK
+        varchar metadata_location "Iceberg JSON URI"
+    }
+```
+
 ## Quickstart
 
 ### 1. Try the Live Demo (Zero Install)
