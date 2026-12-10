@@ -63,7 +63,7 @@ function rotateOnce() {
   return refreshInflight;
 }
 
-async function req(path, { method = 'GET', body, token, apiKey, headers: extraHeaders, _retried } = {}) {
+async function req(path, { method = 'GET', body, token, apiKey, headers: extraHeaders, _retried, retryAuth = true } = {}) {
   const headers = { 'Content-Type': 'application/json', ...(extraHeaders || {}) };
   if (token) headers.Authorization = `Bearer ${token}`;
   if (apiKey) headers['X-API-Key'] = apiKey;
@@ -95,7 +95,7 @@ async function req(path, { method = 'GET', body, token, apiKey, headers: extraHe
     '/v1/auth/logout-all', '/v1/auth/oidc/callback',
     '/v1/auth/contexts/switch', '/v1/platform/session', '/v1/auth/mfa/verify',
   ]);
-  if (r.status === 401 && !_retried && token && !NO_RETRY.has(path.split(/[?#]/, 1)[0])) {
+  if (r.status === 401 && retryAuth && !_retried && token && !NO_RETRY.has(path.split(/[?#]/, 1)[0])) {
     const stored = authStore.get()?.token;
     if (stored && stored !== token) {
       return req(path, { method, body, token: stored, apiKey, headers: extraHeaders, _retried: true });

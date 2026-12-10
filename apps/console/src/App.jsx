@@ -46,6 +46,7 @@ const Keys = lazyWithRetry(() => import('./pages/Keys.jsx'));
 const Signing = lazyWithRetry(() => import('./pages/Signing.jsx'));
 const ServiceAccounts = lazyWithRetry(() => import('./pages/ServiceAccounts.jsx'));
 const Quotas = lazyWithRetry(() => import('./pages/Quotas.jsx'));
+const PlatformAsCode = lazyWithRetry(() => import('./pages/PlatformAsCode.jsx'));
 const Workflows = lazyWithRetry(() => import('./pages/Workflows.jsx'));
 const WorkflowRunners = lazyWithRetry(() => import('./pages/WorkflowRunners.jsx'));
 const SynapseBase = lazyWithRetry(() => import('./pages/SynapseBase.jsx'));
@@ -236,6 +237,7 @@ function AppRoutes() {
           <Route path="/signing" element={<Guard><ConsoleLayout><Signing /></ConsoleLayout></Guard>} />
           <Route path="/service-accounts" element={<Guard><ConsoleLayout><ServiceAccounts /></ConsoleLayout></Guard>} />
           <Route path="/quotas" element={<Guard><ConsoleLayout><Quotas /></ConsoleLayout></Guard>} />
+          <Route path="/platform-as-code" element={<Guard><ConsoleLayout><PlatformAsCode /></ConsoleLayout></Guard>} />
           <Route path="/workflows" element={<Guard><ConsoleLayout><Workflows /></ConsoleLayout></Guard>} />
           <Route path="/runner-engine" element={<Guard><ConsoleLayout><WorkflowRunners /></ConsoleLayout></Guard>} />
           <Route path="/workflow-runners" element={<Guard><ConsoleLayout><WorkflowRunners /></ConsoleLayout></Guard>} />

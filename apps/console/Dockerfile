@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 VKU.VIC
 FROM node:20-alpine AS build
-WORKDIR /app
+WORKDIR /workspace/apps/console
 COPY apps/console/package.json apps/console/package-lock.json ./
 RUN npm ci
 COPY apps/console ./
+COPY tools/cli/lib/platform-as-code.mjs /workspace/tools/cli/lib/
 RUN npm run build
 
 FROM nginx:alpine
@@ -14,7 +15,7 @@ LABEL org.opencontainers.image.title="SynapseOne Console" \
       org.opencontainers.image.revision="${SOURCE_COMMIT}" \
       org.opencontainers.image.licenses="Apache-2.0"
 COPY apps/console/nginx.conf /etc/nginx/conf.d/default.conf
-COPY --from=build /app/dist /usr/share/nginx/html
+COPY --from=build /workspace/apps/console/dist /usr/share/nginx/html
 COPY apps/console/docker-entrypoint.sh /docker-entrypoint.sh
 COPY LICENSE NOTICE THIRD-PARTY.md /usr/share/licenses/synapseone/
 COPY licenses /usr/share/licenses/synapseone/licenses

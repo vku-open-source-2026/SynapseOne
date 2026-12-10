@@ -73,7 +73,7 @@ function ScopePicks({ scope, onDone, disabled }) {
 
 export function MobileCoreLinks({ onNavigate }) {
   const { m } = useI18n();
-  return coreNavItems().map((item) => (
+  return coreNavItems(useGuestNavigation()).map((item) => (
     <ConsoleLink
       key={item.to}
       to={item.to}

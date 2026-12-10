@@ -243,6 +243,7 @@ export const en = {
     servicesSection: 'Platform Services',
     footer: 'Tier-1 PaaS · Apache-2.0',
     nav: {
+      platformAsCode: 'Platform as Code',
       dashboard: 'Dashboard',
       orgs: 'Organizations',
       accounts: 'Accounts',

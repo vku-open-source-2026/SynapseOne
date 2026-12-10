@@ -46,7 +46,7 @@ export default function GuestConsole() {
   const pathname = useConsolePathname();
   const [params] = useSearchParams();
   const consoleCopy = m.console;
-  const core = coreNavItems().map(({ to, key }) => ({ id: to.slice(1), to, label: consoleCopy.nav[key] }));
+  const core = coreNavItems(true).map(({ to, key }) => ({ id: to.slice(1), to, label: consoleCopy.nav[key] }));
   const services = SERVICE_CATALOG
     .filter(({ id }) => id !== 'gateway' && id !== 'iam')
     .map((service) => ({

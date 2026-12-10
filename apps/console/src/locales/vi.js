@@ -243,6 +243,7 @@ export const vi = {
     servicesSection: 'Dịch vụ nền tảng',
     footer: 'PaaS Tầng 1 · Apache-2.0',
     nav: {
+      platformAsCode: 'Platform as Code',
       dashboard: 'Tổng quan',
       orgs: 'Tổ chức',
       accounts: 'Tài khoản',

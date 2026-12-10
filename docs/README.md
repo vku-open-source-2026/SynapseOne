@@ -38,6 +38,7 @@
 | [services/](services/) | Per-service guides with JavaScript, Python, Go and Rust SDK examples | — |
 | [sdk-0.10.2.md](sdk-0.10.2.md) | SDK 0.10.2 packages, language-specific guides, Go module path and release tags | [vi/sdk-0.10.2.md](vi/sdk-0.10.2.md) |
 | [sdk-0.10.1.md](sdk-0.10.1.md) | SDK 0.10.1 packages, release tags and audit consistency | — |
+| [Platform as Code](../tools/cli/README.md#platform-as-code) | Export, preview, and restore resource configuration through the CLI and Console | — |
 | [cli.md](cli.md) | CLI — install, configuration, all commands | — |
 | [adr/](adr/) | Architecture decisions (Lakehouse, search, runtime parity, workflow security) | — |
 | [production-readiness.md](production-readiness.md) | Current verification matrix, release blockers and operator prerequisites | — |

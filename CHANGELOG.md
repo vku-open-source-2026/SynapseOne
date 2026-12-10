@@ -8,6 +8,9 @@ Format based on Keep a Changelog; versioning follows SemVer.
 ## [Unreleased]
 
 ### Added
+- **Platform as Code and CLI 0.14.0.** Export versioned Base collection, Queue,
+  and Stream topic configuration as JSON. Validate, preview, and apply the
+  manifest from the Console or with `synapseone pac` (`iac` alias).
 - **RFC 3161 trusted timestamps for signatures.** IAM can request and verify an
   RFC 3161 token over each detached signature, store it in the envelope and
   expose `timestampStatus`. Revoked keys now keep historical trust only when a

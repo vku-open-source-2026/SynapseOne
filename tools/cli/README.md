@@ -10,6 +10,7 @@ One install covers the platform and every deployed service:
 | Area | Commands |
 | --- | --- |
 | Gateway | `health` |
+| Platform as Code | `pac` (alias `iac`) |
 | IAM / auth | `login`, `mfa`, `refresh`, `logout-all`, `verify`, `use-key`, `whoami`, `orgs`, `accounts`, `users`, `roles`, `policies`, `managed-policies`, `org-admin`, `sessions`, `attach`, `detach`, `assign`, `unassign`, `authz`, `sim`, `audit`, `keys`, `sa`, `credentials`, `usage`, `scim` |
 | SynapseTSA | `signing` |
 | Workflow | `workflows`, `runners`, `executions`, `templates`, `human-tasks`, `webhook` |
@@ -78,6 +79,48 @@ MFA is disabled by default in the current deployment. If an operator sets
 `synapseone login --email … --password … --code 123456`.
 Manage it with `synapseone mfa status|setup|enable|recovery-codes|disable`
 (org admins: `mfa reset|unlock <user-id>`).
+
+## Platform as Code
+
+Export a versioned JSON manifest with the source credential and preview or
+apply it with the destination credential. The same file works in **Platform
+as Code** in the SynapseOne Console.
+
+```bash
+synapseone pac export --output platform.json
+synapseone pac validate --file platform.json
+synapseone pac plan --file platform.json --base https://api.example.com
+synapseone pac apply --file platform.json --base https://api.example.com
+```
+
+`iac` aliases `pac`, and `import` aliases `apply`. Without `--output`,
+export writes JSON to stdout. Use `--kinds BaseCollection,Queue,StreamTopic`
+to select types and `--name-prefix` to select by resource name. To preview a
+machine-readable plan, add `--json`.
+
+Each `synapseone.space/v1` manifest contains `apiVersion` and a `resources`
+array. Resources are identified by `kind` and `name`. Each resource has a
+`spec` object with the settings it manages.
+
+| Kind | Managed settings |
+| --- | --- |
+| `BaseCollection` (default database) | `description` (string or null), `mapping` (canonical `additional` and `fields` object) |
+| `Queue` | `maxAttempts`, `visibilityTimeoutSeconds` |
+| `StreamTopic` | `maxLen`, `minId`, `retentionMs` |
+
+The manifest handles configuration only. Credentials, document contents,
+queued messages, and stream events stay in their respective services. Omitted
+settings stay unmanaged. Apply creates and updates entries in the manifest and
+leaves other resources intact. Apply stops on the first API failure. Changes
+already applied persist. The next plan shows the remaining work. The limit is
+500 resources and 2 MiB per manifest.
+
+The CLI and Console use the selected credential's normal gateway permissions.
+Use Base, Queue, and Stream read scopes for exported or planned kinds and
+corresponding write scopes to apply. Machine-only collection prefixes such
+as `synapsedx_` require an account-level API key or service-account token.
+When signing in with an API key in the Console, select the key for the
+intended destination. Tenant and account IDs stay out of the manifest.
 
 ## SynapseDNS
 

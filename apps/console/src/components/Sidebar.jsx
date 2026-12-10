@@ -5,7 +5,7 @@
  * Licensed under the Apache License, Version 2.0 (the "License");
  */
 import React from 'react';
-import { ConsoleNavLink, useConsolePathname } from './ConsoleNavigation.jsx';
+import { ConsoleNavLink, useConsolePathname, useGuestNavigation } from './ConsoleNavigation.jsx';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import {
   faHouse,
@@ -21,6 +21,7 @@ import {
   faFlask,
   faBook,
   faCode,
+  faFileCode,
   faLock,
   faGauge,
 } from '@fortawesome/free-solid-svg-icons';
@@ -45,19 +46,23 @@ const CORE_ITEMS = [
   { to: '/security', key: 'security', icon: faLock, match: (p) => p.startsWith('/security') },
 ];
 
+const PLATFORM_AS_CODE = { to: '/platform-as-code', key: 'platformAsCode', icon: faFileCode,
+  match: (p) => p.startsWith('/platform-as-code') };
+
 const DOC_ITEMS = [
   { to: '/api-docs', key: 'apiDocs', icon: faCode, match: (p) => p.startsWith('/api-docs') },
   { to: '/docs', key: 'docs', icon: faBook, match: (p) => p.startsWith('/docs') },
 ];
 
-export function coreNavItems() {
-  return CORE_ITEMS.filter((item) => item.to !== '/security' || mfaEnabled());
+export function coreNavItems(guest = false) {
+  const items = guest ? CORE_ITEMS : [...CORE_ITEMS, PLATFORM_AS_CODE];
+  return items.filter((item) => item.to !== '/security' || mfaEnabled());
 }
 
 export default function Sidebar() {
   const pathname = useConsolePathname();
   const { m } = useI18n();
-  const items = coreNavItems();
+  const items = coreNavItems(useGuestNavigation());
   return (
     <aside
       aria-label="Core Navigation"

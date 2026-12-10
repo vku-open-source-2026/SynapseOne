@@ -46,6 +46,7 @@ function baseUrl(opts) {
   return (opts.base || process.env.SYNAPSEONE_BASE_URL || process.env.SYNAPSEDX_BASE_URL || loadConfig().baseUrl || 'https://api.synapseone.space').replace(/\/$/, '');
 }
 function authHeaders(opts) {
+  if (opts.fixedAuthHeaders) return opts.fixedAuthHeaders;
   const cfg = loadConfig();
   const token = opts.token || process.env.SYNAPSEONE_TOKEN || process.env.SYNAPSEDX_TOKEN || cfg.token;
   const apiKey = opts.apikey || process.env.SYNAPSEONE_API_KEY || process.env.SYNAPSEDX_API_KEY || cfg.apiKey;
@@ -304,7 +305,10 @@ function httpError(status, p, data) {
     );
   }
   if (status === 404) {
-    return new Error(`HTTP 404 ${p}: not found${msg ? ` — ${msg}` : raw && raw !== 'null' ? ` — ${raw}` : ''}`);
+    const err = new Error(`HTTP 404 ${p}: not found${msg ? ` — ${msg}` : raw && raw !== 'null' ? ` — ${raw}` : ''}`);
+    err.status = status;
+    err.data = data;
+    return err;
   }
   const err = new Error(`HTTP ${status} ${p}: ${raw}`);
   err.status = status;
@@ -505,7 +509,7 @@ const FLAG_TARGETS = {
   channel: 'channel', channels: 'channels', to: 'to', recipient: 'recipient',
   subject: 'subject', body: 'body', 'body-file': 'bodyFile', 'idempotency-key': 'idempotencyKey',
   collection: 'collections', collections: 'collections', filter: 'filters', filters: 'filtersJson',
-  output: 'output', 'content-type': 'contentType', expires: 'expires', delimiter: 'delimiter',
+  output: 'output', 'kinds': 'kinds', 'name-prefix': 'namePrefix', 'content-type': 'contentType', expires: 'expires', delimiter: 'delimiter',
   'quota-bytes': 'quotaBytes', part: 'part', 'upload-id': 'uploadId',
   sql: 'sql', column: 'columns', description: 'description', 'stream-topic': 'streamTopic', 'source-bucket': 'sourceBucket',
   'stream-group': 'streamGroup', 'batch-size': 'batchSize', 'interval-ms': 'intervalMs',
@@ -1809,6 +1813,37 @@ const BASE = '/v1/base';
 const BASE_COL_COLS = ['id', 'name', 'description', 'updatedAt'];
 const BASE_DOC_COLS = ['id', 'version', 'createdAt', 'updatedAt'];
 const BASE_VEC_COLS = ['id', 'similarity', 'distance'];
+
+async function cmdPlatformAsCode(o) {
+  const [action, ...extra] = o._;
+  if (action === '--help' || action === '-h') return console.log(`synapseone ${COMMANDS.pac.use}`);
+  if (extra.length || !['export', 'validate', 'plan', 'apply', 'import'].includes(action)) {
+    throw new Error(`usage: synapseone ${COMMANDS.pac.use}`);
+  }
+  const { MAX_MANIFEST_BYTES, exportManifest, parseManifest, planManifest, applyManifest } = await import('../lib/platform-as-code.mjs');
+  const headers = authHeaders(o);
+  if (o.token && o.apikey) throw new Error('Select one credential with --token or --apikey');
+  const keySelected = o.apikey || (!o.token && (process.env.SYNAPSEONE_API_KEY || process.env.SYNAPSEDX_API_KEY));
+  if (keySelected) delete headers.Authorization;
+  else if (headers.Authorization) delete headers['X-API-Key'];
+  const connection = { ...o, base: baseUrl(o), fixedAuthHeaders: headers };
+  const request = (method, route, body) => req(method, route, body, connection);
+  if (action === 'export') {
+    const kinds = o.kinds?.split(',').map((kind) => kind.trim());
+    const text = await exportManifest(request, kinds, o.namePrefix);
+    if (o.output) fs.writeFileSync(o.output, text);
+    else process.stdout.write(text);
+    return;
+  }
+  if (!o.file) throw new Error(`pac ${action} requires --file <manifest.json>`);
+  const file = fs.statSync(o.file);
+  if (!file.isFile()) throw new Error('Platform manifest must be a regular file');
+  if (file.size > MAX_MANIFEST_BYTES) throw new Error('Platform manifest exceeds 2 MiB');
+  const manifest = parseManifest(fs.readFileSync(o.file, 'utf8'));
+  if (action === 'validate') return out({ valid: true, resources: manifest.resources.length }, o);
+  const plan = action === 'plan' ? await planManifest(request, manifest) : await applyManifest(request, manifest);
+  return out(plan, o, ['action', 'kind', 'name', 'before', 'after']);
+}
 
 async function cmdBase(o) {
   const [sub, ...rest] = o._;
@@ -3143,6 +3178,7 @@ const COMMANDS = {
   keys: { fn: cmdKeys, use: 'keys create <account> [--name N] [--scopes a,b] [--user USER_ID] | keys list <account> | keys get <key-id> | keys rotate <key-id> [--grace SECONDS] | keys revoke <key-id> | keys verify <api-key>', doc: 'API keys (scoped, owner-bound, rotatable)' },
   sa: { fn: cmdSa, use: 'sa <account> [list] | sa create <account> <slug> | sa get <sa-id> | sa token <sa-id> | sa roles <sa-id> | sa grant <sa-id> <role-id> | sa revoke-role <sa-id> <role-id>', doc: 'Service accounts + their roles' },
   credentials: { fn: cmdCredentials, use: 'credentials create <account> --name N --type bearer|basic|apiKey|oauth2 (--secret S | --secret-file F) [--expires-at ISO] | credentials [list] <account> | credentials get|delete <id> | credentials rotate <id> (--secret S | --secret-file F)', doc: 'Account credentials, secrets write-only (PROPOSED: backend in progress)' },
+  pac: { fn: cmdPlatformAsCode, use: 'pac export [--kinds BaseCollection,Queue,StreamTopic] [--name-prefix PREFIX] [--output FILE] | pac validate|plan|apply|import --file FILE', doc: 'Platform as Code (alias: iac)' },
   workflows: { fn: cmdWorkflows, use: 'workflows [list] | workflows create --template T [--name N] | workflows create --file def.json [--name N] | workflows get|activate|deactivate <id> | workflows exec|execute <id> [--data \'{...}\'|input.json] [--file payload.json] [--wait] [--timeout MS] | workflows update [--name N] [--file def.json] <id> | workflows delete <id> | workflows test-run --file def.json [--input input.json|\'{...}\'] [--workflow-id ID]', doc: 'Workflows (local engine)' },
   runners: { fn: cmdRunners, use: 'runners [list] | runners options | runners create --name N --account ID [--mode custom|hybrid] [--queue Q] [--scopes S] | runners get|connection|instances|command|delete <id> | runners rm-instance <id> <instance-id>', doc: 'Self-hosted workflow runners (queue connectors)' },
   executions: { fn: cmdExecutions, use: 'executions [list] [--limit N] [--offset N] [--workflow-id ID] [--status success|error|running] [--triggered-by manual|webhook|cron|test] [--include-data] | executions <id> [--include-data]', doc: 'Workflow executions ({data:[]} envelope)' },
@@ -3190,7 +3226,7 @@ async function main() {
     if (cmd === 'version' || cmd === '--version') return console.log(`synapseone v${VERSION}`);
     return help();
   }
-  const c = COMMANDS[cmd];
+  const c = COMMANDS[cmd === 'iac' ? 'pac' : cmd];
   if (!c) {
     console.error(`unknown command '${cmd}' — try: synapseone help`);
     process.exit(2);
