@@ -30,7 +30,7 @@
   "devDependencies": {
     "@types/express": "4.17.21",
     "@types/node": "20.19.25",
-    "@types/ws": "8.18.1",
+    "@types/ws": "8.18.2",
     "ts-node": "10.9.2",
     "typescript": "5.7.3"
   }
