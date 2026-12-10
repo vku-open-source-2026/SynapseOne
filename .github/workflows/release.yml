@@ -206,23 +206,30 @@ jobs:
       - run: npm ci --workspace=tools/cli && npm test --workspace=tools/cli
       - run: cp LICENSE tools/cli/LICENSE 2>/dev/null || true
       # Idempotent publish, then wait for registry propagation before verification.
-      - run: |
+      - name: Publish and verify the npm CLI release
+        timeout-minutes: 15
+        run: |
           set -euo pipefail
           PKG_VER=$(node -p "require('./tools/cli/package.json').version")
-          if ! npm view "@synapseone/cli@$PKG_VER" version >/dev/null 2>&1; then
+          NPM_PACKAGE="@synapseone/cli@$PKG_VER"
+          registry_version() {
+            npm view "$NPM_PACKAGE" version --prefer-online --fetch-retries=0 --fetch-timeout=5000
+          }
+          if [ "$(registry_version 2>/dev/null || true)" != "$PKG_VER" ]; then
             npm publish --workspace=tools/cli --access public
           else
-            echo "npm: @synapseone/cli@$PKG_VER already published — skipping."
+            echo "npm: $NPM_PACKAGE already published — skipping."
           fi
-          for attempt in $(seq 1 60); do
-            FOUND=$(npm view "@synapseone/cli@$PKG_VER" version 2>/dev/null || true)
-            if [ "$FOUND" = "$PKG_VER" ]; then
-              echo "npm registry verified @synapseone/cli@$PKG_VER"
+          # npm visibility can lag behind a successful publish by several minutes.
+          deadline=$((SECONDS + 600))
+          while (( SECONDS < deadline )); do
+            if [ "$(registry_version 2>/dev/null || true)" = "$PKG_VER" ]; then
+              echo "npm registry verified $NPM_PACKAGE"
               exit 0
             fi
             sleep 5
           done
-          echo "npm registry did not expose @synapseone/cli@$PKG_VER in time" >&2
+          echo "npm registry did not expose $NPM_PACKAGE within 10 minutes" >&2
           exit 1
 
   publish-sdk-python:
