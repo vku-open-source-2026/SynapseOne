@@ -37,7 +37,7 @@
     "NOTICE"
   ],
   "dependencies": {
-    "ws": "8.23.1"
+    "ws": "8.23.3"
   },
   "scripts": {
     "test": "node --test test/*.test.js"
